@@ -765,17 +765,16 @@ pub fn find_scene_pck_path_for_append(project_dir: &Path, append_dir: &str) -> R
     if !append_dir.is_empty() {
         base = base.join(append_dir);
     }
-    let candidate = base.join("Scene.pck");
-    if let Some(path) = resolve_windows_case_insensitive_file(&candidate)? {
-        return Ok(path);
-    }
-
-    // Historical extracted layouts used by this port sometimes place the root
-    // Scene.pck under Data/. Preserve that compatibility only for the empty
-    // append; an explicit Select.ini append must remain exact like C++.
-    if append_dir.is_empty() {
-        let legacy = project_dir.join("Data").join("Scene.pck");
-        if let Some(path) = resolve_windows_case_insensitive_file(&legacy)? {
+    for name in siglus_assets::scene_pck::SCENE_PACK_NAMES {
+        if let Some(path) = resolve_windows_case_insensitive_file(&base.join(name))? {
+            return Ok(path);
+        }
+        // Extracted layouts can keep the root pack under Data/. A selected
+        // append still resolves the pack only within its own directory.
+        if append_dir.is_empty()
+            && let Some(path) =
+                resolve_windows_case_insensitive_file(&project_dir.join("Data").join(name))?
+        {
             return Ok(path);
         }
     }

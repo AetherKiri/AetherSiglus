@@ -2275,6 +2275,15 @@ pub fn dispatch_global_form(
         ctx.push(Value::Int(ctx.current_line_no));
         return Ok(true);
     }
+    if form_id == constants::elm_value::GLOBAL_NAMAE as u32 {
+        let name = global_message_arg_str(args).unwrap_or("");
+        let element = namae_flag_element(ctx, name).unwrap_or_else(|| {
+            log::error!("GLOBAL.NAMAE: invalid name flag {name:?}");
+            Vec::new()
+        });
+        ctx.push(Value::Element(element));
+        return Ok(true);
+    }
     if form_id == constants::elm_value::GLOBAL_SET_TITLE as u32 {
         ctx.globals.syscom.current_save_scene_title = args
             .iter()
@@ -2442,6 +2451,26 @@ mod edge_command_tests {
     use super::*;
     use crate::runtime::{CommandContext, Value, VmCallMeta};
     use std::path::PathBuf;
+
+    #[test]
+    fn namae_returns_a_string_flag_reference() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        for (name, list, index) in [
+            ("＊Ａ", forms::codes::ELM_GLOBAL_NAMAE_GLOBAL, 0),
+            ("％ＺＺ", forms::codes::ELM_GLOBAL_NAMAE_LOCAL, 701),
+        ] {
+            assert!(
+                dispatch_global_form(
+                    &mut ctx,
+                    constants::elm_value::GLOBAL_NAMAE as u32,
+                    &[Value::Str(name.into())],
+                )
+                .unwrap()
+            );
+            assert!(matches!(ctx.pop(), Some(Value::Element(element))
+                if element == [list, forms::codes::ELM_ARRAY, index]));
+        }
+    }
 
     #[test]
     fn exkoe_play_wait_key_records_voice_and_enters_key_wait() {

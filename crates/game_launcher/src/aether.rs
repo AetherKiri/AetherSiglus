@@ -1,4 +1,4 @@
-use crate::{nls, runtime};
+use crate::{nls::Nls, runtime};
 
 use std::ffi::{CStr, CString, c_char};
 use std::path::{Path, PathBuf};
@@ -58,12 +58,35 @@ fn open_game(root: &Path, engine: &str, font: Option<&Path>) -> Result<Box<dyn F
         }
     }
     let save_dir = save_bank(root, kind)?;
-    runtime::open_with_save_dir(
-        root,
-        kind,
-        (kind == EngineKind::RealLive).then_some(nls::Nls::Auto),
-        Some(&save_dir),
-    )
+    let nls = match kind {
+        EngineKind::Avg32 => avg32_nls(root),
+        EngineKind::RealLive => Some(Nls::Auto),
+        _ => None,
+    };
+    runtime::open_with_save_dir(root, kind, nls, Some(&save_dir))
+}
+
+fn avg32_nls(root: &Path) -> Option<Nls> {
+    let path = engine_detect::find_case_insensitive(root, "Gameexe.ini")?;
+    let bytes = game_fs::read(&path).ok()?;
+    let decode = |nls: Nls| {
+        nls.encoding()
+            .decode_without_bom_handling_and_without_replacement(&bytes)
+    };
+    // A UTF-8 configuration can accompany scripts in the original encoding.
+    if decode(Nls::Utf8).is_some() || decode(Nls::Sjis).is_some() {
+        return None;
+    }
+    // GBK can map Big5 byte pairs to private-use characters even when strict
+    // decoding succeeds. Require one plausible decoding before switching.
+    let decodes_chinese = |nls| {
+        decode(nls).is_some_and(|text| !text.contains(|ch| ('\u{e000}'..='\u{f8ff}').contains(&ch)))
+    };
+    match (decodes_chinese(Nls::Big5), decodes_chinese(Nls::Gbk)) {
+        (true, false) => Some(Nls::Big5),
+        (false, true) => Some(Nls::Gbk),
+        _ => None,
+    }
 }
 
 unsafe fn string<'a>(value: *const c_char) -> Option<&'a str> {
@@ -79,6 +102,7 @@ pub unsafe extern "C" fn aether_visualarts_probe(root: *const c_char) -> u32 {
         Some(EngineKind::Avg32) => 1,
         Some(EngineKind::RealLive) => 2,
         Some(EngineKind::Uk2) => 3,
+        Some(EngineKind::Siglus) => 4,
         _ => 0,
     }
 }

@@ -783,16 +783,20 @@ fn find_child_case_insensitive(
     }
 }
 
+pub const SCENE_PACK_NAMES: [&str; 2] = ["Scene.pck", "SceneZH.pck"];
+
 /// Helper for typical game directory layout using the Windows-style
 /// case-insensitive path semantics expected by Siglus.
 pub fn find_scene_pck_in_project(project_dir: &Path) -> Result<std::path::PathBuf> {
-    if let Some(path) = find_child_case_insensitive(project_dir, "Scene.pck", false)? {
-        return Ok(path);
-    }
-    if let Some(data_dir) = find_child_case_insensitive(project_dir, "Data", true)?
-        && let Some(path) = find_child_case_insensitive(&data_dir, "Scene.pck", false)?
-    {
-        return Ok(path);
+    for name in SCENE_PACK_NAMES {
+        if let Some(path) = find_child_case_insensitive(project_dir, name, false)? {
+            return Ok(path);
+        }
+        if let Some(data_dir) = find_child_case_insensitive(project_dir, "Data", true)?
+            && let Some(path) = find_child_case_insensitive(&data_dir, name, false)?
+        {
+            return Ok(path);
+        }
     }
     bail!(
         "scene_pck: Scene.pck not found under {}",

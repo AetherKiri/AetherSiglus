@@ -5,7 +5,7 @@
 //!
 //! | Engine      | Evidence |
 //! |-------------|----------|
-//! | SiglusEngine | `Scene.pck` or `Gameexe.dat` |
+//! | SiglusEngine | `Scene.pck`, `Gameexe.dat`, or the Chinese release names `SceneZH.pck`, `GameexeZH.dat` |
 //! | UK2         | `UK2.CFG`, or `.MES` files with the `<< UK2 TEXT Ver1.00 >>` header |
 //! | AVG32       | `Gameexe.ini` plus a `PACL` `SEEN.TXT` or loose `TPC32` `SEEN###.TXT` scenes |
 //! | RealLive    | `Gameexe.ini` plus a 10000-entry `SEEN.TXT` table of scenarios with the `0x1d0`/`0x1cc` header, or loose `SEEN####.TXT` scenes |
@@ -52,9 +52,9 @@ pub struct GameLayout {
     pub kind: EngineKind,
     /// `Gameexe.ini` (AVG32, RealLive; some Siglus games ship one too).
     pub gameexe_ini: Option<PathBuf>,
-    /// `Gameexe.dat` (Siglus).
+    /// `Gameexe.dat` or `GameexeZH.dat` (Siglus).
     pub gameexe_dat: Option<PathBuf>,
-    /// `Scene.pck` (Siglus).
+    /// `Scene.pck` or `SceneZH.pck` (Siglus).
     pub scene_pck: Option<PathBuf>,
     /// `SEEN.TXT` scenario archive (AVG32, RealLive).
     pub seen_archive: Option<PathBuf>,
@@ -87,8 +87,12 @@ pub fn detect_game_root(root: impl AsRef<Path>) -> io::Result<GameLayout> {
     }
     let mut layout = GameLayout {
         gameexe_ini: find_case_insensitive(&root, "Gameexe.ini"),
-        gameexe_dat: find_case_insensitive(&root, "Gameexe.dat"),
-        scene_pck: find_case_insensitive(&root, "Scene.pck"),
+        gameexe_dat: ["Gameexe.dat", "GameexeZH.dat"]
+            .into_iter()
+            .find_map(|name| find_case_insensitive(&root, name)),
+        scene_pck: ["Scene.pck", "SceneZH.pck"]
+            .into_iter()
+            .find_map(|name| find_case_insensitive(&root, name)),
         seen_archive: None,
         seen_directory: None,
         pdt_root: ["PDT", "DAT/PDT"]
@@ -426,6 +430,23 @@ mod tests {
         let layout = detect_game_root(&dir.0).unwrap();
         assert_eq!(layout.kind, EngineKind::Siglus);
         assert!(layout.scene_pck.is_some());
+    }
+
+    #[test]
+    fn detects_localized_siglus() {
+        let dir = TempDir::new("siglus_zh");
+        dir.write("GAMEEXEZH.DAT", b"\0");
+        dir.write("SceneZH.pck", b"\0");
+        let layout = detect_game_root(&dir.0).unwrap();
+        assert_eq!(layout.kind, EngineKind::Siglus);
+        assert_eq!(
+            file_name(layout.gameexe_dat.as_deref().unwrap()),
+            "GAMEEXEZH.DAT"
+        );
+        assert_eq!(
+            file_name(layout.scene_pck.as_deref().unwrap()),
+            "SceneZH.pck"
+        );
     }
 
     #[test]

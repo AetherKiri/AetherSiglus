@@ -1529,6 +1529,14 @@ impl CommandContext {
             suppress_next_right_syscom_open: false,
             pending_flick_advance: false,
         };
+        if let Ok(language) = std::env::var("SIGLUS_LANGUAGE") {
+            ctx.globals.system.language_code = language;
+        } else if crate::resource::find_scene_pck_path(&ctx.project_dir).is_ok_and(|path| {
+            path.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("SceneZH.pck"))
+        }) {
+            ctx.globals.system.language_code = "zh".to_owned();
+        }
         ctx.apply_gameexe_runtime_defaults();
         ctx.prepare_text_font();
         ctx
