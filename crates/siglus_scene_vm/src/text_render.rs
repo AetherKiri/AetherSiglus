@@ -138,6 +138,13 @@ pub struct FontCache {
     epoch: u64,
     loaded_from: Option<PathBuf>,
     loaded_face_index: u32,
+    /// Baseline distance from the top of the em square, as a fraction of the em.
+    ///
+    /// Taken from the face's OS/2 typographic ascender. The layout cells are one
+    /// em tall, so this is where the baseline belongs; the hhea/win line box that
+    /// `as_scaled(...).ascent()` reports is much taller for modern CJK faces and
+    /// would draw text below the cell.
+    em_ascent_ratio: f32,
     /// Normalized engine-visible face name used to select `font`.
     ///
     /// The original engine clears its glyph cache whenever the effective
@@ -145,10 +152,12 @@ pub struct FontCache {
     /// the same invalidation boundary instead of pinning the first loaded face
     /// for the lifetime of the process.
     requested_name: String,
+    /// Exact spelling for the allocation-free fast path before normalization.
+    requested_name_spelling: String,
     /// Faces already resolved, by normalized request: switching back to a
     /// face neither rescans the font directories nor reads a font file
     /// again (each scan read whole files, tens of MiB, per switch).
-    resolved: std::collections::HashMap<String, (FontArc, Option<PathBuf>, u32)>,
+    resolved: std::collections::HashMap<String, (FontArc, Option<PathBuf>, u32, f32)>,
     project_dir: Option<PathBuf>,
     fallback_files: OnceLock<Vec<FallbackFontFile>>,
     glyph_fallbacks: Mutex<std::collections::HashMap<char, Option<(usize, usize)>>>,
@@ -204,7 +213,8 @@ impl<'a> ResolvedFonts<'a> {
         self.fallback(ch).map_or(self.primary, |face| &face.font)
     }
 
-    fn advance(self, ch: char, font_px: f32) -> f32 {
+    fn advance(self, ch: char, em_px: f32) -> f32 {
+        let font_px = em_px_scale(self.primary, em_px).y;
         if let Some(face) = self.fallback(ch) {
             let scale = font_fallback::normalized_px(self.primary, &face.font, font_px);
             let scaled = face.font.as_scaled(scale);
@@ -212,6 +222,74 @@ impl<'a> ResolvedFonts<'a> {
         } else {
             font_fallback::glyph_advance(self.primary, ch, font_px).max(0.0)
         }
+    }
+
+    /// Distance from the top of an `em_px`-tall cell to the baseline.
+    ///
+    /// `as_scaled(...).ascent()` cannot be used for this: [`em_px_scale`] makes
+    /// the em square `em_px` tall, so that ascent is measured in the face's
+    /// (possibly much larger) line box. Use the typographic ascent that actually
+    /// sits inside the em square instead.
+    fn em_ascent(self, em_px: f32) -> f32 {
+        let ratio = self
+            .cache
+            .map(|cache| cache.em_ascent_ratio)
+            .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+            .unwrap_or_else(|| hhea_em_ascent_ratio(self.primary));
+        em_px.max(1.0) * ratio
+    }
+}
+
+/// Convert a Siglus/GDI font size (the em height of a negative `lfHeight`) to
+/// the pixel scale `ab_glyph` expects.
+///
+/// `ab_glyph::PxScale` is a line-height scale: `as_scaled(PxScale::from(n))`
+/// makes `ascent - descent` equal `n`. GDI's negative `lfHeight`, and therefore
+/// Siglus's `MOJI_SIZE`, specifies the em height instead. The two agree only
+/// when a font declares `ascent - descent == unitsPerEm` (MS Gothic, Motoya and
+/// the Summer Pockets faces do). Modern CJK faces such as Noto Sans CJK declare
+/// a much larger line box (`1.448x`), so rasterizing them with the size used
+/// directly drew every glyph at ~69% while the layout still advanced by the full
+/// em, producing small text with wide gaps.
+fn em_px_scale<F: Font>(font: &F, em_px: f32) -> PxScale {
+    let em_px = em_px.max(1.0);
+    let units_per_em = font.units_per_em().unwrap_or(0.0);
+    let line_height = font.ascent_unscaled() - font.descent_unscaled();
+    if units_per_em > 0.0 && line_height > 0.0 {
+        PxScale::from(em_px * line_height / units_per_em)
+    } else {
+        PxScale::from(em_px)
+    }
+}
+
+/// Baseline offset inside the em square from the face's OS/2 typographic
+/// ascender, as a fraction of the em. Returns `0.0` when the face has no usable
+/// OS/2 metrics so callers can fall back to [`hhea_em_ascent_ratio`].
+fn face_em_ascent_ratio(data: &[u8], face_index: u32) -> f32 {
+    let Ok(face) = ttf_parser::Face::parse(data, face_index) else {
+        return 0.0;
+    };
+    let units_per_em = face.units_per_em() as f32;
+    if units_per_em <= 0.0 {
+        return 0.0;
+    }
+    face.typographic_ascender()
+        .map(|ascender| ascender as f32 / units_per_em)
+        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
+        .map(|ratio| ratio.min(1.0))
+        .unwrap_or(0.0)
+}
+
+/// Fallback baseline offset for faces whose OS/2 table is unavailable: the hhea
+/// ascent relative to the hhea line box, which is what the original renderer
+/// used before the em-height correction.
+fn hhea_em_ascent_ratio<F: Font>(font: &F) -> f32 {
+    let ascent = font.ascent_unscaled();
+    let line_height = ascent - font.descent_unscaled();
+    if ascent.is_finite() && line_height > 0.0 {
+        (ascent / line_height).clamp(0.0, 1.0)
+    } else {
+        0.88
     }
 }
 
@@ -223,7 +301,9 @@ impl FontCache {
             epoch: 0,
             loaded_from: None,
             loaded_face_index: 0,
+            em_ascent_ratio: 0.0,
             requested_name: String::new(),
+            requested_name_spelling: String::new(),
             resolved: std::collections::HashMap::new(),
             project_dir: None,
             fallback_files: OnceLock::new(),
@@ -279,6 +359,12 @@ impl FontCache {
         self.load_for_project_named(project_dir, "")
     }
 
+    pub(crate) fn is_current_for_project(&self, project_dir: &Path, name: &str) -> bool {
+        self.font.is_some()
+            && self.project_dir.as_deref() == Some(project_dir)
+            && self.requested_name_spelling == name
+    }
+
     /// Select the effective engine font and load it if necessary.
     ///
     /// Siglus resolves the active face in this order: local SCRIPT override,
@@ -297,6 +383,8 @@ impl FontCache {
     }
 
     fn load_for_project_named_inner(&mut self, project_dir: &Path, requested_name: &str) -> bool {
+        self.requested_name_spelling.clear();
+        self.requested_name_spelling.push_str(requested_name);
         if self.project_dir.as_deref() != Some(project_dir) {
             self.font = None;
             self.resolved.clear();
@@ -309,10 +397,11 @@ impl FontCache {
             return true;
         }
 
-        if let Some((font, path, face)) = self.resolved.get(&normalized) {
+        if let Some((font, path, face, em_ascent_ratio)) = self.resolved.get(&normalized) {
             self.font = Some(font.clone());
             self.loaded_from = path.clone();
             self.loaded_face_index = *face;
+            self.em_ascent_ratio = *em_ascent_ratio;
             self.requested_name = normalized;
             return true;
         }
@@ -329,6 +418,7 @@ impl FontCache {
                     font.clone(),
                     self.loaded_from.clone(),
                     self.loaded_face_index,
+                    self.em_ascent_ratio,
                 ),
             );
         }
@@ -442,6 +532,7 @@ impl FontCache {
         self.font = None;
         self.loaded_from = None;
         self.loaded_face_index = 0;
+        self.em_ascent_ratio = 0.0;
         self.requested_name = normalized.clone();
 
         let dirs = project_font_dirs(project_dir);
@@ -570,6 +661,7 @@ impl FontCache {
                 self.font = Some(FontArc::from(font));
                 self.loaded_from = Some(path.to_path_buf());
                 self.loaded_face_index = face_index;
+                self.em_ascent_ratio = face_em_ascent_ratio(data, face_index);
                 true
             }
             Err(_) => false,
@@ -618,6 +710,7 @@ impl FontCache {
                     embedded_font::EMBEDDED_DEFAULT_FONT_SOURCE.unwrap_or("embedded:default-font");
                 self.loaded_from = Some(PathBuf::from(source));
                 self.loaded_face_index = 0;
+                self.em_ascent_ratio = face_em_ascent_ratio(bytes, 0);
                 true
             }
             Err(_) => false,
@@ -966,11 +1059,11 @@ fn render_editbox_rgba(
     let mut rgba = vec![255u8; (max_w * max_h * 4) as usize];
     let font_cell = font_px.round().max(1.0) as i32;
     let (baseline_y, glyph_top, glyph_bottom) = if let Some(font) = font {
-        let scaled = font.as_scaled(PxScale::from(font_px.max(1.0)));
-        let line_h = (scaled.height() + scaled.line_gap()).ceil().max(1.0) as i32;
-        let top = ((max_h as i32 - line_h) / 2).max(0);
-        let baseline = top + scaled.ascent().ceil() as i32;
-        (baseline, top, (top + line_h).min(max_h as i32))
+        // The edit box is one em tall; centre that cell, not the face's larger
+        // hhea line box, so the baseline stays where the original font put it.
+        let top = ((max_h as i32 - font_cell) / 2).max(0);
+        let baseline = top + font.em_ascent(font_px).ceil() as i32;
+        (baseline, top, (top + font_cell).min(max_h as i32))
     } else {
         let glyph_h = (font_cell * 7 / 8).max(7);
         let top = ((max_h as i32 - glyph_h) / 2).max(0);
@@ -1419,8 +1512,7 @@ fn render_positioned_glyphs_rgba(
     if let Some(font) = font {
         for placed in glyphs {
             let size = placed.size.max(1.0);
-            let scaled = font.as_scaled(PxScale::from(size));
-            let baseline = scaled.ascent().ceil().max(1.0) as i32;
+            let baseline = font.em_ascent(size).ceil().max(1.0) as i32;
             let glyph = rasterize_ab_glyph_oriented(font, placed.ch, size, placed.vertical);
             let pad = text_effect_padding(size.round().max(1.0) as i32, placed.style);
             let (origin_x, origin_y) = positioned_glyph_origin(placed, &glyph, baseline);
@@ -1460,8 +1552,7 @@ fn render_positioned_glyphs_rgba(
     if let Some(font) = font {
         for placed in glyphs {
             let size = placed.size.max(1.0);
-            let scaled = font.as_scaled(PxScale::from(size));
-            let baseline = scaled.ascent().ceil().max(1.0) as i32;
+            let baseline = font.em_ascent(size).ceil().max(1.0) as i32;
             let glyph = rasterize_ab_glyph_oriented(font, placed.ch, size, placed.vertical);
             if glyph.width == 0 || glyph.height == 0 {
                 continue;
@@ -1721,7 +1812,8 @@ fn rotate_raster_glyph_clockwise(src: RasterGlyph) -> RasterGlyph {
 /// Rasterize one glyph with glyph-level font fallback and an LRU-cached
 /// result. All raster entry points route through here; see the
 /// `font_fallback` module docs for the chain and cache design.
-fn rasterize_ab_glyph(fonts: ResolvedFonts<'_>, ch: char, font_px: f32) -> RasterGlyph {
+fn rasterize_ab_glyph(fonts: ResolvedFonts<'_>, ch: char, em_px: f32) -> RasterGlyph {
+    let font_px = em_px_scale(fonts.primary, em_px).y;
     if let Some(face) = fonts.fallback(ch) {
         font_fallback::rasterize_resolved_glyph_cached(fonts.primary, face, ch, font_px)
     } else {
@@ -1830,8 +1922,7 @@ fn render_mwnd_text_ab_glyph_rgba_styled(
     let (space_x, space_y) = moji_space.unwrap_or((-1, 10));
     let font_cell = font_px.round().max(1.0) as i32;
     let line_h = (font_cell + space_y as i32).max(font_cell).max(1);
-    let scaled = font.as_scaled(PxScale::from(font_px.max(1.0)));
-    let baseline_y = scaled.ascent().ceil().max(1.0) as i32;
+    let baseline_y = font.em_ascent(font_px).ceil().max(1.0) as i32;
     let effect_pad = text_effect_padding(font_cell, style);
     let render_w = max_w.saturating_add(effect_pad.max(0) as u32 + 2);
     let render_h = max_h.saturating_add(
@@ -2374,9 +2465,10 @@ fn text_line_metrics_resolved(
     max_w: u32,
     max_h: u32,
 ) -> (usize, f32) {
-    let scaled = font.as_scaled(PxScale::from(font_px.max(1.0)));
-    let ascent = scaled.ascent().max(1.0);
-    let line_height = (scaled.height() + scaled.line_gap()).max(1.0);
+    let em_px = font_px.max(1.0);
+    let scaled = font.as_scaled(em_px_scale(&*font, em_px));
+    let ascent = font.em_ascent(em_px).max(1.0);
+    let line_height = (em_px + scaled.line_gap()).max(1.0);
     if text.is_empty() || max_w == 0 || max_h == 0 {
         return (0, line_height);
     }
@@ -2435,9 +2527,10 @@ fn render_text_ab_glyph_rgba(
     }
     let mut rgba = vec![0u8; (max_w * max_h * 4) as usize];
 
-    let scaled = font.as_scaled(PxScale::from(font_px.max(1.0)));
-    let ascent = scaled.ascent().max(1.0);
-    let line_height = (scaled.height() + scaled.line_gap()).max(1.0);
+    let em_px = font_px.max(1.0);
+    let scaled = font.as_scaled(em_px_scale(&*font, em_px));
+    let ascent = font.em_ascent(em_px).max(1.0);
+    let line_height = (em_px + scaled.line_gap()).max(1.0);
 
     let mut x = 0.0f32;
     let mut baseline_y = ascent.max(1.0);
@@ -3079,6 +3172,26 @@ mod fallback_tests {
     }
 
     #[test]
+    fn loaded_face_records_its_typographic_ascent() {
+        let mut cache = FontCache::new();
+        assert!(cache.try_load_embedded_default_font());
+        // The bundled face declares 220/256 for both hhea and OS/2.
+        assert!((cache.em_ascent_ratio - 220.0 / 256.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn baseline_uses_the_typographic_ascent_not_the_hhea_line_box() {
+        let (mut cache, _) = fixture();
+        // Noto Sans CJK: hhea/win metrics span 1.448 em (ascender 1.16 em), but
+        // the layout cell is one em, so the baseline belongs at the OS/2
+        // typographic ascender (0.88 em). Using `as_scaled().ascent()` here put
+        // every line 0.28 em too low.
+        cache.em_ascent_ratio = 0.88;
+        let fonts = cache.resolved_fonts().unwrap();
+        assert!((fonts.em_ascent(32.0) - 28.16).abs() < 0.01);
+    }
+
+    #[test]
     fn unnamed_and_unmatched_faces_use_the_dat_font_as_primary() {
         let project = FontProject::new();
         let path = project.write("DaT", "bundled.OTF", DEFAULT_FONT_BYTES);
@@ -3093,6 +3206,25 @@ mod fallback_tests {
             assert_ne!(cache.font.as_ref().unwrap().glyph_id('中').0, 0);
             assert!(cache.glyph_fallbacks.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn repeated_font_selection_keeps_alias_and_project_invalidation() {
+        let first = FontProject::new();
+        let second = FontProject::new();
+        let first_path = first.write("dat", "bundled.ttf", DEFAULT_FONT_BYTES);
+        let second_path = second.write("dat", "bundled.ttf", DEFAULT_FONT_BYTES);
+        let family = font_face_names(DEFAULT_FONT_BYTES)[0][0].clone();
+        let vertical = format!("@{family}");
+        let mut cache = FontCache::new();
+        for name in [&family, &family, &vertical, &vertical, &family] {
+            assert!(cache.load_for_project_named(&first.0, name));
+            assert_eq!(cache.loaded_from(), Some(first_path.as_path()));
+        }
+        assert!(cache.load_for_project_named(&second.0, &family));
+        assert_eq!(cache.loaded_from(), Some(second_path.as_path()));
+        assert!(cache.load_for_project_named(&first.0, "unavailable-font-family"));
+        assert_eq!(cache.loaded_from(), Some(first_path.as_path()));
     }
 
     #[test]
@@ -3211,7 +3343,7 @@ mod fallback_tests {
     fn fallback_raster_and_advance_match_the_primary_em_size() {
         let (mut cache, full) = fixture();
         // Keep the outlines unchanged while making the primary's em half as
-        // large at the same line height. The fallback must draw at 16 px.
+        // large at the same line height. The fallback still gets a 32 px em.
         let mut bytes = primary_font_bytes();
         let count = u16::from_be_bytes(bytes[4..6].try_into().unwrap()) as usize;
         let record = (0..count)
@@ -3225,10 +3357,11 @@ mod fallback_tests {
         cache.font = Some(FontArc::try_from_vec(bytes).unwrap());
         let fonts = cache.resolved_fonts().unwrap();
         let glyph = rasterize_ab_glyph(fonts, '中', 32.0);
-        let expected = rasterize_ab_glyph_uncached(&full, '中', 16.0);
+        let scale = 32.0 * full.height_unscaled() / full.units_per_em().unwrap();
+        let expected = rasterize_ab_glyph_uncached(&full, '中', scale);
         assert_eq!((glyph.width, glyph.height), (expected.width, expected.height));
         assert_eq!(glyph.bitmap, expected.bitmap);
-        let scaled = full.as_scaled(16.0);
+        let scaled = full.as_scaled(scale);
         assert_eq!(fonts.advance('中', 32.0), scaled.h_advance(scaled.glyph_id('中')));
     }
 

@@ -4,6 +4,7 @@
 //! commands are script procedures entered by `SceneVm` through Scene.pck.
 
 pub mod capture_flags;
+mod button_navigation;
 pub mod constants;
 use crate::perf_flags;
 pub mod forms;
@@ -433,6 +434,10 @@ pub struct CommandContext {
     /// Last fully presented scene list before wipe composition.
     pub last_presented_render_list: Vec<RenderSprite>,
     mouse_cursor_cache: HashMap<(i64, String), MouseCursorRuntime>,
+    #[cfg(target_os = "horizon")]
+    pub(crate) controller_cursor_visible: bool,
+    #[cfg(target_os = "horizon")]
+    controller_cursor_image: Option<crate::image_manager::ImageHandle>,
     failed_gfx_image_repairs: HashSet<(String, i64, usize, String, u32)>,
 
     /// Optional project-provided form handler (game-specific).
@@ -505,6 +510,7 @@ pub struct CommandContext {
     /// frame would otherwise make START_REAL counters stop advancing.
     frame_clock_sub_ms_ns: u32,
     last_button_hover_sound_pos: Option<(i32, i32)>,
+    stage_button_focus: Option<button_navigation::StageButton>,
     suppress_next_right_syscom_open: bool,
     pending_flick_advance: bool,
 }
@@ -565,9 +571,39 @@ mod frame_clock_tests {
     }
 }
 
+#[cfg(test)]
+mod joypad_input_tests {
+    use super::*;
+
+    #[test]
+    fn joypad_edges_survive_script_input_snapshot() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.on_joypad_button(0, true);
+        ctx.sync_script_input_from_runtime();
+        assert!(ctx.input.joypad_mode_active());
+        assert!(ctx.script_input.joypad_is_down(0));
+        assert!(ctx.script_input.joypad_down_stock(0));
+
+        ctx.input.next_frame();
+        ctx.on_joypad_button(0, false);
+        ctx.sync_script_input_from_runtime();
+        assert!(!ctx.script_input.joypad_is_down(0));
+        assert!(ctx.script_input.joypad_up_stock(0));
+    }
+}
+
 impl CommandContext {
     pub fn sync_script_input_from_runtime(&mut self) {
         self.script_input = self.input.clone();
+    }
+
+    pub(crate) fn on_joypad_button(&mut self, button: usize, down: bool) {
+        // Script input is refreshed from runtime input before each script frame.
+        if down {
+            self.input.on_joypad_key_down(button);
+        } else {
+            self.input.on_joypad_key_up(button);
+        }
     }
 
     pub fn proc_generation(&self) -> u64 {
@@ -842,6 +878,7 @@ impl CommandContext {
         self.frame_clock_sub_ms_ns = 0;
         self.last_button_hover_sound_pos = None;
         self.pending_flick_advance = false;
+        self.stage_button_focus = None;
         // The save/load menu runs as an EXCALL scene. Loading replaces that
         // script context without executing EXCALL.FREE, so its ready flag must
         // not select the menu-local stage for later game wipes.
@@ -1458,6 +1495,10 @@ impl CommandContext {
             last_presented_render_list: Vec::new(),
             mouse_cursor_cache: HashMap::new(),
             failed_gfx_image_repairs: HashSet::new(),
+            #[cfg(target_os = "horizon")]
+            controller_cursor_visible: false,
+            #[cfg(target_os = "horizon")]
+            controller_cursor_image: None,
             external_forms: None,
             native_ui_backend: None,
             platform: platform::PlatformBridge::default(),
@@ -1484,6 +1525,7 @@ impl CommandContext {
             frame_clock_last: None,
             frame_clock_sub_ms_ns: 0,
             last_button_hover_sound_pos: None,
+            stage_button_focus: None,
             suppress_next_right_syscom_open: false,
             pending_flick_advance: false,
         };
@@ -1493,6 +1535,12 @@ impl CommandContext {
     }
 
     pub(crate) fn prepare_text_font(&mut self) {
+        if self
+            .font_cache
+            .is_current_for_project(&self.project_dir, self.effective_font_name())
+        {
+            return;
+        }
         let name = self.effective_font_name().to_owned();
         self.font_cache
             .load_for_project_named(&self.project_dir, &name);
@@ -1891,6 +1939,10 @@ impl CommandContext {
         let cur_time = self.globals.local_real_time.max(0) as u64;
         let frame = {
             let Some(cursor) = self.load_mouse_cursor_runtime(cursor_no) else {
+                #[cfg(target_os = "horizon")]
+                if self.controller_cursor_visible {
+                    self.append_controller_cursor(list);
+                }
                 return;
             };
             if cursor.frames.is_empty() {
@@ -1923,6 +1975,59 @@ impl CommandContext {
             i32::MAX,
             i32::MAX,
             sprite,
+        ));
+    }
+
+    #[cfg(target_os = "horizon")]
+    fn append_controller_cursor(&mut self, list: &mut Vec<RenderSprite>) {
+        let image = self.controller_cursor_image.get_or_insert_with(|| {
+            const ARROW: [&[u8; 11]; 15] = [
+                b"#..........",
+                b"##.........",
+                b"#o#........",
+                b"#oo#.......",
+                b"#ooo#......",
+                b"#oooo#.....",
+                b"#ooooo#....",
+                b"#oooooo#...",
+                b"#ooooooo#..",
+                b"#oooo####..",
+                b"#oo#o#.....",
+                b"#o##oo#....",
+                b"##..#o#....",
+                b"....#oo#...",
+                b".....##....",
+            ];
+            let rgba = ARROW
+                .iter()
+                .flat_map(|row| row.iter())
+                .flat_map(|pixel| match pixel {
+                    b'#' => [0, 0, 0, 255],
+                    b'o' => [255, 255, 255, 255],
+                    _ => [0; 4],
+                })
+                .collect();
+            self.images.insert_image(crate::assets::RgbaImage {
+                width: ARROW[0].len() as u32,
+                height: ARROW.len() as u32,
+                center_x: 0,
+                center_y: 0,
+                rgba,
+            })
+        });
+        list.push(RenderSprite::with_sorter(
+            None,
+            None,
+            i32::MAX,
+            i32::MAX,
+            Sprite {
+                image_id: Some(image.clone()),
+                visible: true,
+                x: self.input.mouse_x,
+                y: self.input.mouse_y,
+                order: i32::MAX,
+                ..Default::default()
+            },
         ));
     }
 
@@ -2051,6 +2156,10 @@ impl CommandContext {
         self.movie.reset_for_scene_restart();
         self.images = ImageManager::new(self.project_dir.clone());
         self.mouse_cursor_cache.clear();
+        #[cfg(target_os = "horizon")]
+        {
+            self.controller_cursor_image = None;
+        }
         self.solid_white = self.images.solid_rgba((255, 255, 255, 255));
         self.layers.clear_all();
         self.gfx = graphics::GfxRuntime::default();
@@ -2111,6 +2220,7 @@ impl CommandContext {
         self.frame_clock_last = None;
         self.frame_clock_sub_ms_ns = 0;
         self.last_button_hover_sound_pos = None;
+        self.stage_button_focus = None;
         self.apply_gameexe_runtime_defaults();
         forms::syscom::apply_audio_config(self);
     }
@@ -3414,11 +3524,20 @@ impl CommandContext {
     }
 
     pub fn on_key_down(&mut self, k: input::VmKey) {
+        self.on_key_down_inner(k, false);
+    }
+
+    /// Returns true only when the key was translated into stage-button pointer input.
+    pub(crate) fn on_compatibility_key_down(&mut self, k: input::VmKey) -> bool {
+        self.on_key_down_inner(k, true)
+    }
+
+    fn on_key_down_inner(&mut self, k: input::VmKey, allow_stage_button_nav: bool) -> bool {
         if self.handle_system_messagebox_key(k) {
-            return;
+            return false;
         }
         if self.handle_msg_back_key(k) {
-            return;
+            return false;
         }
         self.cancel_pending_editbox_composition();
 
@@ -3428,15 +3547,15 @@ impl CommandContext {
         let mut input_recorded = false;
         if editbox_active {
             if self.is_vm_key_disabled(k) {
-                return;
+                return false;
             }
             self.input.on_key_down(k);
             input_recorded = true;
             if Self::is_modifier_key(k) {
-                return;
+                return false;
             }
             if self.handle_editbox_key(k) {
-                return;
+                return false;
             }
         }
 
@@ -3451,10 +3570,18 @@ impl CommandContext {
             if !input_recorded {
                 self.input.on_key_down(k);
             }
-            return;
+            return false;
         }
         if self.is_vm_key_disabled(k) {
-            return;
+            return false;
+        }
+        if allow_stage_button_nav
+            && !editbox_active
+            && !self.selbtn_owns_input()
+            && !self.mwnd_selection_owns_input()
+            && self.handle_stage_button_navigation(k)
+        {
+            return true;
         }
         let vk = input::vmkey_to_vk_code(k);
         let was_pressed = vk.is_some_and(|vk| self.input.vk_is_down(vk));
@@ -3462,24 +3589,24 @@ impl CommandContext {
             self.input.on_key_down(k);
         }
         if !was_pressed && vk.is_some_and(|vk| self.handle_configured_shortcut(vk, 0)) {
-            return;
+            return false;
         }
         if matches!(vk, Some(0x1B | b'Z'))
             && (self.selbtn_owns_input() || self.mwnd_selection_owns_input()
                 || self.can_open_syscom_menu_from_cancel_key())
         {
-            return;
+            return false;
         }
         if self.handle_selbtn_key(k) {
-            return;
+            return false;
         }
         if Self::is_modifier_key(k) {
-            return;
+            return false;
         }
 
         if self.mwnd_selection_owns_input() {
             self.handle_mwnd_selection_key(k);
-            return;
+            return false;
         }
 
         // Stage group selection runtime: map Enter/Escape to a decision.
@@ -3549,6 +3676,7 @@ impl CommandContext {
         if !stopped_read_skip && !self.advance_message_wait(true) {
             self.notify_wait_key();
         }
+        false
     }
 
     pub fn on_key_up(&mut self, k: input::VmKey) {
@@ -3754,6 +3882,7 @@ impl CommandContext {
     }
 
     pub fn on_mouse_move(&mut self, x: i32, y: i32) {
+        self.stage_button_focus = None;
         self.input.on_mouse_move(x, y);
         // Frame-action callbacks are evaluated even while the script is blocked
         // on a message/time wait.  In that state the VM does not necessarily run
@@ -3805,6 +3934,7 @@ impl CommandContext {
         if left {
             self.pending_flick_advance = false;
         }
+        self.stage_button_focus = None;
         if sg_input_trace_enabled() {
             eprintln!(
                 "[SG_DEBUG][INPUT] mouse_down {:?} at=({}, {})",
@@ -9778,21 +9908,6 @@ fn hit_test_render_sprite(
     true
 }
 
-fn hit_test_layer_sprite(
-    images: &mut ImageManager,
-    layers: &LayerManager,
-    layer_id: LayerId,
-    sprite_id: SpriteId,
-    mx: i32,
-    my: i32,
-    alpha_test: bool,
-) -> bool {
-    let Some(spr) = layers.layer(layer_id).and_then(|l| l.sprite(sprite_id)) else {
-        return false;
-    };
-    hit_test_render_sprite(images, spr, mx, my, alpha_test)
-}
-
 fn object_button_sort_key(
     ids: &constants::RuntimeConstants,
     gfx: &graphics::GfxRuntime,
@@ -9870,7 +9985,7 @@ fn object_event_value(
     }
 }
 
-fn object_button_effective_gfx_hit(
+fn object_button_fallback_sprite(
     images: &mut ImageManager,
     layers: &LayerManager,
     gfx: &graphics::GfxRuntime,
@@ -9878,10 +9993,8 @@ fn object_button_effective_gfx_hit(
     stage_idx: i64,
     runtime_slot: usize,
     obj: &globals::ObjectState,
-    mx: i32,
-    my: i32,
     parent_state: Option<ParentRenderState>,
-) -> Option<ButtonSortKey> {
+) -> Option<Sprite> {
     let embedded_tree_object = obj.nested_runtime_slot.is_some();
     let disp = obj
         .lookup_int_prop(ids, ids.obj_disp)
@@ -9912,29 +10025,10 @@ fn object_button_effective_gfx_hit(
         return None;
     }
 
-    if parent_state.is_none() {
-        if let Some((layer_id, sprite_id)) =
-            gfx.object_sprite_binding(stage_idx, runtime_slot as i64)
-        {
-            if hit_test_layer_sprite(
-                images,
-                layers,
-                layer_id,
-                sprite_id,
-                mx,
-                my,
-                obj.button.alpha_test,
-            ) {
-                return Some(object_button_sort_key(
-                    ids,
-                    gfx,
-                    stage_idx,
-                    runtime_slot,
-                    obj,
-                ));
-            }
-            return None;
-        }
+    if parent_state.is_none()
+        && let Some((layer_id, sprite_id)) = gfx.object_sprite_binding(stage_idx, runtime_slot as i64)
+    {
+        return layers.layer(layer_id)?.sprite(sprite_id).cloned();
     }
 
     let (base_x, base_y) = if embedded_tree_object {
@@ -10030,17 +10124,7 @@ fn object_button_effective_gfx_hit(
     sprite.y = (sprite.y as i64 + center_rep_y).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
     sprite.z += center_rep_z as f32;
 
-    if !hit_test_render_sprite(images, &sprite, mx, my, obj.button.alpha_test) {
-        return None;
-    }
-
-    Some(object_button_sort_key(
-        ids,
-        gfx,
-        stage_idx,
-        runtime_slot,
-        obj,
-    ))
+    Some(sprite)
 }
 
 fn collect_standalone_button_decided_actions_recursive(
@@ -10349,18 +10433,9 @@ fn object_button_hit_sort_key_from_render(
         return None;
     }
     let runtime_slot = object_runtime_slot(obj_idx, obj);
-    let info = button_object_render_info(ids, gfx, stage_idx, obj_idx, obj);
-    let mut bound = fetch_bound_render_sprites_for_hit(layers, gfx, stage_idx, runtime_slot, obj);
-    for rs in &mut bound {
-        apply_button_object_render_info_to_sprite(&mut rs.sprite, &info);
-        if matches!(obj.backend, globals::ObjectBackend::Number { .. }) {
-            apply_object_backend_sprite_local_offset(obj, rs.sprite_id, &mut rs.sprite);
-        }
-        if let Some(parent) = parent_state {
-            let dummy = ObjectRenderInfo::default();
-            apply_parent_render_state_to_sprite(&mut rs.sprite, &dummy, &parent);
-        }
-        finalize_button_object_center_rep_to_sprite(&mut rs.sprite, &info);
+    let bound =
+        object_button_bound_hit_sprites(layers, gfx, ids, stage_idx, obj_idx, obj, &parent_state);
+    for rs in &bound {
         if hit_test_render_sprite(images, &rs.sprite, mx, my, obj.button.alpha_test) {
             // C_elm_object::frame() submits `m_op.obp.sorter + parent_trp->sorter`
             // for every object in the tree, so a nested button always outranks the
@@ -10397,8 +10472,8 @@ fn object_button_hit_sort_key_from_render(
         }
     }
 
-    if bound.is_empty() {
-        return object_button_effective_gfx_hit(
+    if bound.is_empty()
+        && let Some(sprite) = object_button_fallback_sprite(
             images,
             layers,
             gfx,
@@ -10406,12 +10481,47 @@ fn object_button_hit_sort_key_from_render(
             stage_idx,
             runtime_slot,
             obj,
-            mx,
-            my,
             parent_state,
-        );
+        )
+        && hit_test_render_sprite(images, &sprite, mx, my, obj.button.alpha_test)
+    {
+        return Some(object_button_sort_key(ids, gfx, stage_idx, runtime_slot, obj));
     }
     None
+}
+
+fn object_button_bound_hit_sprites(
+    layers: &LayerManager,
+    gfx: &graphics::GfxRuntime,
+    ids: &constants::RuntimeConstants,
+    stage_idx: i64,
+    obj_idx: usize,
+    obj: &globals::ObjectState,
+    parent_state: &Option<ParentRenderState>,
+) -> Vec<RenderSprite> {
+    let info = button_object_render_info(ids, gfx, stage_idx, obj_idx, obj);
+    let mut bound = fetch_bound_render_sprites_for_hit(
+        layers,
+        gfx,
+        stage_idx,
+        object_runtime_slot(obj_idx, obj),
+        obj,
+    );
+    for rs in &mut bound {
+        apply_button_object_render_info_to_sprite(&mut rs.sprite, &info);
+        if matches!(obj.backend, globals::ObjectBackend::Number { .. }) {
+            apply_object_backend_sprite_local_offset(obj, rs.sprite_id, &mut rs.sprite);
+        }
+        if let Some(parent) = parent_state {
+            apply_parent_render_state_to_sprite(
+                &mut rs.sprite,
+                &ObjectRenderInfo::default(),
+                parent,
+            );
+        }
+        finalize_button_object_center_rep_to_sprite(&mut rs.sprite, &info);
+    }
+    bound
 }
 
 fn button_parent_render_state(
@@ -16752,6 +16862,58 @@ pub(crate) mod opd {
             }
         });
     }
+}
+
+#[cfg(test)]
+mod upstream_runtime_tests {
+    use super::*;
+
+    #[test]
+    fn backlog_scrolls_with_directions_and_a_held_pointer_drag() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
+            "#MSGBK_ITEM.SLIDER.POS=280,20,400",
+        ));
+        let mut history = globals::MsgBackState::default();
+        for index in 0..40 {
+            history.add_msg(&format!("History entry {index}"), "", 0, 0);
+            history.next();
+        }
+        ctx.globals.msgbk_forms.insert(ctx.ids.form_global_msgbk, history);
+        ctx.globals.syscom.msg_back_open = true;
+        let layout = ctx.build_msg_back_layout();
+        ctx.msg_back_initialize_open_state(&layout);
+
+        let last = ctx.globals.syscom.msg_back_target_no;
+        assert!(!ctx.on_compatibility_key_down(input::VmKey::ArrowUp));
+        assert!(ctx.globals.syscom.msg_back_target_no < last);
+        assert!(!ctx.on_compatibility_key_down(input::VmKey::ArrowDown));
+        assert_eq!(ctx.globals.syscom.msg_back_target_no, last);
+
+        let projection = ctx.build_msg_back_projection().unwrap();
+        let x = projection.window_x + projection.slider_pos.0;
+        let y = projection.window_y + projection.slider_pos.1;
+        ctx.ui.set_msg_back_projection(Some(projection));
+        ctx.ui.msg_back.slider = ui::MsgBackButtonRuntime {
+            image: Some(ctx.images.solid_rgba((255, 255, 255, 255))),
+            size: Some((12, 12)),
+            center: Some((0, 0)),
+            ..Default::default()
+        };
+
+        ctx.on_mouse_move(x, y);
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.msg_back_slider_dragging);
+        ctx.on_mouse_move(x, y - 50);
+        assert!(ctx.globals.syscom.msg_back_target_no < last);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert!(!ctx.globals.syscom.msg_back_slider_dragging);
+        let scroll = ctx.globals.syscom.msg_back_scroll_pos;
+        ctx.on_mouse_move(x, y - 100);
+        assert_eq!(ctx.globals.syscom.msg_back_scroll_pos, scroll);
+        assert!(ctx.globals.syscom.msg_back_open);
+    }
+
 }
 
 #[cfg(test)]
