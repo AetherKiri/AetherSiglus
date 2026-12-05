@@ -535,6 +535,27 @@ impl SiglusHost {
         self.script_needs_pump = true;
     }
 
+    #[cfg(target_os = "horizon")]
+    pub(crate) fn controller_key_down(&mut self, key: VmKey) -> bool {
+        if self.native_messagebox_pending() {
+            return true;
+        }
+        let consumed = self.vm.ctx.on_compatibility_key_down(key);
+        self.script_needs_pump = true;
+        consumed
+    }
+
+    #[cfg(target_os = "horizon")]
+    pub(crate) fn controller_cursor(&mut self, visible: bool) {
+        self.vm.ctx.controller_cursor_visible = visible;
+    }
+
+    #[cfg(target_os = "horizon")]
+    pub(crate) fn mouse_position(&self) -> Option<(i32, i32)> {
+        let input = &self.vm.ctx.input;
+        input.has_mouse_position().then_some((input.mouse_x, input.mouse_y))
+    }
+
     pub fn key_down_code(&mut self, code: i32) {
         if let Some(key) = vm_key_from_platform_code(code) {
             self.key_down(key);
@@ -553,11 +574,10 @@ impl SiglusHost {
     }
 
     pub fn joypad_button(&mut self, button: usize, pressed: bool) {
-        if pressed {
-            self.vm.ctx.input.on_joypad_key_down(button);
-        } else {
-            self.vm.ctx.input.on_joypad_key_up(button);
+        if self.vm.ctx.globals.system.messagebox_modal.as_ref().is_some_and(|modal| modal.native_pending) {
+            return;
         }
+        self.vm.ctx.on_joypad_button(button, pressed);
         self.vm.ctx.sync_script_input_from_runtime();
         self.script_needs_pump = true;
     }

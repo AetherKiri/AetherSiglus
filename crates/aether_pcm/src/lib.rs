@@ -1,9 +1,9 @@
-//! Kira PCM output bridge for AetherKiri.
+//! Kira PCM output shared by Aether's VisualArts runtimes.
 //!
 //! Replaces the cpal device backend with an in-process mixer backend: kira
 //! renders into a lock-protected FIFO of interleaved stereo f32 samples and
 //! the C++ provider (`bridge/siglus_runtime/src/siglus_audio_output.cpp`)
-//! drains it through the FFI below and feeds it to an SDL2 audio device.
+//! drains it through the FFI below and feeds it to the OpenAL stream.
 //!
 //! This sidesteps ALSA/cpal device selection entirely (the reason embedded
 //! startup logged "snd_pcm_open failed ... No such device") while keeping all
@@ -11,8 +11,7 @@
 
 use kira::manager::{AudioManager, AudioManagerSettings};
 
-/// Renderer runs at this fixed rate; SDL opens its device at the same rate
-/// (PipeWire/Pulse resample natively if the sink differs).
+/// The OpenAL stream consumes this sample rate.
 pub const HOST_SAMPLE_RATE: u32 = 48000;
 
 // ---------------------------------------------------------------------------

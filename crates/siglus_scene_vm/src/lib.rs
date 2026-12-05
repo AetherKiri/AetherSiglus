@@ -58,7 +58,7 @@ pub mod pump_host;
 
 pub mod display_ffi;
 
-pub mod aether_audio_bridge;
+pub use aether_pcm as aether_audio_bridge;
 #[cfg(any(
     target_os = "macos",
     target_os = "windows",

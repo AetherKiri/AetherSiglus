@@ -351,9 +351,7 @@ impl Default for SystemRuntimeState {
         Self {
             active_flag: true,
             debug_flag: false,
-            language_code: crate::perf_flags::value("SIGLUS_LANGUAGE")
-                .map(|s| s.to_string())
-                .unwrap_or("JP".to_string()),
+            language_code: "JP".to_owned(),
             debug_logs: Vec::new(),
             dummy_checks: HashSet::new(),
             bench_dialogs: Vec::new(),

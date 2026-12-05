@@ -1,0 +1,32 @@
+[package]
+name = "uk2"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aether_pcm = { path = "../aether_pcm", optional = true }
+ab_glyph = "0.2.32"
+anyhow.workspace = true
+chrono.workspace = true
+image.workspace = true
+bytemuck.workspace = true
+encoding_rs = "0.8"
+game_fs = { path = "../game_fs" }
+kira.workspace = true
+log.workspace = true
+pollster = { workspace = true, optional = true }
+wgpu = { version = "=30.0.1", features = ["wgsl"], optional = true }
+winit = { version = "=0.31.0-beta.3", optional = true }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "uk2_player"
+path = "src/bin/uk2_player.rs"
+required-features = ["desktop-player"]
+
+[features]
+desktop-player = ["dep:pollster", "dep:wgpu", "dep:winit"]
+aether-audio = ["dep:aether_pcm"]
