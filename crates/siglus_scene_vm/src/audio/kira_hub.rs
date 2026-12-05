@@ -173,10 +173,12 @@ impl AudioHub {
         }
     }
 
+    pub(crate) fn track_amplitude(&self, kind: TrackKind) -> f64 {
+        f64::from(self.track_base(kind)) * f64::from(self.track_master(kind)) / (255.0 * 255.0)
+    }
+
     fn apply_track_volume(&mut self, kind: TrackKind) {
-        let base = self.track_base(kind) as f64 / 255.0;
-        let master = self.track_master(kind) as f64 / 255.0;
-        let amp = base * master;
+        let amp = self.track_amplitude(kind);
         let Some(track) = self.track_mut(kind) else {
             return;
         };

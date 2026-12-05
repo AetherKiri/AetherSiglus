@@ -527,9 +527,7 @@ impl SfxEngine {
             if loop_flag {
                 data = data.loop_region(0.0..);
             } else {
-                // Short one-shot effects start/stop at sample discontinuities and
-                // pop through the Kira resampler unless a brief built-in ramp is
-                // applied at the beginning (and the end is faded by the handle).
+                // Smooth the onset of a one-shot without changing its recorded envelope.
                 data = data.fade_in_tween(Slot::tween_for_ms(4));
             }
             let mut new_handle = audio.play_static(self.track_kind, data)?;
@@ -543,14 +541,6 @@ impl SfxEngine {
                     .set_volume(Volume::Amplitude(amplitude), Slot::tween_for_ms(fade_in_ms));
             } else {
                 let _ = new_handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
-                if !loop_flag {
-                    if let Some(ms) = duration_ms.filter(|ms| *ms > 40) {
-                        let _ = new_handle.set_volume(
-                            Volume::Amplitude(0.0),
-                            Slot::tween_for_ms((ms as i64) - 12),
-                        );
-                    }
-                }
             }
             handle = Some(new_handle);
         }

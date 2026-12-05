@@ -1,3 +1,4 @@
+pub mod host_media;
 use crate::platform_time::Duration;
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(any(feature="nfs", feature="smb"))]
@@ -266,6 +267,8 @@ impl Drop for OmvStreamState {
 /// - ASF/WMV (`.wmv`) via `wmv_decoder`
 /// - OMV (`.omv`) via `siglus_assets::omv`
 pub struct MovieManager {
+    pub(crate) media_backend: Option<host_media::MediaBackend>,
+    host_movie: Option<host_media::Playback>,
     project_dir: PathBuf,
     current_append_dir: String,
     current: Option<MovieInfo>,
@@ -407,6 +410,8 @@ impl MovieManager {
         Self {
             project_dir,
             current_append_dir: String::new(),
+            media_backend: None,
+            host_movie: None,
             current: None,
             cache: HashMap::new(),
             preview_cache: HashMap::new(),
@@ -426,7 +431,9 @@ impl MovieManager {
 
     pub fn reset_for_scene_restart(&mut self) {
         let preview_cache = std::mem::take(&mut self.preview_cache);
+        let media_backend = self.media_backend;
         *self = Self::new(self.project_dir.clone());
+        self.media_backend = media_backend;
         self.preview_cache = preview_cache;
     }
 
@@ -449,12 +456,49 @@ impl MovieManager {
     }
 
     pub fn stop(&mut self) {
+        self.host_movie = None;
         self.current = None;
         self.mpeg2_streams.clear();
         self.mpeg2_audio_tasks.clear();
         self.wmv_streams.clear();
         self.wmv_audio_tasks.clear();
         self.omv_streams.clear();
+    }
+
+    pub(crate) fn play_global(
+        &mut self,
+        name: &str,
+        wait: bool,
+        key_skip: bool,
+        gain: f64,
+    ) -> Result<MovieInfo> {
+        let path = self.resolve_mov_path_cached(name)?;
+        if let Some(backend) = self.media_backend
+            && read_file_prefix(&path, 12)?.get(4..8) == Some(b"ftyp")
+        {
+            self.host_movie = Some(host_media::Playback::open(backend, &path, gain)?);
+            let info = MovieInfo {
+                path,
+                width: None,
+                height: None,
+                fps: None,
+                decoded_frames: None,
+                audio_duration_ms: None,
+            };
+            self.current = Some(info.clone());
+            return Ok(info);
+        }
+        self.play(name, wait, key_skip)
+    }
+
+    pub(crate) fn poll_host_movie(&mut self, gain: f64) -> Option<Result<host_media::HostFrame>> {
+        self.host_movie.as_mut().map(|movie| movie.frame(gain))
+    }
+
+    pub(crate) fn pause_host_movie(&mut self, paused: bool) {
+        if let Some(movie) = self.host_movie.as_mut() {
+            movie.pause(paused);
+        }
     }
 
     pub fn prepare(&mut self, file_name: &str) -> Result<MovieInfo> {

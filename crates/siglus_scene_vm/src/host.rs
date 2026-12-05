@@ -422,6 +422,7 @@ impl SiglusHost {
             self.vm.ctx.globals.system.active_flag = true;
             self.script_needs_pump = true;
         }
+        self.vm.ctx.movie.pause_host_movie(paused);
         #[cfg(not(target_arch = "wasm32"))]
         crate::aether_audio_bridge::set_host_paused(paused);
     }

@@ -178,7 +178,7 @@ pub(crate) fn resolve_windows_case_insensitive_file(path: &Path) -> Result<Optio
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
-        if let Some(variant) = crate::lang_variant::map_file_candidate(path) {
+        for variant in crate::lang_variant::file_candidates(path) {
             if wasm_path_is_file(&variant) {
                 crate::lang_variant::note_variant_file_used(path, &variant);
                 return Ok(Some(variant));
@@ -205,7 +205,7 @@ fn resolve_windows_case_insensitive_file_uncached(path: &Path) -> Result<Option<
     // Language variant packages (e.g. localized sibling files) win over the
     // original file when they exist; the result is cached like any other
     // resolution.
-    if let Some(variant) = crate::lang_variant::map_file_candidate(path) {
+    for variant in crate::lang_variant::file_candidates(path) {
         if let Some(resolved) = resolve_windows_case_insensitive_path(&variant)? {
             if resolved.is_file() {
                 crate::lang_variant::note_variant_file_used(path, &resolved);

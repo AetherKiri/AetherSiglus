@@ -2162,7 +2162,9 @@ impl CommandContext {
         self.pcm = PcmEngine::new(self.project_dir.clone());
         self.se = SeEngine::new(self.project_dir.clone());
         self.movie.reset_for_scene_restart();
+        let packed_reader = self.images.packed_reader;
         self.images = ImageManager::new(self.project_dir.clone());
+        self.images.packed_reader = packed_reader;
         self.mouse_cursor_cache.clear();
         #[cfg(target_os = "horizon")]
         {
@@ -7899,7 +7901,19 @@ impl CommandContext {
             }
         };
 
-        let polled = match self.movie.poll_global_movie_frame(&file_name, timer_ms) {
+        use crate::movie::host_media::HostFrame;
+        let gain = self.audio.track_amplitude(crate::audio::TrackKind::Mov);
+        let result = match self.movie.poll_host_movie(gain) {
+            Some(Ok(HostFrame::Ended)) => {
+                self.close_global_movie_runtime();
+                return;
+            }
+            Some(Ok(HostFrame::Waiting)) => return,
+            Some(Ok(HostFrame::Ready(frame))) => Ok(Some(frame)),
+            Some(Err(error)) => Err(error),
+            None => self.movie.poll_global_movie_frame(&file_name, timer_ms),
+        };
+        let polled = match result {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 // Native Siglus starts MOV playback without blocking the UI thread.

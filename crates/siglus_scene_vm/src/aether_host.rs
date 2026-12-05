@@ -286,6 +286,37 @@ pub unsafe extern "C" fn siglus_ak_set_cache_path(handle: *mut SiglusAetherHost,
     SIGLUS_AK_OK
 }
 
+/// The reader and context must remain valid until the open session is closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ak_set_image_reader(
+    handle: *mut SiglusAetherHost,
+    context: *mut c_void,
+    read: Option<crate::image_manager::PackedImageRead>,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return SIGLUS_AK_INVALID_ARGUMENT;
+    };
+    handle.with_inner(|host| {
+        if crate::lang_variant::localized_files_enabled() {
+            host.vm_mut().ctx.images.packed_reader =
+                read.map(|read| crate::image_manager::PackedImageReader { context, read });
+        }
+    })
+}
+
+/// Install a movie backend for the open session. Its context must outlive that session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ak_set_media_backend(
+    handle: *mut SiglusAetherHost,
+    backend: *const crate::movie::host_media::MediaBackend,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return SIGLUS_AK_INVALID_ARGUMENT;
+    };
+    let backend = unsafe { backend.as_ref() }.copied();
+    handle.with_inner(|host| host.vm_mut().ctx.movie.media_backend = backend)
+}
+
 /// Builds the offscreen renderer and boots the scene VM for `game_root_utf8`.
 /// Loading is synchronous and may take several seconds for large games.
 ///
