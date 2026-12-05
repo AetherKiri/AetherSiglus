@@ -8,6 +8,11 @@ description = "Shared launcher layer for the app builds: engine detection, title
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
 
+[features]
+default = ["desktop-player"]
+desktop-player = ["dep:winit", "dep:wgpu", "dep:pollster"]
+aether = ["avg32/aether-audio", "reallive/aether-audio", "uk2/aether-audio"]
+
 [dependencies]
 anyhow.workspace = true
 log.workspace = true
@@ -23,9 +28,9 @@ siglus_scene_vm = { path = "../siglus_scene_vm" }
 uk2 = { path = "../uk2" }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
-winit.workspace = true
-wgpu.workspace = true
-pollster.workspace = true
+winit = { version = "=0.31.0-beta.3", optional = true }
+wgpu = { version = "=30.0.1", features = ["wgsl"], optional = true }
+pollster = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen = "0.2"
@@ -34,7 +39,7 @@ js-sys = "0.3"
 [[bin]]
 name = "game_launcher_run"
 path = "src/bin/game_launcher_run.rs"
-required-features = []
+required-features = ["desktop-player"]
 
 [lints]
 workspace = true

@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aether_pcm = { path = "../aether_pcm", optional = true }
 game_fs = { path = "../game_fs" }
 web-time = "1.1"
 anyhow.workspace = true
+log.workspace = true
 chrono.workspace = true
 encoding_rs = "0.8"
 engine-detect = { path = "../engine-detect" }
@@ -18,6 +20,7 @@ chrono = { workspace = true, features = ["wasmbind"] }
 cpal = { version = "0.15", features = ["wasm-bindgen"] }
 
 [features]
+aether-audio = ["dep:aether_pcm"]
 desktop-player = ["dep:bytemuck", "dep:clap", "dep:pollster", "dep:wgpu", "dep:winit"]
 
 [target.'cfg(not(target_os = "horizon"))'.dependencies]
@@ -26,8 +29,8 @@ oxideav-cinepak = { version = "0.0.3", default-features = false }
 bytemuck = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
-wgpu = { workspace = true, optional = true }
-winit = { workspace = true, optional = true }
+wgpu = { version = "=30.0.1", features = ["wgsl"], optional = true }
+winit = { version = "=0.31.0-beta.3", optional = true }
 
 [[bin]]
 name = "avg32_player"

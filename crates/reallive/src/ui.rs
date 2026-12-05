@@ -345,6 +345,10 @@ impl LongOp for NameEntry {
     fn name(&self) -> &'static str {
         "name entry"
     }
+
+    fn accepts_text(&self) -> bool {
+        true
+    }
 }
 
 /// The built-in system command menu (right click without `#CANCELCALL`).

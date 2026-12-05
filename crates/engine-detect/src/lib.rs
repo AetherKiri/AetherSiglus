@@ -15,6 +15,7 @@
 
 use std::fmt;
 use std::io;
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -225,22 +226,38 @@ fn foldname(gameexe: &[u8]) -> Option<(String, String)> {
 }
 
 fn classify_seen_archive(path: &Path) -> EngineKind {
-    let Ok(data) = game_fs::read(path) else {
+    let Ok(mut file) = game_fs::open(path) else {
         return EngineKind::Unknown;
     };
-    if data.starts_with(AVG32_ARCHIVE_MAGIC) {
+    let mut magic = [0; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return EngineKind::Unknown;
+    }
+    if magic == AVG32_ARCHIVE_MAGIC {
         return EngineKind::Avg32;
     }
-    if data.len() >= REALLIVE_TOC_ENTRIES * 8 {
+    let table_size = REALLIVE_TOC_ENTRIES * 8;
+    let Ok(file_size) = file.seek(SeekFrom::End(0)) else {
+        return EngineKind::Unknown;
+    };
+    if file_size >= table_size as u64 && file.seek(SeekFrom::Start(0)).is_ok() {
+        let mut data = vec![0; table_size];
+        if file.read_exact(&mut data).is_err() {
+            return EngineKind::Unknown;
+        }
         let mut valid = 0;
         for index in 0..REALLIVE_TOC_ENTRIES {
             let at = index * 8;
-            let offset = u32_at(&data, at) as usize;
-            let length = u32_at(&data, at + 4) as usize;
-            if offset == 0 || length < 4 || offset.saturating_add(length) > data.len() {
+            let offset = u64::from(u32_at(&data, at));
+            let length = u64::from(u32_at(&data, at + 4));
+            if offset < table_size as u64 || length < 4 || offset + length > file_size {
                 continue;
             }
-            if !REALLIVE_HEADER_SIZES.contains(&u32_at(&data, offset)) {
+            let mut header = [0; 4];
+            if file.seek(SeekFrom::Start(offset)).is_err()
+                || file.read_exact(&mut header).is_err()
+                || !REALLIVE_HEADER_SIZES.contains(&u32::from_le_bytes(header))
+            {
                 return EngineKind::Unknown;
             }
             valid += 1;

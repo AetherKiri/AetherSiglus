@@ -52,6 +52,10 @@ pub trait LongOp: std::fmt::Debug {
     fn step(&mut self, machine: &mut Machine) -> Result<bool>;
 
     fn name(&self) -> &'static str;
+
+    fn accepts_text(&self) -> bool {
+        false
+    }
 }
 
 /// What an opcode did to the instruction pointer.

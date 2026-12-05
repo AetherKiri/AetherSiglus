@@ -16,7 +16,10 @@ use crate::ini::Ini;
 use crate::resource::Avg32Resources;
 
 #[cfg(not(target_os = "horizon"))]
-use kira::manager::backend::DefaultBackend;
+#[cfg(feature = "aether-audio")]
+use aether_pcm::HostBackend;
+#[cfg(not(feature = "aether-audio"))]
+use kira::manager::backend::DefaultBackend as HostBackend;
 #[cfg(not(target_os = "horizon"))]
 use kira::manager::{AudioManager, AudioManagerSettings};
 #[cfg(not(target_os = "horizon"))]
@@ -45,7 +48,7 @@ pub const CHANNEL_SE: usize = 3;
 
 pub struct Sound {
     #[cfg(not(target_os = "horizon"))]
-    manager: Option<AudioManager<DefaultBackend>>,
+    manager: Option<AudioManager<HostBackend>>,
     bgm: Option<Handle>,
     bgm_name: String,
     bgm_loop: bool,
@@ -94,7 +97,7 @@ impl Sound {
             manager: if std::env::var_os("AVG32_NO_AUDIO").is_some() {
                 None
             } else {
-                AudioManager::new(AudioManagerSettings::default()).ok()
+                AudioManager::<HostBackend>::new(AudioManagerSettings::default()).ok()
             },
             bgm: None,
             bgm_name: String::new(),

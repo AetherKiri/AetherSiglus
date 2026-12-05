@@ -357,6 +357,16 @@ pub fn detect_version(ini: &Ini, root: &std::path::Path) -> i32 {
 
 impl System {
     pub fn new(game: Avg32Game, clock: Clock, audio: bool, persist: bool) -> Self {
+        Self::new_with_save_dir(game, clock, audio, persist, None)
+    }
+
+    pub(crate) fn new_with_save_dir(
+        game: Avg32Game,
+        clock: Clock,
+        audio: bool,
+        persist: bool,
+        save_dir: Option<&std::path::Path>,
+    ) -> Self {
         let version = detect_version(&game.ini, &game.layout.root);
         let root = game.layout.root.clone();
         let names = std::array::from_fn(|index| nls::encode(&game.ini.names[index]));
@@ -376,10 +386,20 @@ impl System {
         } else {
             game.ini.save_file.clone()
         };
-        let save_path = std::env::var_os("AVG32_SAVE_DIR")
+        let save_path = save_dir
             .map(PathBuf::from)
+            .or_else(|| std::env::var_os("AVG32_SAVE_DIR").map(PathBuf::from))
             .unwrap_or_else(|| root.clone())
-            .join(save_name);
+            .join(&save_name);
+        if persist && save_dir.is_some() && !save_path.exists()
+            && let Some(original) = engine_detect::find_case_insensitive(&root, &save_name)
+            && original.is_file()
+        {
+            // Keep the Windows save in place and open a game-local copy.
+            if let Err(error) = std::fs::copy(original, &save_path) {
+                log::warn!("AVG32: could not import original save: {error}");
+            }
+        }
         let sound = if audio {
             Sound::new(&root)
         } else {

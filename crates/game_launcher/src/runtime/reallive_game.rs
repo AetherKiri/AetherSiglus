@@ -15,9 +15,10 @@ pub struct RealLiveGame {
 }
 
 impl RealLiveGame {
-    pub fn open(root: &Path, nls: Nls) -> Result<Self> {
+    pub fn open(root: &Path, nls: Nls, save_dir: Option<&Path>) -> Result<Self> {
         let mut options = EngineOptions::new(root);
         options.nls = nls.to_reallive();
+        options.save_dir = save_dir.map(Path::to_owned);
         let engine = Engine::open(options)?;
         let size = (
             engine.machine.sys.gfx.width.max(1) as u32,
@@ -120,6 +121,10 @@ impl FramebufferGame for RealLiveGame {
 
     fn cursor_visible(&self) -> bool {
         self.engine.machine.sys.cursor_visible
+    }
+
+    fn text_input_active(&self) -> bool {
+        self.engine.machine.current_long_op().is_some_and(|op| op.accepts_text())
     }
 
     fn title(&self) -> String {

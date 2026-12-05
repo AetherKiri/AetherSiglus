@@ -64,6 +64,31 @@ impl GameKey {
             _ => return None,
         })
     }
+
+    /// Maps the Windows virtual keys used by Aether's provider ABI.
+    pub fn from_virtual_key(code: u32) -> Option<Self> {
+        Some(match code {
+            0x08 => Self::Backspace,
+            0x09 => Self::Tab,
+            0x0d => Self::Enter,
+            0x10 => Self::Shift,
+            0x11 => Self::Ctrl,
+            0x1b => Self::Escape,
+            0x20 => Self::Space,
+            0x21 => Self::PageUp,
+            0x22 => Self::PageDown,
+            0x23 => Self::End,
+            0x24 => Self::Home,
+            0x25 => Self::Left,
+            0x26 => Self::Up,
+            0x27 => Self::Right,
+            0x28 => Self::Down,
+            0x70..=0x7b => Self::F((code - 0x6f) as u8),
+            0x30..=0x39 | 0x41..=0x5a => Self::Char(char::from_u32(code)?),
+            0x60..=0x69 => Self::Char(char::from_u32(code - 0x30)?),
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,10 +102,17 @@ pub trait FramebufferGame {
     fn size(&self) -> (u32, u32);
     /// Advances the game by one display frame; `false` once it has ended.
     fn step(&mut self, dt_ms: u32) -> bool;
+    fn step_checked(&mut self, dt_ms: u32) -> Result<bool> {
+        Ok(self.step(dt_ms))
+    }
+    fn pause(&mut self, _paused: bool) {}
     /// The current RGBA8 frame, `size().0 * size().1 * 4` bytes.
     fn frame(&self) -> &[u8];
     fn pointer_move(&mut self, x: i32, y: i32);
     fn pointer_button(&mut self, button: PointerButton, pressed: bool);
+    fn cancel_pointer(&mut self, button: PointerButton) {
+        self.pointer_button(button, false);
+    }
     fn wheel(&mut self, up: bool);
     fn key(&mut self, key: GameKey, pressed: bool);
     fn text(&mut self, text: &str);
@@ -89,12 +121,24 @@ pub trait FramebufferGame {
         true
     }
     fn title(&self) -> String;
+    fn text_input_active(&self) -> bool {
+        false
+    }
     /// Saves persistent data and stops audio.
     fn shutdown(&mut self);
 }
 
 /// Opens a game with the runtime of its engine.
 pub fn open(root: &Path, engine: EngineKind, nls: Option<Nls>) -> Result<Box<dyn FramebufferGame>> {
+    open_with_save_dir(root, engine, nls, None)
+}
+
+pub fn open_with_save_dir(
+    root: &Path,
+    engine: EngineKind,
+    nls: Option<Nls>,
+    save_dir: Option<&Path>,
+) -> Result<Box<dyn FramebufferGame>> {
     let engine = if engine == EngineKind::Unknown {
         engine_detect::detect(root)?
     } else {
@@ -105,10 +149,10 @@ pub fn open(root: &Path, engine: EngineKind, nls: Option<Nls>) -> Result<Box<dyn
     }
     let nls = Nls::for_engine(engine, nls);
     Ok(match engine {
-        EngineKind::Avg32 => Box::new(avg32_game::Avg32Game::open(root, nls)?),
-        EngineKind::RealLive => Box::new(reallive_game::RealLiveGame::open(root, nls)?),
+        EngineKind::Avg32 => Box::new(avg32_game::Avg32Game::open(root, nls, save_dir)?),
+        EngineKind::RealLive => Box::new(reallive_game::RealLiveGame::open(root, nls, save_dir)?),
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        EngineKind::Uk2 => Box::new(uk2_game::Uk2FramebufferGame::open(root, nls)?),
+        EngineKind::Uk2 => Box::new(uk2_game::Uk2FramebufferGame::open(root, nls, save_dir)?),
         EngineKind::Siglus => {
             bail!("SiglusEngine games run through the Siglus platform host")
         }

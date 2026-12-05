@@ -14,13 +14,15 @@ pub struct Avg32Game {
 }
 
 impl Avg32Game {
-    pub fn open(root: &Path, nls: Nls) -> Result<Self> {
-        let engine = Avg32Engine::open(
+    pub fn open(root: &Path, nls: Nls, save_dir: Option<&Path>) -> Result<Self> {
+        let engine = Avg32Engine::open_with_save_dir(
             root,
             EngineOptions {
                 nls: nls.to_avg32(),
+                virtual_clock: save_dir.is_some(),
                 ..EngineOptions::default()
             },
+            save_dir,
         )?;
         Ok(Self {
             engine,
@@ -51,10 +53,11 @@ impl FramebufferGame for Avg32Game {
         (AVG32_WIDTH, AVG32_HEIGHT)
     }
 
-    fn step(&mut self, _dt_ms: u32) -> bool {
+    fn step(&mut self, dt_ms: u32) -> bool {
         if self.ended {
             return false;
         }
+        self.engine.advance_clock(u64::from(dt_ms));
         self.engine.tick();
         for warning in self.engine.take_warnings() {
             log::warn!("avg32: {warning}");
@@ -86,6 +89,8 @@ impl FramebufferGame for Avg32Game {
         }
     }
 
+    fn cancel_pointer(&mut self, _button: PointerButton) {}
+
     fn wheel(&mut self, up: bool) {
         self.engine.wheel(up);
     }
@@ -108,6 +113,10 @@ impl FramebufferGame for Avg32Game {
 
     fn cursor_visible(&self) -> bool {
         self.engine.cursor_visible()
+    }
+
+    fn text_input_active(&self) -> bool {
+        self.engine.system().name_input.is_some()
     }
 
     fn title(&self) -> String {

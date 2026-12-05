@@ -14,6 +14,7 @@ smb = ["dep:game-network", "game-network/smb", "siglus_assets/smb"]
 [dependencies]
 game-network = { path = "../game-network", optional = true, default-features = false }
 anyhow.workspace = true
+aether_pcm = { path = "../aether_pcm" }
 clap.workspace = true
 bytemuck.workspace = true
 image = { workspace = true, features = ["ico"] }

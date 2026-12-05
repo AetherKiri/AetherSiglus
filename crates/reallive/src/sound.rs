@@ -17,7 +17,10 @@ use crate::resource::{Kind, Resources};
 use crate::settings::{Settings, channel};
 
 #[cfg(not(target_os = "horizon"))]
-use kira::manager::backend::DefaultBackend;
+#[cfg(feature = "aether-audio")]
+use aether_pcm::HostBackend;
+#[cfg(not(feature = "aether-audio"))]
+use kira::manager::backend::DefaultBackend as HostBackend;
 #[cfg(not(target_os = "horizon"))]
 use kira::manager::{AudioManager, AudioManagerSettings};
 #[cfg(not(target_os = "horizon"))]
@@ -456,7 +459,7 @@ pub const WAV_CHANNELS: usize = 16;
 
 pub struct Sound {
     #[cfg(not(target_os = "horizon"))]
-    manager: Option<AudioManager<DefaultBackend>>,
+    manager: Option<AudioManager<HostBackend>>,
     tracks: HashMap<String, Track>,
     /// `#SE.nnn`: file and channel.
     se_table: BTreeMap<i32, (String, i32)>,
@@ -541,7 +544,7 @@ impl Sound {
         Self {
             #[cfg(not(target_os = "horizon"))]
             manager: if device && std::env::var_os("REALLIVE_NO_AUDIO").is_none() {
-                AudioManager::new(AudioManagerSettings::default()).ok()
+                AudioManager::<HostBackend>::new(AudioManagerSettings::default()).ok()
             } else {
                 None
             },

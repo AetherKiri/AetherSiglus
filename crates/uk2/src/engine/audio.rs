@@ -7,7 +7,10 @@ use anyhow::{Context, Result};
 use kira::Frame;
 use kira::OutputDestination;
 use kira::clock::clock_info::ClockInfoProvider;
-use kira::manager::backend::DefaultBackend;
+#[cfg(feature = "aether-audio")]
+use aether_pcm::HostBackend;
+#[cfg(not(feature = "aether-audio"))]
+use kira::manager::backend::DefaultBackend as HostBackend;
 use kira::manager::{AudioManager, AudioManagerSettings};
 use kira::modulator::value_provider::ModulatorValueProvider;
 use kira::sound::{Sound, SoundData};
@@ -82,14 +85,14 @@ impl SoundData for PmdSoundData {
 
 /// Plays the scores the engine hands to its music driver.
 pub struct MusicPlayer {
-    _manager: AudioManager<DefaultBackend>,
+    _manager: AudioManager<HostBackend>,
     shared: Arc<Mutex<Shared>>,
     score: Option<Vec<u8>>,
 }
 
 impl MusicPlayer {
     pub fn new() -> Result<Self> {
-        let mut manager = AudioManager::<DefaultBackend>::new(AudioManagerSettings::default())
+        let mut manager = AudioManager::<HostBackend>::new(AudioManagerSettings::default())
             .context("open audio device")?;
         let shared = Arc::new(Mutex::new(Shared {
             pmd: Pmd::new(),

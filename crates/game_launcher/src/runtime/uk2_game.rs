@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -22,17 +22,30 @@ struct Shared {
     events: VecDeque<HostEvent>,
     finished: bool,
     error: Option<String>,
+    paused_since: Option<Instant>,
+    paused_time: Duration,
+    stopping: bool,
+}
+
+#[derive(Default)]
+struct Channel {
+    state: Mutex<Shared>,
+    wake: Condvar,
 }
 
 struct ThreadPlatform {
     start: Instant,
-    shared: Arc<Mutex<Shared>>,
+    shared: Arc<Channel>,
     music: Option<MusicPlayer>,
 }
 
 impl ThreadPlatform {
     fn tick_at(&self, instant: Instant) -> u64 {
-        (instant.duration_since(self.start).as_secs_f64() * VSYNC_HZ) as u64
+        let shared = self.shared.state.lock().expect("uk2 state poisoned");
+        let running_time = shared.paused_since.unwrap_or(instant)
+            .saturating_duration_since(self.start)
+            .saturating_sub(shared.paused_time);
+        (running_time.as_secs_f64() * VSYNC_HZ) as u64
     }
 }
 
@@ -42,22 +55,26 @@ impl Platform for ThreadPlatform {
     }
 
     fn wait(&mut self) {
-        let next = (self.tick_at(Instant::now()) + 1) as f64 / VSYNC_HZ;
-        let target = self.start + Duration::from_secs_f64(next);
-        let now = Instant::now();
-        if target > now {
-            std::thread::sleep((target - now).min(Duration::from_millis(20)));
+        let shared = self.shared.state.lock().expect("uk2 state poisoned");
+        if shared.events.is_empty() && !shared.stopping {
+            let _wait = self.shared.wake.wait_timeout(shared, Duration::from_millis(4));
         }
     }
 
     fn poll_events(&mut self, events: &mut Vec<HostEvent>) {
-        if let Ok(mut shared) = self.shared.lock() {
+        let shared = self.shared.state.lock().expect("uk2 state poisoned");
+        let mut shared = self.shared.wake
+            .wait_while(shared, |state| state.paused_since.is_some() && !state.stopping)
+            .expect("uk2 state poisoned");
+        if shared.stopping {
+            events.push(HostEvent::Quit);
+        } else {
             events.extend(shared.events.drain(..));
         }
     }
 
     fn present(&mut self, rgba: &[u8]) {
-        if let Ok(mut shared) = self.shared.lock() {
+        if let Ok(mut shared) = self.shared.state.lock() {
             shared.frame.clear();
             shared.frame.extend_from_slice(rgba);
         }
@@ -71,7 +88,7 @@ impl Platform for ThreadPlatform {
 }
 
 pub struct Uk2FramebufferGame {
-    shared: Arc<Mutex<Shared>>,
+    shared: Arc<Channel>,
     frame: Vec<u8>,
     thread: Option<JoinHandle<()>>,
     ended: bool,
@@ -79,16 +96,15 @@ pub struct Uk2FramebufferGame {
 }
 
 impl Uk2FramebufferGame {
-    pub fn open(root: &Path, nls: Nls) -> Result<Self> {
-        let game = uk2::Uk2Game::open(root)?;
-        let title = root
-            .file_name()
+    pub fn open(root: &Path, nls: Nls, save_dir: Option<&Path>) -> Result<Self> {
+        let mut game = uk2::Uk2Game::open(root)?;
+        if let Some(save_dir) = save_dir {
+            game.set_save_dir(save_dir)?;
+        }
+        let title = root.file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "UK2".to_owned());
-        let shared = Arc::new(Mutex::new(Shared {
-            frame: vec![0; SCREEN_W * SCREEN_H * 4],
-            ..Shared::default()
-        }));
+        let shared = Arc::new(Channel::default());
         let thread_shared = Arc::clone(&shared);
         let text_nls = nls.to_uk2();
         let thread = std::thread::Builder::new()
@@ -106,7 +122,7 @@ impl Uk2FramebufferGame {
                     engine.set_text_encoding(text_nls);
                     engine.run()
                 });
-                let mut shared = thread_shared.lock().expect("uk2 state poisoned");
+                let mut shared = thread_shared.state.lock().expect("uk2 state poisoned");
                 if let Err(error) = result
                     && !Engine::quit_requested(&error)
                 {
@@ -125,8 +141,15 @@ impl Uk2FramebufferGame {
     }
 
     fn send(&self, event: HostEvent) {
-        if let Ok(mut shared) = self.shared.lock() {
+        let mut shared = self.shared.state.lock().expect("uk2 state poisoned");
+        if !shared.stopping && !shared.finished {
+            if matches!(event, HostEvent::MouseMove { .. })
+                && matches!(shared.events.back(), Some(HostEvent::MouseMove { .. }))
+            {
+                shared.events.pop_back();
+            }
             shared.events.push_back(event);
+            self.shared.wake.notify_one();
         }
     }
 }
@@ -169,29 +192,35 @@ impl FramebufferGame for Uk2FramebufferGame {
         (SCREEN_W as u32, SCREEN_H as u32)
     }
 
-    fn step(&mut self, _dt_ms: u32) -> bool {
+    fn step(&mut self, dt_ms: u32) -> bool {
+        self.step_checked(dt_ms).unwrap_or_else(|error| {
+            log::error!("uk2: {error:#}");
+            false
+        })
+    }
+
+    fn step_checked(&mut self, _dt_ms: u32) -> Result<bool> {
         if self.ended {
-            return false;
+            return Ok(false);
         }
-        let Ok(shared) = self.shared.lock() else {
-            self.ended = true;
-            return false;
-        };
+        let mut shared = self.shared.state.lock().expect("uk2 state poisoned");
         if shared.frame.len() == self.frame.len() {
             self.frame.copy_from_slice(&shared.frame);
         }
-        if shared.finished {
-            if let Some(error) = &shared.error {
-                log::error!("uk2: {error}");
-            }
-            drop(shared);
-            self.ended = true;
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
-            return false;
+        if let Some(error) = shared.error.take() {
+            anyhow::bail!("{error}");
         }
-        true
+        Ok(!shared.finished)
+    }
+
+    fn pause(&mut self, paused: bool) {
+        let mut shared = self.shared.state.lock().expect("uk2 state poisoned");
+        if paused {
+            shared.paused_since.get_or_insert_with(Instant::now);
+        } else if let Some(start) = shared.paused_since.take() {
+            shared.paused_time += start.elapsed();
+            self.shared.wake.notify_one();
+        }
     }
 
     fn frame(&self) -> &[u8] {
@@ -232,8 +261,12 @@ impl FramebufferGame for Uk2FramebufferGame {
     }
 
     fn shutdown(&mut self) {
-        self.send(HostEvent::Quit);
         if let Some(thread) = self.thread.take() {
+            {
+                let mut shared = self.shared.state.lock().expect("uk2 state poisoned");
+                shared.stopping = true;
+                self.shared.wake.notify_one();
+            }
             let _ = thread.join();
         }
         self.ended = true;
