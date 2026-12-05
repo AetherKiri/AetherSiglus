@@ -829,12 +829,33 @@ pub fn save_dir(project_dir: &Path) -> PathBuf {
     if let Ok(Some(root)) = game_network::fs::user_root(project_dir) {
         return root;
     }
-    // Language variant packages may ship a per-language save directory
-    // (e.g. savedata -> save_chs); it is only used when it already exists.
     if let Some(dir) = crate::lang_variant::variant_save_dir(project_dir, "savedata") {
         return dir;
     }
-    project_dir.join("savedata")
+    let default = project_dir.join("savedata");
+    let localized = project_dir.join("savedata_zh");
+    // The official Chinese release keeps its Windows saves here. Keep using
+    // the previous Aether bank if the player has already made saves there.
+    if localized.is_dir() && !has_numbered_save(&default) {
+        return localized;
+    }
+    default
+}
+
+fn has_numbered_save(directory: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    entries.filter_map(|entry| entry.ok()).any(|entry| {
+        let name = entry.file_name();
+        let Some((number, extension)) = name.to_str().and_then(|name| name.split_once('.')) else {
+            return false;
+        };
+        number.len() == 4
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+            && extension.eq_ignore_ascii_case("sav")
+            && !entry.path().is_dir()
+    })
 }
 
 pub fn original_save_no(
