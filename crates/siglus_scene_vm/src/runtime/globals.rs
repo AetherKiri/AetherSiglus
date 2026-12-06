@@ -3477,7 +3477,7 @@ impl ObjectMovieState {
     pub fn tick(&mut self, past_game_time: i32, past_real_time: i32) {
         self.just_finished = false;
         self.just_looped = false;
-        if !self.playing || self.pause_flag || self.audio_id.is_some() {
+        if !self.playing || self.pause_flag || self.seeked || self.audio_id.is_some() {
             // The audio device is the master clock while a movie soundtrack is
             // active. Advancing a second wall/game clock here causes drift and
             // lets video reach EOS before the sound handle does.

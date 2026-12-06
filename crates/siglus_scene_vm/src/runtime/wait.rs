@@ -1180,15 +1180,16 @@ impl VmWait {
         }
 
         // Auto-clear GLOBAL.MOV waits when playback ends.
-        if self.global_movie {
-            if !globals.mov.playing {
-                if self.global_movie_return_value {
-                    self.pending_value = Some(Value::Int(0));
-                }
-                self.global_movie = false;
-                self.global_movie_key_skip = false;
-                self.global_movie_return_value = false;
+        if self.global_movie && !globals.mov.playing {
+            if self.global_movie_return_value {
+                self.pending_value = Some(Value::Int(0));
             }
+            self.global_movie = false;
+            if self.global_movie_key_skip {
+                self.waiting_for_key = false;
+            }
+            self.global_movie_key_skip = false;
+            self.global_movie_return_value = false;
         }
 
         // Auto-clear OBJECT movie waits when playback ends.
@@ -1207,6 +1208,9 @@ impl VmWait {
                     self.pending_value = Some(Value::Int(0));
                 }
                 self.movie = None;
+                if self.movie_key_skip {
+                    self.waiting_for_key = false;
+                }
                 self.movie_key_skip = false;
             }
         }
@@ -2390,6 +2394,29 @@ mod save_tests {
         assert!(!ctx.wait_poll());
         assert!(!ctx.wait.waiting_for_key());
         assert!(ctx.wait.audio.is_none());
+    }
+
+    #[test]
+    fn naturally_finished_key_movie_waits_return_zero() {
+        let mut ctx = crate::runtime::CommandContext::new(std::env::temp_dir());
+        ctx.globals.mov.playing = true;
+        ctx.wait.wait_global_movie(true, true);
+        assert!(ctx.wait_poll());
+        ctx.globals.mov.playing = false;
+        assert!(!ctx.wait_poll());
+        assert_eq!(ctx.stack.pop().and_then(|value| value.as_i64()), Some(0));
+
+        let mut object = super::ObjectState::default();
+        object.used = true;
+        object.movie.playing = true;
+        let stage = ctx.globals.stage_forms.entry(12).or_default();
+        stage.object_lists.insert(1, vec![object]);
+        ctx.wait.wait_object_movie(12, 1, 0, true, true);
+        assert!(ctx.wait_poll());
+        let stage = ctx.globals.stage_forms.get_mut(&12).unwrap();
+        stage.object_lists.get_mut(&1).unwrap()[0].movie.playing = false;
+        assert!(!ctx.wait_poll());
+        assert_eq!(ctx.stack.pop().and_then(|value| value.as_i64()), Some(0));
     }
 
     #[test]

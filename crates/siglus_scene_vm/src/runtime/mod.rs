@@ -9225,6 +9225,7 @@ struct ObjectRenderInfo {
     blend: crate::layer::SpriteBlend,
     child_sort_type: i64,
     dst_clip: Option<ClipRect>,
+    src_clip: Option<ClipRect>,
     billboard: bool,
     file_name: Option<String>,
     mesh_animation: crate::mesh3d::MeshAnimationState,
@@ -9859,9 +9860,14 @@ fn hit_test_render_sprite(
     } else {
         return false;
     };
-    let (w, h) = match sprite.size_mode {
-        SpriteSizeMode::Intrinsic => (intrinsic_w as f32, intrinsic_h as f32),
-        SpriteSizeMode::Explicit { width, height } => (width as f32, height as f32),
+    let Some([src_left, src_top, src_right, src_bottom]) =
+        crate::render_math::sprite_source_rect(sprite, intrinsic_w, intrinsic_h)
+    else {
+        return false;
+    };
+    let [left, top, right, bottom] = match sprite.size_mode {
+        SpriteSizeMode::Intrinsic => [src_left, src_top, src_right, src_bottom],
+        SpriteSizeMode::Explicit { width, height } => [0.0, 0.0, width as f32, height as f32],
     };
     let (anchor_x, anchor_y) = match sprite.fit {
         SpriteFit::PixelRect => (sprite.x as f32, sprite.y as f32),
@@ -9891,17 +9897,18 @@ fn hit_test_render_sprite(
     };
     let local_x = px / sprite.scale_x + sprite.pivot_x + tex_center_x;
     let local_y = py / sprite.scale_y + sprite.pivot_y + tex_center_y;
-    if !(0.0 <= local_x && local_x < w && 0.0 <= local_y && local_y < h) {
+    if !(left <= local_x && local_x < right && top <= local_y && local_y < bottom) {
         return false;
     }
     if alpha_test {
-        let (sx, sy) = match sprite.src_clip {
-            Some(src) => (
-                src.left.saturating_add(local_x.floor() as i32),
-                src.top.saturating_add(local_y.floor() as i32),
+        let (sx, sy) = match sprite.size_mode {
+            SpriteSizeMode::Intrinsic => (local_x, local_y),
+            SpriteSizeMode::Explicit { .. } => (
+                src_left + local_x / right * (src_right - src_left),
+                src_top + local_y / bottom * (src_bottom - src_top),
             ),
-            None => (local_x.floor() as i32, local_y.floor() as i32),
         };
+        let (sx, sy) = (sx.floor() as i32, sy.floor() as i32);
         let opaque = if let Some(img) = img {
             CommandContext::alpha_test_image(img, sx, sy)
         } else if let Some(packet) = emote {
@@ -10177,6 +10184,7 @@ struct ButtonObjectRenderInfo {
     tr_rep: i64,
     world_no: i64,
     dst_clip: Option<ClipRect>,
+    src_clip: Option<ClipRect>,
 }
 
 fn fetch_bound_render_sprites_for_hit(
@@ -10366,6 +10374,7 @@ fn button_object_render_info(
         tr_rep,
         world_no: extra(ids.obj_world, obj.base.world),
         dst_clip,
+        src_clip: forms::stage::object_src_clip_from_props(ids, obj),
     }
 }
 
@@ -10385,6 +10394,7 @@ fn apply_button_object_render_info_to_sprite(sprite: &mut Sprite, info: &ButtonO
     sprite.rotate_y = info.rotate_y as f32 * std::f32::consts::PI / 1800.0;
     sprite.tr = ((info.tr.clamp(0, 255) * info.tr_rep.clamp(0, 255)) / 255).clamp(0, 255) as u8;
     sprite.dst_clip = info.dst_clip;
+    sprite.src_clip = info.src_clip;
 }
 
 fn finalize_button_object_center_rep_to_sprite(sprite: &mut Sprite, info: &ButtonObjectRenderInfo) {
@@ -11966,16 +11976,16 @@ fn sync_movie_object_recursive(
                 // The streaming decoder can return None while its worker is warming up;
                 // without this preview surface the object stays as image_id=None/0x0 and
                 // is filtered out by render submission. The stream path below replaces it.
-                install_object_movie_preview_if_missing(
-                    layers, movie_mgr, images, obj, stage_idx, obj_idx, file, trace,
-                );
-
-                if obj.movie.seeked {
+                let seeking = obj.movie.seeked;
+                if seeking {
                     if let Some(id) = obj.movie.audio_id.take() {
                         movie_mgr.stop_audio(id);
                     }
+                } else {
+                    install_object_movie_preview_if_missing(
+                        layers, movie_mgr, images, obj, stage_idx, obj_idx, file, trace,
+                    );
                 }
-                obj.movie.seeked = false;
                 obj.movie.just_looped = false;
 
                 if let Some(id) = obj.movie.audio_id {
@@ -11999,7 +12009,7 @@ fn sync_movie_object_recursive(
                 // continuously restart its transition state and produce choppy
                 // movie audio even while video rendering remains smooth.
 
-                if obj.movie.pause_flag {
+                if obj.movie.pause_flag && !seeking {
                     if let globals::ObjectBackend::Movie {
                         layer_id,
                         sprite_id,
@@ -12064,14 +12074,15 @@ fn sync_movie_object_recursive(
                         stage_idx, obj_idx, file
                     );
                 }
-                let polled = match movie_mgr.poll_global_movie_frame_with_loop(
+                let polled = match movie_mgr.poll_movie_frame(
                     file,
                     obj.movie.timer_ms,
                     obj.movie.loop_flag,
+                    seeking,
                 ) {
                     Ok(Some(frame)) => frame,
                     Ok(None) => {
-                        if obj.movie.last_frame_idx.is_none() {
+                        if obj.movie.last_frame_idx.is_none() && !seeking {
                             obj.movie.timer_ms = 0;
                             obj.movie.last_tick = Some(crate::platform_time::Instant::now());
                         }
@@ -12097,6 +12108,7 @@ fn sync_movie_object_recursive(
                             stage_idx, obj_idx, file, err
                         );
                         obj.movie.playing = false;
+                        obj.movie.seeked = false;
                         for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
                             sync_movie_object_recursive(
                                 ids,
@@ -12114,6 +12126,7 @@ fn sync_movie_object_recursive(
                         return;
                     }
                 };
+                obj.movie.seeked = false;
                 if obj.movie.total_ms.is_none() || polled.total_ms.is_some() {
                     obj.movie.total_ms = polled.total_ms.or(obj.movie.total_ms);
                 }
@@ -12121,7 +12134,7 @@ fn sync_movie_object_recursive(
                 let last_idx = obj.movie.last_frame_idx;
                 let small_rewind = last_idx
                     .is_some_and(|last| frame_idx < last && frame_idx.saturating_add(1) >= last);
-                if last_idx != Some(frame_idx) && !small_rewind {
+                if seeking || (last_idx != Some(frame_idx) && !small_rewind) {
                     obj.movie.last_frame_idx = Some(frame_idx);
                     let frame = polled.frame.clone();
                     install_object_movie_stream_frame(
@@ -12130,7 +12143,7 @@ fn sync_movie_object_recursive(
                 }
                 let waiting_for_movie_audio_start =
                     obj.movie.audio_id.is_none() && polled.audio.is_none() && !polled.audio_ready;
-                if obj.movie.playing && obj.movie.audio_id.is_none() {
+                if obj.movie.playing && !obj.movie.pause_flag && obj.movie.audio_id.is_none() {
                     if let Some(track) = polled.audio.as_ref() {
                         if let Ok(id) = movie_mgr.start_audio(
                             audio,
@@ -12765,6 +12778,7 @@ fn effective_object_info(
         blend: crate::layer::SpriteBlend::from_i64(extra(ids.obj_blend, obj.base.blend)),
         child_sort_type: obj.base.child_sort_type,
         dst_clip,
+        src_clip: forms::stage::object_src_clip_from_props(ids, obj),
         billboard: obj.object_type == 7,
         file_name: obj.file_name.clone(),
         mesh_animation: obj.mesh_animation_state.clone(),
@@ -13000,7 +13014,7 @@ fn object_motion_trace_emit(
     let sprite_desc = sprite
         .map(|s| {
             format!(
-                "sprite_pos=({}, {}, {:.3}) sprite_order={} sprite_sorter=({}, {}) sprite_alpha={} sprite_tr={} image={:?}",
+                "sprite_pos=({}, {}, {:.3}) sprite_order={} sprite_sorter=({}, {}) sprite_alpha={} sprite_tr={} image={:?} src_clip={:?} scale=({}, {}) rotation={}",
                 s.x,
                 s.y,
                 s.z,
@@ -13009,7 +13023,11 @@ fn object_motion_trace_emit(
                 unpack_legacy_sorter_key(s.order).1,
                 s.alpha,
                 s.tr,
-                s.image_id
+                s.image_id,
+                s.src_clip,
+                s.scale_x,
+                s.scale_y,
+                s.rotate
             )
         })
         .unwrap_or_else(|| "sprite_pos=(none) sprite_order=(none) sprite_sorter=(none) sprite_alpha=(none) sprite_tr=(none) image=None".to_string());
@@ -13762,6 +13780,7 @@ fn apply_object_render_info_to_sprite(sprite: &mut Sprite, info: &ObjectRenderIn
     sprite.color_b = info.color_b.clamp(0, 255) as u8;
     sprite.blend = info.blend;
     sprite.dst_clip = info.dst_clip;
+    sprite.src_clip = info.src_clip;
 }
 
 fn finalize_object_center_rep_to_sprite(sprite: &mut Sprite, info: &ObjectRenderInfo) {

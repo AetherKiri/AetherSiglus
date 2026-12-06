@@ -14539,10 +14539,10 @@ mod user_prop_command_tests {
             0
         ));
         vm.drain_runtime_save_load_requests().unwrap();
-        assert_eq!(
-            vm.ctx.local_save_snapshot.as_ref().unwrap().local_stream,
-            before_text
-        );
+        let snapshot = vm.ctx.local_save_snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.local_stream, before_text);
+        assert_eq!(snapshot.save_msg, "first line");
+        assert_eq!(snapshot.save_full_msg, "first line");
         let form = vm.ctx.ids.form_global_msgbk;
         let history = &vm.ctx.globals.msgbk_forms[&form];
         let entry = &history.history[history.history_insert_pos];
