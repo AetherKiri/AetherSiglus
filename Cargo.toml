@@ -62,5 +62,16 @@ opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
 
+# Embedded Debug builds run the same real-time scene and movie playback paths.
+# Keep debug assertions and symbols while optimizing the VM and OMV decoding.
+[profile.dev.package.siglus_scene_vm]
+opt-level = 2
+
+[profile.dev.package.siglus_omv_decoder]
+opt-level = 3
+
+[profile.dev.package.theora-rs]
+opt-level = 3
+
 [patch.crates-io]
 block = { path = "vendor/block-0.1.6" }

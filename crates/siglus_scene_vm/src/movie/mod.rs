@@ -700,6 +700,16 @@ impl MovieManager {
         timer_ms: u64,
         loop_flag: bool,
     ) -> Result<Option<MovieStreamFrame>> {
+        self.poll_movie_frame(file_name, timer_ms, loop_flag, false)
+    }
+
+    pub(crate) fn poll_movie_frame(
+        &mut self,
+        file_name: &str,
+        timer_ms: u64,
+        loop_flag: bool,
+        seeking: bool,
+    ) -> Result<Option<MovieStreamFrame>> {
         let path = self.resolve_mov_path_cached(file_name)?;
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
@@ -711,7 +721,7 @@ impl MovieManager {
             .unwrap_or("")
             .to_ascii_lowercase();
         if ext == "omv" {
-            return self.poll_omv_stream_frame_for_path(path, timer_ms, loop_flag);
+            return self.poll_omv_stream_frame_for_path(path, timer_ms, loop_flag, seeking);
         }
         if is_wmv_extension(&ext) {
             return self.poll_wmv_stream_frame_for_path(path, timer_ms, loop_flag);
@@ -1119,75 +1129,73 @@ impl MovieManager {
         path: PathBuf,
         timer_ms: u64,
         loop_flag: bool,
+        seeking: bool,
     ) -> Result<Option<MovieStreamFrame>> {
         if !self.omv_streams.contains_key(&path) {
             let state = spawn_omv_stream_state(path.clone())?;
             self.omv_streams.insert(path.clone(), state);
         }
 
-        let effective_timer_ms = self
-            .omv_streams
-            .get(&path)
-            .and_then(|state| {
-                if !loop_flag {
-                    return None;
-                }
-                state
-                    .total_ms_hint
-                    .or_else(|| {
-                        state.total_frames_hint.and_then(|frames| {
-                            state
-                                .frame_time_ms
-                                .filter(|ms| *ms > 0.0)
-                                .map(|ms| ((frames as f64) * ms).round() as u64)
-                        })
-                    })
-                    .filter(|duration| *duration > 0)
-            })
-            .map(|duration| timer_ms % duration)
-            .unwrap_or(timer_ms);
-        let desired_before_drain = self.omv_streams.get(&path).and_then(|state| {
-            if let Some(frame_times) = state.frame_times.as_deref() {
-                return omv_frame_for_time(frame_times, effective_timer_ms);
-            }
-            if let Some(ms) = state.frame_time_ms.filter(|v| *v > 0.0) {
-                Some(((effective_timer_ms as f64) / ms).floor() as usize)
-            } else {
-                state.fps.filter(|f| *f > 0.0).map(|fps| {
-                    ((effective_timer_ms as f64) * (fps as f64) / 1000.0).floor() as usize
-                })
-            }
-        });
-
+        // Read the packet timestamps before requesting a frame. In particular,
+        // a movie can be created, sought and started in the same VM frame.
         let state = self
             .omv_streams
             .get_mut(&path)
             .expect("omv stream state exists");
+        drain_omv_stream_state(path.as_path(), state)?;
+
+        let total_ms_hint = state.total_ms_hint.or_else(|| {
+            let frames = state.total_frames_hint?;
+            let frame_ms = state.frame_time_ms.filter(|ms| *ms > 0.0)?;
+            Some(((frames as f64) * frame_ms).round() as u64)
+        });
+        let effective_timer_ms = total_ms_hint
+            .filter(|duration| loop_flag && *duration > 0)
+            .map_or(timer_ms, |duration| timer_ms % duration);
+        let desired_frame = state
+            .frame_times
+            .as_deref()
+            .and_then(|times| omv_frame_for_time(times, effective_timer_ms))
+            .or_else(|| {
+                let frame_ms = state.frame_time_ms.filter(|ms| *ms > 0.0)
+                    .or_else(|| state.fps.filter(|fps| *fps > 0.0).map(|fps| 1000.0 / f64::from(fps)))?;
+                Some((effective_timer_ms as f64 / frame_ms).floor() as usize)
+            });
         let timer_rewound = effective_timer_ms < state.last_effective_timer_ms.saturating_sub(200);
         state.last_effective_timer_ms = effective_timer_ms;
-        let desired_before_drain = if timer_rewound {
+        let desired_frame = if timer_rewound || seeking {
             // Genuine loop wrap / explicit rewind: let the stream seek back and
             // restart the replay from the head.
             state.last_served_frame_idx = 0;
-            desired_before_drain
+            desired_frame
         } else {
             // Timer jitter must never make the requested frame go backward:
             // an indexed seek would rewind the displayed picture (flash).
-            desired_before_drain.map(|idx| idx.max(state.last_served_frame_idx))
+            desired_frame.map(|idx| idx.max(state.last_served_frame_idx))
         };
-        let requested_frame = desired_before_drain.unwrap_or(0);
-        state
-            .request_frame
-            .store(requested_frame, Ordering::Release);
-        drain_omv_stream_state(path.as_path(), state, desired_before_drain, false, true)?;
+        let desired_frame = desired_frame.map(|idx| {
+            state.total_frames_hint.map_or(idx, |count| idx.min(count.saturating_sub(1)))
+        });
+        let requested_frame = desired_frame.unwrap_or(0);
+        let previous_request = state.request_frame.swap(requested_frame, Ordering::AcqRel);
+        if seeking && requested_frame < previous_request {
+            // EOF from the previous pass does not complete a pending rewind.
+            state.done = false;
+        }
+        if let Some(target) = desired_frame {
+            trim_omv_frames(&mut state.frames, target);
+        }
 
         let has_loop_head = loop_flag && !state.loop_head_frames.is_empty();
         if state.frames.is_empty() && !has_loop_head {
+            if state.done {
+                bail!("OMV stream returned no frames for {}", path.display());
+            }
             return Ok(None);
         }
 
         let latest_idx = state.decoded_frames.saturating_sub(1);
-        let desired_idx = desired_before_drain.unwrap_or(latest_idx);
+        let desired_idx = desired_frame.unwrap_or(latest_idx);
         let selected = if loop_flag || timer_rewound {
             // Loop wraps (and object-driven restarts) rewind the worker to a
             // key frame. Serve the cached loop head during that window so the
@@ -1199,24 +1207,29 @@ impl MovieManager {
         let Some((mut actual_frame_idx, mut frame)) = selected else {
             return Ok(None);
         };
+        // The old picture may still be queued while the worker seeks. Keep
+        // the requested movie time until its new frame is ready to display.
+        if seeking && actual_frame_idx != desired_idx && !state.done {
+            return Ok(None);
+        }
         // A loop wrap rewinds the worker to a key frame; while it re-decodes
         // from the head, the live queue tail is far behind the timer. Serving
         // that tail would fast-forward stale head frames (visible flash).
-        if !timer_rewound
+        if !timer_rewound && !seeking
             && actual_frame_idx < state.last_served_frame_idx
             && let Some((held_idx, held_frame)) = state.held_frame.clone()
         {
             actual_frame_idx = held_idx;
             frame = held_frame;
         }
-        state.last_served_frame_idx = if timer_rewound {
+        state.last_served_frame_idx = if timer_rewound || seeking {
             actual_frame_idx
         } else {
             state.last_served_frame_idx.max(actual_frame_idx)
         };
         state.held_frame = Some((actual_frame_idx, frame.clone()));
 
-        let video_total_ms = state.total_ms_hint.or_else(|| {
+        let video_total_ms = total_ms_hint.or_else(|| {
             if state.done && state.decoded_frames > 0 {
                 state
                     .frame_time_ms
@@ -2672,9 +2685,6 @@ fn cache_omv_loop_head_frame(state: &mut OmvStreamState, frame_idx: usize, frame
 fn drain_omv_stream_state(
     path: &Path,
     state: &mut OmvStreamState,
-    target_frame_idx: Option<usize>,
-    retain_from_start: bool,
-    cache_loop_head: bool,
 ) -> Result<()> {
     for _ in 0..OMV_STREAM_MAX_DRAIN_EVENTS {
         match state.rx.try_recv() {
@@ -2702,9 +2712,7 @@ fn drain_omv_stream_state(
             }
             Ok(Ok(OmvStreamEvent::Video { frame_idx, frame })) => {
                 state.decoded_frames = state.decoded_frames.max(frame_idx.saturating_add(1));
-                if cache_loop_head {
-                    cache_omv_loop_head_frame(state, frame_idx, &frame);
-                }
+                cache_omv_loop_head_frame(state, frame_idx, &frame);
                 state.frames.push_back((frame_idx, frame));
             }
             Ok(Ok(OmvStreamEvent::Done)) => {
@@ -2728,23 +2736,19 @@ fn drain_omv_stream_state(
         }
     }
 
-    if !retain_from_start {
-        if let Some(target) = target_frame_idx {
-            let keep_from = target.saturating_sub(2);
-            while state
-                .frames
-                .front()
-                .map(|(idx, _)| *idx < keep_from)
-                .unwrap_or(false)
-            {
-                state.frames.pop_front();
-            }
-        }
-        while state.frames.len() > OMV_STREAM_FRAME_KEEP {
-            state.frames.pop_front();
-        }
+    while state.frames.len() > OMV_STREAM_FRAME_KEEP {
+        state.frames.pop_front();
     }
     Ok(())
+}
+
+fn trim_omv_frames(frames: &mut VecDeque<(usize, Arc<RgbaImage>)>, target: usize) {
+    // Advance through the frames that are available when decoding falls
+    // behind, even if the worker has yet to reach the requested timestamp.
+    let keep_from = target.saturating_sub(2);
+    while frames.get(1).is_some_and(|(index, _)| *index < keep_from) {
+        frames.pop_front();
+    }
 }
 
 fn omv_frame_for_time(frame_times: &[(u64, u64)], now_ms: u64) -> Option<usize> {
@@ -5330,7 +5334,7 @@ mod omv_loop_rewind_tests {
 
     use super::{
         OmvStreamEvent, OmvStreamState, RgbaImage, drain_omv_stream_state, omv_frame_for_time,
-        select_omv_loop_frame, select_stream_frame,
+        select_omv_loop_frame, select_stream_frame, trim_omv_frames,
     };
 
     fn image(value: u8) -> Arc<RgbaImage> {
@@ -5382,6 +5386,14 @@ mod omv_loop_rewind_tests {
     }
 
     #[test]
+    fn late_decoder_keeps_its_most_recent_picture() {
+        let mut frames = VecDeque::from([(10, image(10)), (11, image(11))]);
+        trim_omv_frames(&mut frames, 30);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(select_stream_frame(&frames, 30).map(|(idx, _)| idx), Some(11));
+    }
+
+    #[test]
     fn done_does_not_hide_the_queued_rewind_reset() {
         let (tx, rx) = mpsc::channel::<Result<OmvStreamEvent, String>>();
         let mut state = state();
@@ -5395,14 +5407,8 @@ mod omv_loop_rewind_tests {
         }))
         .expect("queue video");
 
-        drain_omv_stream_state(
-            std::path::Path::new("synthetic.omv"),
-            &mut state,
-            Some(0),
-            false,
-            true,
-        )
-        .expect("drain rewind events");
+        drain_omv_stream_state(std::path::Path::new("synthetic.omv"), &mut state)
+            .expect("drain rewind events");
 
         assert!(!state.done);
         assert_eq!(state.frames.front().map(|(idx, _)| *idx), Some(0));

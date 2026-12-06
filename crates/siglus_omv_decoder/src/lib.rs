@@ -145,12 +145,12 @@ impl<R: Read + Seek> TheoraVideoStream<R> {
                 packetno: self.packet_no,
             };
             self.packet_no = self.packet_no.saturating_add(1);
-            // Empty Ogg packets advance granule state but do not produce a new
-            // decoded frame. Reset this edge-triggered flag before each packet
-            // so the previous frame is never emitted twice.
+            // Empty video packets repeat the last picture for one timestamp.
+            // Keep a frame for that packet so the OMV seek table and decoded
+            // frame numbers remain aligned.
             self.decoder.frame_available = false;
             theora_rs::th_decode_packetin(&mut self.decoder, &op)?;
-            if self.decoder.has_decoded_frame() {
+            if self.decoder.has_decoded_frame() || op.packet.is_empty() {
                 let ycbcr = theora_rs::th_decode_ycbcr_out(&self.decoder)?;
                 return Ok(Some(pack_theorafile_frame(&ycbcr)?));
             }
@@ -262,7 +262,7 @@ impl<R: Read + Seek> TheoraVideoStream<R> {
             self.packet_no = packetno.saturating_add(1);
 
             if data_packet_no == target_packet_no {
-                if self.decoder.has_decoded_frame() {
+                if self.decoder.has_decoded_frame() || op.packet.is_empty() {
                     let ycbcr = theora_rs::th_decode_ycbcr_out(&self.decoder)?;
                     return Ok(Some(pack_theorafile_frame(&ycbcr)?));
                 }
