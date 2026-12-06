@@ -176,8 +176,42 @@ pub(crate) fn g00_composite_component_names(raw: &str) -> Option<Vec<String>> {
     })
 }
 
+/// Reads a localized replacement for a loose G00. A null output queries its
+/// byte length, zero means absent, and a negative result reports a read error.
+pub type PackedImageRead =
+    unsafe extern "C" fn(*mut std::ffi::c_void, *const std::ffi::c_char, *mut u8, usize) -> i64;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PackedImageReader {
+    pub context: *mut std::ffi::c_void,
+    pub read: PackedImageRead,
+}
+
+impl PackedImageReader {
+    fn load(self, root: &Path, path: &Path) -> Result<Option<Vec<u8>>> {
+        let Some(name) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
+            return Ok(None);
+        };
+        let name = std::ffi::CString::new(name.replace('\\', "/"))?;
+        let len = unsafe { (self.read)(self.context, name.as_ptr(), std::ptr::null_mut(), 0) };
+        if len == 0 {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            (1..=512 * 1024 * 1024).contains(&len),
+            "invalid packed image size {len}"
+        );
+        let mut bytes = vec![0; len as usize];
+        let read =
+            unsafe { (self.read)(self.context, name.as_ptr(), bytes.as_mut_ptr(), bytes.len()) };
+        anyhow::ensure!(read == len, "failed to read packed image {name:?}");
+        Ok(Some(bytes))
+    }
+}
+
 #[derive(Debug)]
 pub struct ImageManager {
+    pub(crate) packed_reader: Option<PackedImageReader>,
     project_dir: PathBuf,
     current_append_dir: String,
     key_to_id: HashMap<ImageKey, ImageId>,
@@ -419,6 +453,7 @@ impl ImageManager {
         Self {
             project_dir,
             current_append_dir: String::new(),
+            packed_reader: None,
             key_to_id: HashMap::new(),
             g00_album_to_ids: HashMap::new(),
             cg_composite_to_ids: HashMap::new(),
@@ -797,8 +832,16 @@ impl ImageManager {
             if crate::perf_trace::enabled() {
                 eprintln!("[SG_PERF_IMAGE] loading={resolved:?}");
             }
-            let bytes = crate::resource::read_file_bytes(resolved)
-                .with_context(|| format!("read g00 album {:?}", resolved))?;
+            let packed = self
+                .packed_reader
+                .map(|reader| reader.load(&self.project_dir, resolved))
+                .transpose()?
+                .flatten();
+            let bytes = match packed {
+                Some(bytes) => bytes,
+                None => crate::resource::read_file_bytes(resolved)
+                    .with_context(|| format!("read g00 album {:?}", resolved))?,
+            };
             let decoded = crate::assets::g00::decode_g00(&bytes)
                 .with_context(|| format!("decode g00 album {:?}", resolved))?;
             if decoded.frames.is_empty() {

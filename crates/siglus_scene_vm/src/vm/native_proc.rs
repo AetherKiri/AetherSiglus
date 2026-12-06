@@ -263,6 +263,10 @@ impl SceneVm<'_> {
         Ok(())
     }
 
+    pub fn start_game_end_wipe(&mut self) {
+        self.ctx.start_game_wipe(runtime::globals::GameWipe::Out);
+    }
+
     pub fn finish_syscom_result(&mut self, proc: &SyscomPendingProc, success: bool) {
         if proc.script_result {
             self.ctx.wait.finish_system_modal_void();
@@ -542,42 +546,7 @@ impl SceneVm<'_> {
             }
             GAME_START_WIPE => {
                 if !started {
-                    self.ctx.finish_wipe_runtime();
-                    let params = self
-                        .ctx
-                        .tables
-                        .gameexe
-                        .as_ref()
-                        .and_then(|c| c.get_value("LOAD.WIPE"))
-                        .map(|v| {
-                            v.split(|c: char| !(c == '-' || c.is_ascii_digit()))
-                                .filter_map(|v| v.parse::<i32>().ok())
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    let form = runtime::forms::stage::current_stage_form_id(&self.ctx);
-                    // A loaded FRONT is the new scene; NEXT is the black old
-                    // scene. Unlike a script WIPE, don't copy FRONT to NEXT.
-                    runtime::forms::stage::reinit_wipe_next_stage(&mut self.ctx, form);
-                    self.ctx
-                        .globals
-                        .start_wipe(runtime::globals::WipeState::new(
-                            form,
-                            None,
-                            None,
-                            params.first().copied().unwrap_or(0),
-                            params.get(1).copied().unwrap_or(1000),
-                            0,
-                            0,
-                            vec![],
-                            i32::MIN,
-                            i32::MAX,
-                            i32::MIN,
-                            i32::MAX,
-                            true,
-                            0,
-                            0,
-                        ));
+                    self.ctx.start_game_wipe(runtime::globals::GameWipe::In);
                 }
                 return Ok(true);
             }

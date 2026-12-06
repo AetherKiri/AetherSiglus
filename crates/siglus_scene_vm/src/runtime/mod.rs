@@ -1107,11 +1107,46 @@ impl CommandContext {
     /// for whole-runtime resets.  Live wipe completion must use this method so
     /// the copied NEXT stage and all of its backend sprites are reinitialized.
     pub fn finish_wipe_runtime(&mut self) {
-        let Some(stage_form_id) = self.globals.wipe.as_ref().map(|w| w.stage_form_id) else {
-            return;
-        };
-        self.globals.finish_wipe();
-        crate::runtime::forms::stage::reinit_wipe_next_stage(self, stage_form_id);
+        if let Some(wipe) = self.globals.wipe.take()
+            && wipe.game_wipe.is_none()
+        {
+            crate::runtime::forms::stage::reinit_wipe_next_stage(self, wipe.stage_form_id);
+        }
+    }
+
+    pub(crate) fn start_game_wipe(&mut self, direction: globals::GameWipe) {
+        self.finish_wipe_runtime();
+        let (wipe_type, duration_ms) = self
+            .tables
+            .gameexe
+            .as_ref()
+            .and_then(|config| config.get_value("LOAD.WIPE"))
+            .and_then(|value| {
+                let mut numbers = value
+                    .split(|ch: char| !(ch == '-' || ch.is_ascii_digit()))
+                    .filter_map(|part| part.parse::<i32>().ok());
+                Some((numbers.next()?, numbers.next().unwrap_or(1000)))
+            })
+            .unwrap_or((0, 1000));
+        let mut wipe = globals::WipeState::new(
+            crate::runtime::forms::stage::current_stage_form_id(self),
+            None,
+            None,
+            wipe_type,
+            duration_ms,
+            0,
+            0,
+            Vec::new(),
+            i32::MIN,
+            i32::MAX,
+            i32::MIN,
+            i32::MAX,
+            false,
+            0,
+            0,
+        );
+        wipe.game_wipe = Some(direction);
+        self.globals.start_wipe(wipe);
     }
 
     pub fn notify_wait_key(&mut self) -> bool {
@@ -2162,7 +2197,9 @@ impl CommandContext {
         self.pcm = PcmEngine::new(self.project_dir.clone());
         self.se = SeEngine::new(self.project_dir.clone());
         self.movie.reset_for_scene_restart();
+        let packed_reader = self.images.packed_reader;
         self.images = ImageManager::new(self.project_dir.clone());
+        self.images.packed_reader = packed_reader;
         self.mouse_cursor_cache.clear();
         #[cfg(target_os = "horizon")]
         {
@@ -4698,7 +4735,9 @@ impl CommandContext {
             .globals
             .wipe
             .as_ref()
-            .is_some_and(globals::WipeState::is_done)
+            // GAME_END_WIPE yields a fully black frame before the host
+            // continues with the load, menu return or exit.
+            .is_some_and(|wipe| wipe.is_done() && wipe.game_wipe != Some(globals::GameWipe::Out))
         {
             self.finish_wipe_runtime();
             if trace {
@@ -7899,7 +7938,19 @@ impl CommandContext {
             }
         };
 
-        let polled = match self.movie.poll_global_movie_frame(&file_name, timer_ms) {
+        use crate::movie::host_media::HostFrame;
+        let gain = self.audio.track_amplitude(crate::audio::TrackKind::Mov);
+        let result = match self.movie.poll_host_movie(gain) {
+            Some(Ok(HostFrame::Ended)) => {
+                self.close_global_movie_runtime();
+                return;
+            }
+            Some(Ok(HostFrame::Waiting)) => return,
+            Some(Ok(HostFrame::Ready(frame))) => Ok(Some(frame)),
+            Some(Err(error)) => Err(error),
+            None => self.movie.poll_global_movie_frame(&file_name, timer_ms),
+        };
+        let polled = match result {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 // Native Siglus starts MOV playback without blocking the UI thread.
@@ -8266,69 +8317,79 @@ impl CommandContext {
     }
 
     fn render_frame_with_effects_inner(&mut self, include_mouse_cursor: bool) -> RenderFrame {
+        if self.globals.wipe.as_ref().is_some_and(|wipe| {
+            wipe.game_wipe == Some(globals::GameWipe::Out) && wipe.is_done()
+        }) {
+            let mut sprites = Vec::new();
+            if include_mouse_cursor {
+                self.append_mouse_cursor_sprite(&mut sprites);
+            }
+            return RenderFrame::ordinary(sprites);
+        }
+
         let (pre_wipe_list, debug_lines) = self.build_render_list_pre_wipe();
         let frame = if let Some(wipe_state) = self.globals.wipe.as_ref().cloned() {
-            let (wipe_begin_order, wipe_end_order) =
-                effective_wipe_render_order_bounds(self, &wipe_state);
-            let base = self.layers.render_list();
-            let (mut next_list, next_debug_lines) =
-                build_siglus_object_render_list(self, &base, TNM_STAGE_NEXT_I64);
-            self.apply_gan_effects(&mut next_list);
-            apply_button_visuals(self, &mut next_list);
-            apply_selbtn_item_visuals(self, &mut next_list);
-            apply_stage_render_effects(
-                &self.globals,
-                &self.ids,
-                TNM_STAGE_NEXT_I64,
-                &mut next_list,
-            );
-            if config_button_trace_enabled() {
-                eprintln!(
-                    "[SG_DEBUG][CONFIG_BUTTON_TRACE][RENDER_PHASE] wipe_active=true pre_wipe_len={} next_len={} next_debug_lines={} wipe_type={}",
-                    pre_wipe_list.len(),
-                    next_list.len(),
-                    next_debug_lines.len(),
-                    wipe_state.wipe_type,
-                );
-                for line in next_debug_lines
-                    .iter()
-                    .filter(|line| line.contains("CONFIG_BUTTON_TRACE"))
-                {
-                    eprintln!("{}", line);
-                }
-            }
-
-            let with_low = wipe_state.with_low_order != 0;
             let mut under = Vec::new();
-            let mut current = Vec::new();
             let mut over = Vec::new();
-            for rs in pre_wipe_list.iter().cloned() {
-                match classify_wipe_partition(
-                    &rs,
-                    wipe_state.begin_layer,
-                    wipe_state.end_layer,
-                    wipe_begin_order,
-                    wipe_end_order,
-                    with_low,
-                ) {
-                    WipePartition::Under => under.push(rs),
-                    WipePartition::Target => current.push(rs),
-                    WipePartition::Over => over.push(rs),
+            let (mut current, mut next) = if let Some(direction) = wipe_state.game_wipe {
+                // The compositor transitions from NEXT to FRONT. Use the
+                // complete visible scene, including any active EXCALL menu.
+                match direction {
+                    globals::GameWipe::In => (pre_wipe_list, Vec::new()),
+                    globals::GameWipe::Out => (Vec::new(), pre_wipe_list),
                 }
-            }
-            let mut next = next_list
-                .into_iter()
-                .filter(|rs| {
+            } else {
+                let (wipe_begin_order, wipe_end_order) =
+                    effective_wipe_render_order_bounds(self, &wipe_state);
+                let base = self.layers.render_list();
+                let (mut next_list, next_debug_lines) =
+                    build_siglus_object_render_list(self, &base, TNM_STAGE_NEXT_I64);
+                self.apply_gan_effects(&mut next_list);
+                apply_button_visuals(self, &mut next_list);
+                apply_selbtn_item_visuals(self, &mut next_list);
+                apply_stage_render_effects(
+                    &self.globals,
+                    &self.ids,
+                    TNM_STAGE_NEXT_I64,
+                    &mut next_list,
+                );
+                if config_button_trace_enabled() {
+                    eprintln!(
+                        "[SG_DEBUG][CONFIG_BUTTON_TRACE][RENDER_PHASE] wipe_active=true pre_wipe_len={} next_len={} next_debug_lines={} wipe_type={}",
+                        pre_wipe_list.len(),
+                        next_list.len(),
+                        next_debug_lines.len(),
+                        wipe_state.wipe_type,
+                    );
+                    for line in next_debug_lines
+                        .iter()
+                        .filter(|line| line.contains("CONFIG_BUTTON_TRACE"))
+                    {
+                        eprintln!("{}", line);
+                    }
+                }
+
+                let partition = |sprite: &RenderSprite| {
                     classify_wipe_partition(
-                        rs,
+                        sprite,
                         wipe_state.begin_layer,
                         wipe_state.end_layer,
                         wipe_begin_order,
                         wipe_end_order,
-                        with_low,
-                    ) == WipePartition::Target
-                })
-                .collect::<Vec<_>>();
+                        wipe_state.with_low_order != 0,
+                    )
+                };
+                let mut current = Vec::new();
+                for rs in pre_wipe_list {
+                    match partition(&rs) {
+                        WipePartition::Under => under.push(rs),
+                        WipePartition::Target => current.push(rs),
+                        WipePartition::Over => over.push(rs),
+                    }
+                }
+                next_list.retain(|rs| partition(rs) == WipePartition::Target);
+                (current, next_list)
+            };
 
             under.retain(render_sprite_visible_for_submit);
             current.retain(render_sprite_visible_for_submit);
@@ -8347,12 +8408,14 @@ impl CommandContext {
             // sprites against an opaque black offscreen clear and then place
             // that full-screen black texture over the actual lower orders.
             // Promote both target lists to complete scene inputs instead.
-            compose_basic_wipe_scene_inputs(
-                wipe_state.wipe_type,
-                &mut under,
-                &mut current,
-                &mut next,
-            );
+            if !under.is_empty() {
+                compose_basic_wipe_scene_inputs(
+                    wipe_state.wipe_type,
+                    &mut under,
+                    &mut current,
+                    &mut next,
+                );
+            }
             if include_mouse_cursor {
                 self.append_mouse_cursor_sprite(&mut over);
             }
@@ -9225,6 +9288,7 @@ struct ObjectRenderInfo {
     blend: crate::layer::SpriteBlend,
     child_sort_type: i64,
     dst_clip: Option<ClipRect>,
+    src_clip: Option<ClipRect>,
     billboard: bool,
     file_name: Option<String>,
     mesh_animation: crate::mesh3d::MeshAnimationState,
@@ -9859,9 +9923,14 @@ fn hit_test_render_sprite(
     } else {
         return false;
     };
-    let (w, h) = match sprite.size_mode {
-        SpriteSizeMode::Intrinsic => (intrinsic_w as f32, intrinsic_h as f32),
-        SpriteSizeMode::Explicit { width, height } => (width as f32, height as f32),
+    let Some([src_left, src_top, src_right, src_bottom]) =
+        crate::render_math::sprite_source_rect(sprite, intrinsic_w, intrinsic_h)
+    else {
+        return false;
+    };
+    let [left, top, right, bottom] = match sprite.size_mode {
+        SpriteSizeMode::Intrinsic => [src_left, src_top, src_right, src_bottom],
+        SpriteSizeMode::Explicit { width, height } => [0.0, 0.0, width as f32, height as f32],
     };
     let (anchor_x, anchor_y) = match sprite.fit {
         SpriteFit::PixelRect => (sprite.x as f32, sprite.y as f32),
@@ -9891,17 +9960,18 @@ fn hit_test_render_sprite(
     };
     let local_x = px / sprite.scale_x + sprite.pivot_x + tex_center_x;
     let local_y = py / sprite.scale_y + sprite.pivot_y + tex_center_y;
-    if !(0.0 <= local_x && local_x < w && 0.0 <= local_y && local_y < h) {
+    if !(left <= local_x && local_x < right && top <= local_y && local_y < bottom) {
         return false;
     }
     if alpha_test {
-        let (sx, sy) = match sprite.src_clip {
-            Some(src) => (
-                src.left.saturating_add(local_x.floor() as i32),
-                src.top.saturating_add(local_y.floor() as i32),
+        let (sx, sy) = match sprite.size_mode {
+            SpriteSizeMode::Intrinsic => (local_x, local_y),
+            SpriteSizeMode::Explicit { .. } => (
+                src_left + local_x / right * (src_right - src_left),
+                src_top + local_y / bottom * (src_bottom - src_top),
             ),
-            None => (local_x.floor() as i32, local_y.floor() as i32),
         };
+        let (sx, sy) = (sx.floor() as i32, sy.floor() as i32);
         let opaque = if let Some(img) = img {
             CommandContext::alpha_test_image(img, sx, sy)
         } else if let Some(packet) = emote {
@@ -10177,6 +10247,7 @@ struct ButtonObjectRenderInfo {
     tr_rep: i64,
     world_no: i64,
     dst_clip: Option<ClipRect>,
+    src_clip: Option<ClipRect>,
 }
 
 fn fetch_bound_render_sprites_for_hit(
@@ -10366,6 +10437,7 @@ fn button_object_render_info(
         tr_rep,
         world_no: extra(ids.obj_world, obj.base.world),
         dst_clip,
+        src_clip: forms::stage::object_src_clip_from_props(ids, obj),
     }
 }
 
@@ -10385,6 +10457,7 @@ fn apply_button_object_render_info_to_sprite(sprite: &mut Sprite, info: &ButtonO
     sprite.rotate_y = info.rotate_y as f32 * std::f32::consts::PI / 1800.0;
     sprite.tr = ((info.tr.clamp(0, 255) * info.tr_rep.clamp(0, 255)) / 255).clamp(0, 255) as u8;
     sprite.dst_clip = info.dst_clip;
+    sprite.src_clip = info.src_clip;
 }
 
 fn finalize_button_object_center_rep_to_sprite(sprite: &mut Sprite, info: &ButtonObjectRenderInfo) {
@@ -11966,16 +12039,16 @@ fn sync_movie_object_recursive(
                 // The streaming decoder can return None while its worker is warming up;
                 // without this preview surface the object stays as image_id=None/0x0 and
                 // is filtered out by render submission. The stream path below replaces it.
-                install_object_movie_preview_if_missing(
-                    layers, movie_mgr, images, obj, stage_idx, obj_idx, file, trace,
-                );
-
-                if obj.movie.seeked {
+                let seeking = obj.movie.seeked;
+                if seeking {
                     if let Some(id) = obj.movie.audio_id.take() {
                         movie_mgr.stop_audio(id);
                     }
+                } else {
+                    install_object_movie_preview_if_missing(
+                        layers, movie_mgr, images, obj, stage_idx, obj_idx, file, trace,
+                    );
                 }
-                obj.movie.seeked = false;
                 obj.movie.just_looped = false;
 
                 if let Some(id) = obj.movie.audio_id {
@@ -11999,7 +12072,7 @@ fn sync_movie_object_recursive(
                 // continuously restart its transition state and produce choppy
                 // movie audio even while video rendering remains smooth.
 
-                if obj.movie.pause_flag {
+                if obj.movie.pause_flag && !seeking {
                     if let globals::ObjectBackend::Movie {
                         layer_id,
                         sprite_id,
@@ -12064,14 +12137,15 @@ fn sync_movie_object_recursive(
                         stage_idx, obj_idx, file
                     );
                 }
-                let polled = match movie_mgr.poll_global_movie_frame_with_loop(
+                let polled = match movie_mgr.poll_movie_frame(
                     file,
                     obj.movie.timer_ms,
                     obj.movie.loop_flag,
+                    seeking,
                 ) {
                     Ok(Some(frame)) => frame,
                     Ok(None) => {
-                        if obj.movie.last_frame_idx.is_none() {
+                        if obj.movie.last_frame_idx.is_none() && !seeking {
                             obj.movie.timer_ms = 0;
                             obj.movie.last_tick = Some(crate::platform_time::Instant::now());
                         }
@@ -12097,6 +12171,7 @@ fn sync_movie_object_recursive(
                             stage_idx, obj_idx, file, err
                         );
                         obj.movie.playing = false;
+                        obj.movie.seeked = false;
                         for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
                             sync_movie_object_recursive(
                                 ids,
@@ -12114,6 +12189,7 @@ fn sync_movie_object_recursive(
                         return;
                     }
                 };
+                obj.movie.seeked = false;
                 if obj.movie.total_ms.is_none() || polled.total_ms.is_some() {
                     obj.movie.total_ms = polled.total_ms.or(obj.movie.total_ms);
                 }
@@ -12121,7 +12197,7 @@ fn sync_movie_object_recursive(
                 let last_idx = obj.movie.last_frame_idx;
                 let small_rewind = last_idx
                     .is_some_and(|last| frame_idx < last && frame_idx.saturating_add(1) >= last);
-                if last_idx != Some(frame_idx) && !small_rewind {
+                if seeking || (last_idx != Some(frame_idx) && !small_rewind) {
                     obj.movie.last_frame_idx = Some(frame_idx);
                     let frame = polled.frame.clone();
                     install_object_movie_stream_frame(
@@ -12130,7 +12206,7 @@ fn sync_movie_object_recursive(
                 }
                 let waiting_for_movie_audio_start =
                     obj.movie.audio_id.is_none() && polled.audio.is_none() && !polled.audio_ready;
-                if obj.movie.playing && obj.movie.audio_id.is_none() {
+                if obj.movie.playing && !obj.movie.pause_flag && obj.movie.audio_id.is_none() {
                     if let Some(track) = polled.audio.as_ref() {
                         if let Ok(id) = movie_mgr.start_audio(
                             audio,
@@ -12765,6 +12841,7 @@ fn effective_object_info(
         blend: crate::layer::SpriteBlend::from_i64(extra(ids.obj_blend, obj.base.blend)),
         child_sort_type: obj.base.child_sort_type,
         dst_clip,
+        src_clip: forms::stage::object_src_clip_from_props(ids, obj),
         billboard: obj.object_type == 7,
         file_name: obj.file_name.clone(),
         mesh_animation: obj.mesh_animation_state.clone(),
@@ -13000,7 +13077,7 @@ fn object_motion_trace_emit(
     let sprite_desc = sprite
         .map(|s| {
             format!(
-                "sprite_pos=({}, {}, {:.3}) sprite_order={} sprite_sorter=({}, {}) sprite_alpha={} sprite_tr={} image={:?}",
+                "sprite_pos=({}, {}, {:.3}) sprite_order={} sprite_sorter=({}, {}) sprite_alpha={} sprite_tr={} image={:?} src_clip={:?} scale=({}, {}) rotation={}",
                 s.x,
                 s.y,
                 s.z,
@@ -13009,7 +13086,11 @@ fn object_motion_trace_emit(
                 unpack_legacy_sorter_key(s.order).1,
                 s.alpha,
                 s.tr,
-                s.image_id
+                s.image_id,
+                s.src_clip,
+                s.scale_x,
+                s.scale_y,
+                s.rotate
             )
         })
         .unwrap_or_else(|| "sprite_pos=(none) sprite_order=(none) sprite_sorter=(none) sprite_alpha=(none) sprite_tr=(none) image=None".to_string());
@@ -13762,6 +13843,7 @@ fn apply_object_render_info_to_sprite(sprite: &mut Sprite, info: &ObjectRenderIn
     sprite.color_b = info.color_b.clamp(0, 255) as u8;
     sprite.blend = info.blend;
     sprite.dst_clip = info.dst_clip;
+    sprite.src_clip = info.src_clip;
 }
 
 fn finalize_object_center_rep_to_sprite(sprite: &mut Sprite, info: &ObjectRenderInfo) {
@@ -16245,7 +16327,7 @@ mod scene_restart_tests {
 
 #[cfg(test)]
 mod basic_wipe_scene_input_tests {
-    use super::compose_basic_wipe_scene_inputs;
+    use super::{CommandContext, compose_basic_wipe_scene_inputs, globals::GameWipe};
 
     #[test]
     fn cross_fade_inputs_are_complete_front_and_next_scenes() {
@@ -16271,6 +16353,37 @@ mod basic_wipe_scene_input_tests {
         assert_eq!(under, vec![1, 2]);
         assert_eq!(front, vec![3]);
         assert_eq!(next, vec![4]);
+    }
+
+    #[test]
+    fn game_wipes_fade_to_black_and_restore_from_black() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        let image = ctx.images.solid_rgba((255, 255, 255, 255));
+        let layer = ctx.layers.create_layer();
+        let layer = ctx.layers.layer_mut(layer).unwrap();
+        let sprite = layer.create_sprite();
+        let sprite = layer.sprite_mut(sprite).unwrap();
+        sprite.image_id = Some(image);
+        sprite.visible = true;
+        ctx.start_game_wipe(GameWipe::Out);
+        let plan = ctx.render_frame_with_effects_inner(false).wipe.unwrap();
+        assert!(plan.current.is_empty());
+        assert_eq!(plan.next[0].sprite.image_id, Some(image));
+
+        let wipe = ctx.globals.wipe.as_mut().unwrap();
+        wipe.advance(16);
+        wipe.advance(16);
+        wipe.advance(1000);
+        ctx.tick_frame();
+        let frame = ctx.render_frame_with_effects_inner(false);
+        assert!(ctx.globals.wipe_done());
+        assert!(frame.wipe.is_none());
+        assert!(frame.sprites.is_empty());
+
+        ctx.start_game_wipe(GameWipe::In);
+        let plan = ctx.render_frame_with_effects_inner(false).wipe.unwrap();
+        assert_eq!(plan.current[0].sprite.image_id, Some(image));
+        assert!(plan.next.is_empty());
     }
 }
 

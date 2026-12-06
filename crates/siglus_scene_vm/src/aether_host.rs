@@ -1,48 +1,23 @@
 //! AetherKiri embedded-host FFI.
 //!
 //! Drives SiglusEngine without owning a window or event loop: the renderer is
-//! built headless via [`Renderer::new_offscreen`], frames are read back over
-//! the CPU, and input arrives through explicit calls from the host. This is
-//! the integration surface behind AetherKiri's `bridge/siglus_runtime`
-//! provider; the C++ side mirrors these entry points in `siglus_ffi.h`.
+//! built headless via [`Renderer::new_offscreen`], frames use shared textures
+//! or CPU readback, and input arrives through explicit calls from the host.
+//! AetherKiri's `bridge/siglus_runtime` provider declares these entry points in `siglus_ffi.h`.
 //!
 //! Error codes mirror `engine_result_t` in engine_api.h so the C++ provider
 //! can pass them through unchanged.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::host::{SiglusHost, SiglusHostConfig, SiglusNativeMessageBoxCallback, cstr_required};
+use crate::platform_time::Instant;
 use crate::render::Renderer;
 use crate::runtime::input::VmMouseButton;
+use crate::runtime::platform::LogSink;
 
-/// Debug trace sink: <game_root>/aether_debug.log. Set by siglus_ak_open so
-/// embedded-host bring-up can be followed from `adb shell cat` even when the
-/// Rust log stack has no logcat backend.
-static TRACE_LOG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-
-fn trace_log(message: &str) {
-    let Ok(path) = TRACE_LOG_PATH.lock() else {
-        return;
-    };
-    let Some(path) = path.as_ref() else {
-        return;
-    };
-    use std::io::Write;
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let _ = writeln!(file, "[{now}] {message}");
-    }
-}
+pub use crate::runtime::platform::LogCallback as SiglusLogCallback;
 
 pub const SIGLUS_AK_FFI_API_VERSION: u32 = 0x0001_0000;
 
@@ -218,6 +193,7 @@ pub struct SiglusAetherHost {
     // Rust strings are not NUL-terminated; keep an owned C representation
     // alive for callers of siglus_ak_last_error, including the empty case.
     last_error_cstr: CString,
+    log: LogSink,
 }
 
 impl SiglusAetherHost {
@@ -232,6 +208,7 @@ impl SiglusAetherHost {
             },
             last_error: String::new(),
             last_error_cstr: CString::default(),
+            log: LogSink::default(),
         }
     }
 
@@ -268,6 +245,29 @@ pub unsafe extern "C" fn siglus_ak_create(scale_factor: f32) -> *mut SiglusAethe
     Box::into_raw(Box::new(SiglusAetherHost::new(scale_factor)))
 }
 
+/// Registers the embedded host's logger, including messages during game open.
+///
+/// # Safety
+/// `handle` must be live. The callback and its `user_data` must remain valid until
+/// replaced or the handle is destroyed. The message is borrowed for one call.
+/// The callback must not reenter the handle or unwind across the FFI boundary.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ak_set_log_callback(
+    handle: *mut SiglusAetherHost,
+    callback: Option<SiglusLogCallback>,
+    user_data: *mut c_void,
+) {
+    if let Some(handle) = unsafe { handle.as_mut() } {
+        handle.log = LogSink {
+            callback,
+            user_data: user_data as usize,
+        };
+        if let Some(host) = &mut handle.inner {
+            host.set_log_sink(handle.log);
+        }
+    }
+}
+
 /// Sets the app's per-game cache before opening. No process-wide environment changes.
 /// # Safety
 /// `handle` must be a live host and `path` a NUL-terminated UTF-8 path.
@@ -284,6 +284,37 @@ pub unsafe extern "C" fn siglus_ak_set_cache_path(handle: *mut SiglusAetherHost,
     };
     host.cache_dir = Some(PathBuf::from(path));
     SIGLUS_AK_OK
+}
+
+/// The reader and context must remain valid until the open session is closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ak_set_image_reader(
+    handle: *mut SiglusAetherHost,
+    context: *mut c_void,
+    read: Option<crate::image_manager::PackedImageRead>,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return SIGLUS_AK_INVALID_ARGUMENT;
+    };
+    handle.with_inner(|host| {
+        if crate::lang_variant::localized_files_enabled() {
+            host.vm_mut().ctx.images.packed_reader =
+                read.map(|read| crate::image_manager::PackedImageReader { context, read });
+        }
+    })
+}
+
+/// Install a movie backend for the open session. Its context must outlive that session.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_ak_set_media_backend(
+    handle: *mut SiglusAetherHost,
+    backend: *const crate::movie::host_media::MediaBackend,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return SIGLUS_AK_INVALID_ARGUMENT;
+    };
+    let backend = unsafe { backend.as_ref() }.copied();
+    handle.with_inner(|host| host.vm_mut().ctx.movie.media_backend = backend)
 }
 
 /// Builds the offscreen renderer and boots the scene VM for `game_root_utf8`.
@@ -315,38 +346,36 @@ pub unsafe extern "C" fn siglus_ak_open(
                 return SIGLUS_AK_INVALID_ARGUMENT;
             }
         };
-        {
-            let root = PathBuf::from(&game_root);
-            if let Ok(mut guard) = TRACE_LOG_PATH.lock() {
-                *guard = Some(root.join("aether_debug.log"));
-            }
-            trace_log(&format!("=== siglus_ak_open begin ({game_root}) ==="));
-        }
-        trace_log("renderer: new_offscreen starting");
         let result = (|| -> anyhow::Result<()> {
+            handle.log.write(format_args!(
+                "opening {game_root}, initializing offscreen renderer, rust_debug_assertions={}",
+                cfg!(debug_assertions)
+            ));
+            let started = Instant::now();
             let renderer = pollster::block_on(Renderer::new_offscreen(
                 width.max(1),
                 height.max(1),
                 handle.scale_factor,
             ))?;
-            trace_log("renderer: new_offscreen done");
-            trace_log("host: new_with_renderer starting");
+            handle.log.write(format_args!(
+                "offscreen renderer ready in {:.2} ms, initializing game host",
+                started.elapsed().as_secs_f64() * 1000.0
+            ));
+            let started = Instant::now();
             let mut config = SiglusHostConfig::new(PathBuf::from(game_root));
             config.cache_dir = handle.cache_dir.clone();
-            let host = pollster::block_on(SiglusHost::new_with_renderer(config, renderer))?;
-            trace_log("host: new_with_renderer done");
+            let mut host = pollster::block_on(SiglusHost::new_with_renderer(config, renderer))?;
+            host.set_log_sink(handle.log);
+            handle.log.write(format_args!(
+                "game host ready in {:.2} ms",
+                started.elapsed().as_secs_f64() * 1000.0
+            ));
             handle.inner = Some(host);
             Ok(())
         })();
         match result {
-            Ok(()) => {
-                trace_log("siglus_ak_open OK");
-                SIGLUS_AK_OK
-            }
-            Err(e) => {
-                trace_log(&format!("siglus_ak_open failed: {e:#}"));
-                handle.record_error(e)
-            }
+            Ok(()) => SIGLUS_AK_OK,
+            Err(e) => handle.record_error(e),
         }
     }
 }
@@ -412,32 +441,24 @@ pub unsafe extern "C" fn siglus_ak_step(handle: *mut SiglusAetherHost, dt_ms: u3
             Some(h) => h,
             None => return SIGLUS_AK_INVALID_ARGUMENT,
         };
+        static TRACE_STEPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let trace_steps = *TRACE_STEPS.get_or_init(|| crate::perf_flags::is_truthy("SG_TICK_TRACE"));
+        if trace_steps && handle.inner.is_some() {
+            handle.log.write(format_args!("siglus_ak_step enter dt={dt_ms}"));
+        }
         let Some(host) = handle.inner.as_mut() else {
             handle.last_error = "no game is open".to_string();
             return SIGLUS_AK_INVALID_STATE;
         };
-        // Routine frame tracing is opt-in; opening/appending a shared-storage
-        // file twice per frame is particularly expensive on Android.
-        static TRACE_STEPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let trace_steps = *TRACE_STEPS.get_or_init(|| crate::perf_flags::is_truthy("SG_TICK_TRACE"));
-        if trace_steps {
-            trace_log(&format!("siglus_ak_step enter dt={dt_ms}"));
-        }
         match host.step(dt_ms.max(1)) {
             Ok(false) => {
                 if trace_steps {
-                    trace_log("siglus_ak_step OK");
+                    handle.log.write(format_args!("siglus_ak_step OK"));
                 }
                 SIGLUS_AK_OK
             }
-            Ok(true) => {
-                trace_log("siglus_ak_step exit requested");
-                SIGLUS_AK_EXIT_REQUESTED
-            }
-            Err(e) => {
-                trace_log(&format!("siglus_ak_step failed: {e:#}"));
-                handle.record_error(e)
-            }
+            Ok(true) => SIGLUS_AK_EXIT_REQUESTED,
+            Err(e) => handle.record_error(e),
         }
     }
 }

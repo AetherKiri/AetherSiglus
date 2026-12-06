@@ -11,6 +11,12 @@ use crate::runtime::int_event::IntEvent;
 use crate::image_manager::ImageId;
 use crate::layer::{LayerId, SpriteId};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GameWipe {
+    In,
+    Out,
+}
+
 /// Screen wipe transition state.
 ///
 /// This models the timing and script-visible behavior of the original `Gp_wipe`
@@ -26,6 +32,8 @@ pub struct WipeState {
     /// belongs to the active wipe range, so the Rust runtime must retain this
     /// target until the wipe is ended.
     pub stage_form_id: u32,
+    /// Game wipes transition between the full rendered scene and black.
+    pub(crate) game_wipe: Option<GameWipe>,
     pub mask_file: Option<String>,
     pub mask_image_id: Option<ImageId>,
     pub wipe_type: i32,
@@ -82,6 +90,7 @@ impl WipeState {
 
         Self {
             stage_form_id,
+            game_wipe: None,
             mask_file,
             mask_image_id,
             wipe_type,
@@ -3477,7 +3486,7 @@ impl ObjectMovieState {
     pub fn tick(&mut self, past_game_time: i32, past_real_time: i32) {
         self.just_finished = false;
         self.just_looped = false;
-        if !self.playing || self.pause_flag || self.audio_id.is_some() {
+        if !self.playing || self.pause_flag || self.seeked || self.audio_id.is_some() {
             // The audio device is the master clock while a movie soundtrack is
             // active. Advancing a second wall/game clock here causes drift and
             // lets video reach EOS before the sound handle does.

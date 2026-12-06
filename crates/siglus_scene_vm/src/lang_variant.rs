@@ -36,6 +36,8 @@ pub struct LangVariantSet {
     pub tag: &'static str,
     /// (requested extension, variant extension), lowercase ASCII.
     pub ext_map: &'static [(&'static str, &'static str)],
+    /// Additional exact filename replacements, tried after extension variants.
+    pub file_map: &'static [(&'static str, &'static str)],
     /// (requested directory name, variant directory name).
     pub dir_map: &'static [(&'static str, &'static str)],
     /// Well-known variant file names probed for the one-shot report.
@@ -51,8 +53,9 @@ pub const ZH_HANS: LangVariantSet = LangVariantSet {
         ("g00", "g01"),
         ("dbs", "dbc"),
     ],
+    file_map: &[("Gameexe.dat", "Gameexe.cpk"), ("Scene.pck", "Scene.cpk")],
     dir_map: &[("savedata", "save_chs")],
-    sentinels: &["Gameexe.chs", "Scene.chs"],
+    sentinels: &["Gameexe.chs", "Scene.chs", "Gameexe.cpk", "Scene.cpk"],
 };
 
 enum Selection {
@@ -95,24 +98,39 @@ fn active_set() -> Option<&'static LangVariantSet> {
     }
 }
 
-/// Map a requested game file to its language-variant candidate, if the
-/// requested extension participates in the active mapping table. Pure path
-/// math — the caller performs the existence check.
-pub fn map_file_candidate(path: &Path) -> Option<PathBuf> {
-    if matches!(selection(), Selection::Forced(None)) {
+pub(crate) fn localized_files_enabled() -> bool {
+    active_set().is_some()
+}
+
+/// Enumerate localized siblings in priority order. Existence and Windows path
+/// case handling belong to the caller.
+pub fn file_candidates(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let set = active_set();
+    if set.is_none() {
         note_forced_off();
-        return None;
     }
-    let set = active_set()?;
-    let file_name = path.file_name()?;
-    let name = file_name.to_str()?;
-    let (stem, ext) = split_stem_ext(name)?;
-    let (_, variant_ext) = set
-        .ext_map
-        .iter()
-        .find(|(from, _)| ext.eq_ignore_ascii_case(from))?;
-    let candidate = format!("{stem}.{variant_ext}");
-    Some(path.with_file_name(candidate))
+    let name = path.file_name().and_then(|name| name.to_str());
+    let extension = set.zip(name).and_then(|(set, name)| {
+        let (stem, ext) = split_stem_ext(name)?;
+        let (_, variant) = set
+            .ext_map
+            .iter()
+            .find(|(from, _)| ext.eq_ignore_ascii_case(from))?;
+        Some(path.with_file_name(format!("{stem}.{variant}")))
+    });
+    let exact = set.zip(name).and_then(|(set, name)| {
+        let (_, variant) = set
+            .file_map
+            .iter()
+            .find(|(from, _)| name.eq_ignore_ascii_case(from))?;
+        Some(path.with_file_name(variant))
+    });
+    extension.into_iter().chain(exact)
+}
+
+/// Return the preferred localized sibling.
+pub fn map_file_candidate(path: &Path) -> Option<PathBuf> {
+    file_candidates(path).next()
 }
 
 /// Report + log a successful variant substitution. The first call for a
@@ -253,7 +271,8 @@ mod tests {
     use super::*;
 
     fn candidate(name: &str) -> Option<String> {
-        map_file_candidate(Path::new(name)).map(|p| p.to_string_lossy().into_owned())
+        map_file_candidate(Path::new(name))
+            .map(|p| p.to_string_lossy().into_owned())
     }
 
     #[test]
@@ -268,6 +287,20 @@ mod tests {
             candidate("dat/sfight_map.dbs").as_deref(),
             Some("dat/sfight_map.dbc")
         );
+    }
+
+    #[test]
+    fn cpk_is_an_alternate_for_the_script_and_configuration_only() {
+        let candidates = |name: &str| file_candidates(Path::new(name)).collect::<Vec<_>>();
+        assert_eq!(
+            candidates("ScEnE.pck"),
+            [Path::new("ScEnE.chs"), Path::new("Scene.cpk")]
+        );
+        assert_eq!(
+            candidates("Data/Gameexe.dat"),
+            [Path::new("Data/Gameexe.chs"), Path::new("Data/Gameexe.cpk")]
+        );
+        assert_eq!(candidates("dat/mode.dat"), [Path::new("dat/mode.chs")]);
     }
 
     #[test]
