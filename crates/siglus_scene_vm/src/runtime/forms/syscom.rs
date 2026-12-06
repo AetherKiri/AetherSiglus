@@ -1137,6 +1137,9 @@ fn write_slot_thumb_for_save_no(ctx: &mut CommandContext, save_no: usize) {
     let Some(img) = ctx.globals.save_thumb_capture_image.clone() else {
         ctx.unknown
             .record_note(&format!("save_thumb.capture.missing:{save_no}"));
+        ctx.platform.log.write(format_args!(
+            "save thumbnail skipped file_number={save_no} reason=no capture"
+        ));
         return;
     };
     let path = thumb_path_for_no_with_config(&ctx.project_dir, config, save_no);
@@ -1156,6 +1159,10 @@ fn write_slot_thumb_for_save_no(ctx: &mut CommandContext, save_no: usize) {
         SaveThumbType::Png => write_rgba_png_opaque(&path, &img),
     };
     if let Err(err) = result {
+        ctx.platform.log.write(format_args!(
+            "save thumbnail failed file={} error={err:#}",
+            path.display()
+        ));
         eprintln!(
             "[SG_SAVE] failed to write save thumb {}: {err:#}",
             path.display()

@@ -47,17 +47,17 @@ type ParsedExcall = (
     Option<i64>,
 );
 
+fn selector_and_op_position(chain: &[i32]) -> (i32, usize) {
+    match chain {
+        [_, codes::ELM_ARRAY, selector @ (0 | 1), ..] => (*selector, 3),
+        _ => (1, 1),
+    }
+}
+
 fn parse_call(ctx: &CommandContext, args: &[Value]) -> Option<ParsedExcall> {
     let form_id = excall_form_key(ctx);
     let (chain_pos, chain) = super::prop_access::parse_element_chain_ctx(ctx, form_id, args)?;
-    let (selector, op_pos) = if chain.len() >= 3
-        && chain[1] == crate::runtime::forms::codes::ELM_ARRAY
-        && (chain[2] == 0 || chain[2] == 1)
-    {
-        (chain[2], 3usize)
-    } else {
-        (1i32, 1usize)
-    };
+    let (selector, op_pos) = selector_and_op_position(chain);
     let op = chain
         .get(op_pos)
         .copied()
@@ -265,6 +265,31 @@ fn translated_stage_element(
     chain
 }
 
+pub(super) fn stage_reference_chain(ctx: &CommandContext, chain: &[i32]) -> Option<Vec<i32>> {
+    let head = *chain.first()? as u32;
+    if !crate::runtime::constants::matches_form_id(
+        head,
+        ctx.ids.form_global_excall,
+        codes::FORM_GLOBAL_EXCALL,
+    ) {
+        return None;
+    }
+    let (selector, op_pos) = selector_and_op_position(chain);
+    if selector == 1 && !ctx.excall_state.ready {
+        return None;
+    }
+    let op = *chain.get(op_pos)?;
+    let stage = match op {
+        excall_op::OP_0 => None,
+        _ => Some(excall_stage_index(op)?),
+    };
+    Some(translated_stage_element(
+        excall_stage_form_key(ctx, selector),
+        stage,
+        &chain[op_pos + 1..],
+    ))
+}
+
 fn with_forwarded_vm_call<F>(ctx: &mut CommandContext, element: Vec<i32>, f: F) -> Result<bool>
 where
     F: FnOnce(&mut CommandContext) -> Result<bool>,
@@ -296,12 +321,7 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
         return Ok(false);
     };
 
-    let op_pos =
-        if chain.len() >= 3 && chain[1] == codes::ELM_ARRAY && (chain[2] == 0 || chain[2] == 1) {
-            3usize
-        } else {
-            1usize
-        };
+    let (_, op_pos) = selector_and_op_position(&chain);
     let tail = chain.get(op_pos + 1..).unwrap_or(&[]);
     let form_key = excall_form_key(ctx);
 

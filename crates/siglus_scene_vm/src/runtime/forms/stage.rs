@@ -449,6 +449,101 @@ mod alias_object_list_tests {
             assert!(ctx.stack.is_empty());
         }
     }
+
+    #[test]
+    fn copy_object_resolves_excall_source_in_its_stage() {
+        use crate::runtime::forms::{codes, excall};
+
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.excall_state.ready = true;
+        let local_form = normal_stage_form_id(&ctx) ^ EXCALL_LOCAL_NS_XOR;
+        let mut source = ObjectState::default();
+        source.set_int_prop(&ctx.ids, ctx.ids.obj_disp, 1);
+        source.runtime.prop_lists.f = vec![42];
+        let st = stage_state_mut(&mut ctx, local_form);
+        st.object_lists.insert(1, vec![source]);
+        st.object_lists.insert(0, vec![ObjectState::default()]);
+
+        let excall_form = codes::FORM_GLOBAL_EXCALL as i32;
+        let array = codes::ELM_ARRAY;
+        let object = codes::STAGE_ELM_OBJECT;
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![
+                excall_form,
+                array,
+                1,
+                codes::excall_op::BACK,
+                object,
+                array,
+                0,
+                codes::elm_value::OBJECT_CREATE_COPY_FROM,
+            ],
+            al_id: 0,
+            ret_form: 0,
+        });
+        let source = Value::Element(vec![
+            excall_form,
+            array,
+            1,
+            codes::excall_op::FRONT,
+            object,
+            array,
+            0,
+        ]);
+        assert!(excall::dispatch(&mut ctx, &[source]).unwrap());
+        let copied = &ctx.globals.stage_forms[&local_form].object_lists[&0][0];
+        assert_eq!(copied.get_int_prop(&ctx.ids, ctx.ids.obj_disp), 1);
+        assert_eq!(copied.runtime.prop_lists.f, vec![42]);
+    }
+
+    #[test]
+    fn child_flag_indices_do_not_dispatch_list_commands() {
+        use crate::runtime::forms::codes::{ELM_ARRAY, STAGE_ELM_OBJECT, elm_value, intlist_op};
+
+        let mut ctx = context_with_object_lists([1, 1, 1]);
+        let form = normal_stage_form_id(&ctx);
+        let mut flags = vec![
+            form as i32,
+            ELM_ARRAY,
+            1,
+            STAGE_ELM_OBJECT,
+            ELM_ARRAY,
+            0,
+            elm_value::OBJECT_CHILD,
+            ELM_ARRAY,
+            0,
+            elm_value::OBJECT_F,
+        ];
+        let mut resize = flags.clone();
+        resize.push(intlist_op::RESIZE);
+        ctx.vm_call = Some(VmCallMeta {
+            element: resize,
+            al_id: 0,
+            ret_form: 0,
+        });
+        assert!(dispatch(&mut ctx, &[Value::Int(11)]).unwrap());
+
+        flags.push(ELM_ARRAY);
+        for (index, value) in [(2, 4), (8, 28), (9, 148), (10, 29)] {
+            let mut element = flags.clone();
+            element.push(index);
+            ctx.vm_call = Some(VmCallMeta {
+                element,
+                al_id: 1,
+                ret_form: 0,
+            });
+            assert!(dispatch(&mut ctx, &[Value::Int(value)]).unwrap());
+            ctx.stack.clear();
+
+            let call = ctx.vm_call.as_mut().unwrap();
+            call.al_id = 0;
+            call.ret_form = i64::from(crate::runtime::forms::codes::FM_INT);
+            assert!(dispatch(&mut ctx, &[]).unwrap());
+            assert_eq!(ctx.stack.pop().and_then(|v| v.as_i64()), Some(value));
+        }
+        let child = &ctx.globals.stage_forms[&form].object_lists[&1][0].runtime.child_objects[0];
+        assert_eq!(child.runtime.prop_lists.f.len(), 11);
+    }
 }
 
 fn parse_target(ctx: &CommandContext, chain: &[i32]) -> Option<StageTarget> {
@@ -5624,7 +5719,7 @@ fn object_dst_clip_from_props(
     }
 }
 
-fn object_src_clip_from_props(
+pub(in crate::runtime) fn object_src_clip_from_props(
     ids: &crate::runtime::constants::RuntimeConstants,
     obj: &ObjectState,
 ) -> Option<crate::layer::ClipRect> {
@@ -7703,12 +7798,23 @@ fn clone_object_from_element_common(
     current_obj: Option<&ObjectState>,
     element: &[i32],
 ) -> Option<ObjectState> {
+    // EXCALL forwarding translates the destination command chain. A stage
+    // object passed as a script argument still carries its original chain.
+    let forwarded = super::excall::stage_reference_chain(ctx, element);
+    let element = forwarded.as_deref().unwrap_or(element);
+    let target = parse_target(ctx, element)?;
+    let source_form = stage_storage_form_id(ctx, element[0]);
+    let (st, current_stage, current_obj) = if source_form == current_stage_form_id(ctx) {
+        (st, current_stage, current_obj)
+    } else {
+        (ctx.globals.stage_forms.get(&source_form)?, None, None)
+    };
     let stage_object = if ctx.ids.stage_elm_object != 0 {
         ctx.ids.stage_elm_object
     } else {
         crate::runtime::forms::codes::STAGE_ELM_OBJECT
     };
-    match parse_target(ctx, element)? {
+    match target {
         StageTarget::ChildItemRef { stage, child, idx } if child == stage_object && idx >= 0 => {
             if current_stage == Some(stage) && current_obj_idx == Some(idx as usize) {
                 return current_obj.cloned();
@@ -7938,20 +8044,13 @@ fn dispatch_object_op(
             // fast path: plain leaf property op on the child object - apply it
             // directly instead of swapping the child into the stage slot and
             // re-entering the whole dispatcher
-            let leaf = if tail.len() == 3 {
-                Some((tail[2], &tail[3..]))
-            } else if tail.len() == 5
-                && (tail[3] == -1
-                    || tail[3] == ctx.ids.elm_array
-                    || tail[3] == super::codes::ELM_ARRAY)
+            let child_tail = &tail[3..];
+            if child_tail.is_empty()
+                || (child_tail.len() == 2 && is_element_array_marker(ctx, child_tail[0]))
             {
-                // e.g. OBJECT[i].CHILD[j].F[k] - the child leaf itself is an
-                // int list element
-                Some((tail[2], &tail[4..]))
-            } else {
-                None
-            };
-            if let Some((child_op, child_tail)) = leaf {
+                // Keep the array marker in CHILD[j].F[k] so a flag index
+                // cannot be interpreted as an INTLIST command.
+                let child_op = tail[2];
                 crate::runtime::opd::count_op(500000u32 + child_op as u32);
                 let slot = {
                     let list = &mut obj.runtime.child_objects;
@@ -14473,6 +14572,7 @@ pub fn cd_text_current_mwnd(ctx: &mut CommandContext, text: &str, rf_flag_no: i6
             let accepted_len = text.len().saturating_sub(overflow.len());
             let accepted = &text[..accepted_len];
             if !accepted.is_empty() {
+                syscom::append_current_save_message(ctx, accepted);
                 m.msg_text.push_str(accepted);
                 start_mwnd_auto_message(ctx, m);
                 ctx.ui.append_message(accepted);

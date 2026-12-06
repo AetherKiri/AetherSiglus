@@ -85,6 +85,28 @@ fn uses_3d(sprite: &Sprite) -> bool {
         || sprite.rotate_y.abs() > f32::EPSILON
 }
 
+pub(crate) fn sprite_source_rect(sprite: &Sprite, width: u32, height: u32) -> Option<[f32; 4]> {
+    let width = width as f32;
+    let height = height as f32;
+    let Some(clip) = sprite.src_clip else {
+        return Some([0.0, 0.0, width, height]);
+    };
+    // Siglus source clip coordinates are relative to the object's center.
+    let (center_x, center_y) = if sprite.object_anchor {
+        (
+            sprite.texture_center_x + sprite.pivot_x,
+            sprite.texture_center_y + sprite.pivot_y,
+        )
+    } else {
+        (sprite.pivot_x, sprite.pivot_y)
+    };
+    let left = (clip.left as f32 + center_x).clamp(0.0, width);
+    let top = (clip.top as f32 + center_y).clamp(0.0, height);
+    let right = (clip.right as f32 + center_x).clamp(0.0, width);
+    let bottom = (clip.bottom as f32 + center_y).clamp(0.0, height);
+    (left < right && top < bottom).then_some([left, top, right, bottom])
+}
+
 fn transform_local_point(sprite: &Sprite, px: f32, py: f32, dst_x: f32, dst_y: f32) -> Vec3 {
     let (anchor_x, anchor_y, mut p) = if sprite.object_anchor {
         (
@@ -350,8 +372,34 @@ pub fn project_model_point(
 
 #[cfg(test)]
 mod tests {
-    use super::{Vec3, project_point, rotate_x, rotate_y, rotate_z, sprite_quad_points};
-    use crate::layer::Sprite;
+    use super::{
+        Vec3, project_point, rotate_x, rotate_y, rotate_z, sprite_quad_points, sprite_source_rect,
+    };
+    use crate::layer::{ClipRect, Sprite};
+
+    #[test]
+    fn source_clip_uses_image_and_object_centers() {
+        let mut sprite = Sprite {
+            object_anchor: true,
+            texture_center_x: 12.0,
+            texture_center_y: 8.0,
+            pivot_x: 100.0,
+            pivot_y: 80.0,
+            src_clip: Some(ClipRect {
+                left: -26,
+                top: -30,
+                right: 26,
+                bottom: 30,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            sprite_source_rect(&sprite, 130, 110),
+            Some([86.0, 58.0, 130.0, 110.0])
+        );
+        sprite.pivot_x = 200.0;
+        assert_eq!(sprite_source_rect(&sprite, 130, 110), None);
+    }
 
     fn camera_sprite() -> Sprite {
         Sprite {

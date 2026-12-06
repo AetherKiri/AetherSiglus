@@ -11052,6 +11052,7 @@ impl<'a> SceneVm<'a> {
         &mut self,
         rd: &mut crate::original_save::OriginalStreamReader<'_>,
     ) -> Result<()> {
+        let _perf = crate::perf_trace::Span::new("load.sound");
         // The original local-load path reinitializes C_elm_sound before these
         // records are applied.  Stop every live Rust backend first so a saved
         // silent/one-shot state cannot leave pre-load playback running.
@@ -12394,6 +12395,7 @@ impl<'a> SceneVm<'a> {
     }
 
     fn parse_original_local_stream(&mut self, local_stream: &[u8]) -> Result<RuntimeDiskSnapshot> {
+        let _perf = crate::perf_trace::Span::new("load.local_stream");
         self.preflight_original_local_procs(local_stream)?;
         let mut rd = crate::original_save::OriginalStreamReader::new(local_stream);
         let flag_cnt = self.local_flag_count();
@@ -12596,6 +12598,10 @@ impl<'a> SceneVm<'a> {
         // Without this, picking a slot in the save menu would otherwise serialize the
         // menu itself - the bug we're fixing.
         if self.ctx.local_save_snapshot.is_none() {
+            self.ctx.platform.log.write(format_args!(
+                "save skipped kind={:?} slot={} reason=no savepoint",
+                req.kind, req.index
+            ));
             log::error!(
                 "[SG_SAVELOAD] save dropped (kind={:?} idx={}): no local_save snapshot. \
                  SAVEPOINT has not fired in the current message block - either the script \
@@ -12614,6 +12620,7 @@ impl<'a> SceneVm<'a> {
 
         // Refresh local_ex_stream from the live runtime; mirrors C++ `save_local_ex()`
         // being called inside `tnm_save_local_on_file` right before writing.
+        let started = crate::platform_time::Instant::now();
         let refreshed_ex = self.build_original_local_ex_stream();
         if let Some(snapshot) = self.ctx.local_save_snapshot.as_mut() {
             snapshot.local_ex_stream = refreshed_ex;
@@ -12722,10 +12729,18 @@ impl<'a> SceneVm<'a> {
                 crate::runtime::forms::syscom::CAPTURE_PRIOR_SAVE,
             );
         }
+        self.ctx.platform.log.write(format_args!(
+            "save written kind={:?} slot={} file={} elapsed_ms={:.2}",
+            req.kind,
+            req.index,
+            path.display(),
+            started.elapsed().as_secs_f64() * 1000.0
+        ));
         Ok(true)
     }
 
     fn perform_runtime_load_request(&mut self, req: RuntimeLoadRequest) -> Result<()> {
+        let started = crate::platform_time::Instant::now();
         if Self::save_load_trace_enabled() {
             eprintln!(
                 "[SG_SAVELOAD_TRACE][VM] load begin kind={:?} idx={}",
@@ -12766,7 +12781,10 @@ impl<'a> SceneVm<'a> {
                     crate::resource::game_file_exists(&path)
                 );
             }
-            let (_header, env) = crate::original_save::read_local_save_file(&path)?;
+            let (_header, env) = {
+                let _perf = crate::perf_trace::Span::new("load.save_file");
+                crate::original_save::read_local_save_file(&path)?
+            };
             let meta = LoadedEnvelopeMeta {
                 save_id: env.save_id,
                 append_dir: env.append_dir.clone(),
@@ -12860,7 +12878,16 @@ impl<'a> SceneVm<'a> {
             );
             return Ok(());
         }
-        self.activate_original_runtime_snapshot(snapshot)
+        self.activate_original_runtime_snapshot(snapshot)?;
+        self.ctx.platform.log.write(format_args!(
+            "save loaded kind={:?} slot={} scene={:?} line={} elapsed_ms={:.2}",
+            req.kind,
+            req.index,
+            self.current_scene_name,
+            self.current_line_no,
+            started.elapsed().as_secs_f64() * 1000.0
+        ));
+        Ok(())
     }
 
     fn activate_original_runtime_snapshot(&mut self, snapshot: RuntimeDiskSnapshot) -> Result<()> {
@@ -12909,6 +12936,7 @@ impl<'a> SceneVm<'a> {
     /// `C_elm_object::load`; E-mote recreates its player and replays the saved
     /// timelines, while unsaved capture pixels cannot be reconstructed.
     fn restore_runtime_bindings_after_load(&mut self) {
+        let _perf = crate::perf_trace::Span::new("load.stage_backends");
         // C++ C_elm_object::load() always finishes with restruct_type().
         // Remove each form from globals while rebuilding so the backend helper
         // can mutably access the complete CommandContext without aliasing the map.
@@ -14539,10 +14567,10 @@ mod user_prop_command_tests {
             0
         ));
         vm.drain_runtime_save_load_requests().unwrap();
-        assert_eq!(
-            vm.ctx.local_save_snapshot.as_ref().unwrap().local_stream,
-            before_text
-        );
+        let snapshot = vm.ctx.local_save_snapshot.as_ref().unwrap();
+        assert_eq!(snapshot.local_stream, before_text);
+        assert_eq!(snapshot.save_msg, "first line");
+        assert_eq!(snapshot.save_full_msg, "first line");
         let form = vm.ctx.ids.form_global_msgbk;
         let history = &vm.ctx.globals.msgbk_forms[&form];
         let entry = &history.history[history.history_insert_pos];

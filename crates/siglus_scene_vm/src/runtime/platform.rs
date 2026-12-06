@@ -3,14 +3,33 @@
 
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
+use std::fmt;
 
 pub type RequestCallback = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char);
+pub type LogCallback = unsafe extern "C" fn(*mut c_void, *const c_char);
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LogSink {
+    pub callback: Option<LogCallback>,
+    pub user_data: usize,
+}
+
+impl LogSink {
+    pub fn write(self, message: fmt::Arguments<'_>) {
+        if let Some(callback) = self.callback
+            && let Ok(message) = CString::new(message.to_string())
+        {
+            unsafe { callback(self.user_data as *mut c_void, message.as_ptr()) };
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct PlatformBridge {
     callback: Option<RequestCallback>,
     user_data: usize,
     next_id: u64,
+    pub(crate) log: LogSink,
 }
 
 impl PlatformBridge {

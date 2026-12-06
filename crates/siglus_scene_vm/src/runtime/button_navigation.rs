@@ -283,9 +283,10 @@ impl TargetCollector<'_> {
         if !sprite.visible || sprite.tr == 0 || sprite.scale_x == 0.0 || sprite.scale_y == 0.0 {
             return None;
         }
-        let (w, h) = match sprite.size_mode {
-            SpriteSizeMode::Explicit { width, height } => (width, height),
-            SpriteSizeMode::Intrinsic => sprite
+        let [left, top, right, bottom] = match sprite.size_mode {
+            SpriteSizeMode::Explicit { width, height } => [0.0, 0.0, width as f32, height as f32],
+            SpriteSizeMode::Intrinsic => {
+                let (width, height) = sprite
                 .image_id
                 .as_ref()
                 .and_then(|id| self.images.get(*id))
@@ -295,7 +296,9 @@ impl TargetCollector<'_> {
                         .emote_render
                         .as_ref()
                         .map(|img| (img.width, img.height))
-                })?,
+                })?;
+                crate::render_math::sprite_source_rect(sprite, width, height)?
+            }
         };
         let (anchor_x, anchor_y) = match sprite.fit {
             SpriteFit::PixelRect => (sprite.x as f32, sprite.y as f32),
@@ -325,8 +328,8 @@ impl TargetCollector<'_> {
             (0.75, 0.75),
         ];
         let mut try_uv = |u: f32, v: f32| {
-            let x = (w as f32 * u - sprite.pivot_x - center_x) * sprite.scale_x;
-            let y = (h as f32 * v - sprite.pivot_y - center_y) * sprite.scale_y;
+            let x = (left + (right - left) * u - sprite.pivot_x - center_x) * sprite.scale_x;
+            let y = (top + (bottom - top) * v - sprite.pivot_y - center_y) * sprite.scale_y;
             let x_pos = (origin_x + x * cos - y * sin).round() as i32;
             let y_pos = (origin_y + x * sin + y * cos).round() as i32;
             (x_pos >= 0
