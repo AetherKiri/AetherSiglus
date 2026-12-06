@@ -2842,6 +2842,15 @@ impl Renderer {
         Ok(())
     }
 
+    #[cfg(target_vendor = "apple")]
+    pub(crate) fn finish_shared_presentation(&self) {
+        if self.shared_presentation.enabled {
+            // Make the final black frame available before the next host tick
+            // starts restoring the save and blocks further presentation.
+            self.device.poll(wgpu::Maintain::Wait);
+        }
+    }
+
     /// Embedded-host twin of [`Renderer::render_frame`]: identical pipeline
     /// paths, but the final pass writes into the internal offscreen texture
     /// and a GPU copy stages the result for CPU readback instead of presenting.

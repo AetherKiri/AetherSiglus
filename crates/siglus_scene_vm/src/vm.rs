@@ -11052,6 +11052,7 @@ impl<'a> SceneVm<'a> {
         &mut self,
         rd: &mut crate::original_save::OriginalStreamReader<'_>,
     ) -> Result<()> {
+        let _perf = crate::perf_trace::Span::new("load.sound");
         // The original local-load path reinitializes C_elm_sound before these
         // records are applied.  Stop every live Rust backend first so a saved
         // silent/one-shot state cannot leave pre-load playback running.
@@ -12394,6 +12395,7 @@ impl<'a> SceneVm<'a> {
     }
 
     fn parse_original_local_stream(&mut self, local_stream: &[u8]) -> Result<RuntimeDiskSnapshot> {
+        let _perf = crate::perf_trace::Span::new("load.local_stream");
         self.preflight_original_local_procs(local_stream)?;
         let mut rd = crate::original_save::OriginalStreamReader::new(local_stream);
         let flag_cnt = self.local_flag_count();
@@ -12779,7 +12781,10 @@ impl<'a> SceneVm<'a> {
                     crate::resource::game_file_exists(&path)
                 );
             }
-            let (_header, env) = crate::original_save::read_local_save_file(&path)?;
+            let (_header, env) = {
+                let _perf = crate::perf_trace::Span::new("load.save_file");
+                crate::original_save::read_local_save_file(&path)?
+            };
             let meta = LoadedEnvelopeMeta {
                 save_id: env.save_id,
                 append_dir: env.append_dir.clone(),
@@ -12931,6 +12936,7 @@ impl<'a> SceneVm<'a> {
     /// `C_elm_object::load`; E-mote recreates its player and replays the saved
     /// timelines, while unsaved capture pixels cannot be reconstructed.
     fn restore_runtime_bindings_after_load(&mut self) {
+        let _perf = crate::perf_trace::Span::new("load.stage_backends");
         // C++ C_elm_object::load() always finishes with restruct_type().
         // Remove each form from globals while rebuilding so the backend helper
         // can mutably access the complete CommandContext without aliasing the map.

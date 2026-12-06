@@ -11,11 +11,18 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use kira::Volume;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
+#[cfg(not(target_arch = "wasm32"))]
+use kira::sound::{
+    FromFileError,
+    streaming::{StreamingSoundData, StreamingSoundHandle},
+};
 use kira::tween::Tween;
 
 use crate::audio::bgm::{
     KoeSource, decode_bgm_to_wav_bytes, decode_ovk_entry_by_no_to_wav_bytes, resolve_koe_source,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::audio::bgm::{BgmContainer, extract_ogg_bytes};
 use crate::audio::{AudioHub, TrackKind};
 
 fn decode_koe_no_for_project(project_dir: &Path, koe_no: i64) -> Result<Vec<u8>> {
@@ -105,8 +112,49 @@ pub(crate) fn wav_duration_ms(wav: &[u8]) -> Option<u64> {
 }
 
 #[derive(Debug)]
+enum SlotHandle {
+    Static(StaticSoundHandle),
+    #[cfg(not(target_arch = "wasm32"))]
+    Streaming(StreamingSoundHandle<FromFileError>),
+}
+
+impl SlotHandle {
+    fn set_volume(&mut self, volume: Volume, tween: Tween) {
+        match self {
+            Self::Static(handle) => handle.set_volume(volume, tween),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streaming(handle) => handle.set_volume(volume, tween),
+        }
+    }
+
+    fn pause(&mut self, tween: Tween) {
+        match self {
+            Self::Static(handle) => handle.pause(tween),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streaming(handle) => handle.pause(tween),
+        }
+    }
+
+    fn resume(&mut self, tween: Tween) {
+        match self {
+            Self::Static(handle) => handle.resume(tween),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streaming(handle) => handle.resume(tween),
+        }
+    }
+
+    fn stop(&mut self, tween: Tween) {
+        match self {
+            Self::Static(handle) => handle.stop(tween),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streaming(handle) => handle.stop(tween),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct Slot {
-    handle: Option<StaticSoundHandle>,
+    handle: Option<SlotHandle>,
     /// Logical end time for non-looping playback. This remains available when
     /// audio output is disabled, so WAIT/CHECK keep script-time semantics.
     until: Option<Instant>,
@@ -184,6 +232,47 @@ impl Slot {
         self.last_name.is_some()
     }
 
+    fn start(
+        &mut self,
+        mut handle: Option<SlotHandle>,
+        display_name: &str,
+        duration_ms: u64,
+        loop_flag: bool,
+        fade_in_ms: i64,
+        ready_only: bool,
+    ) {
+        if let Some(handle) = &mut handle {
+            let amplitude = self.amplitude();
+            if ready_only {
+                handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
+                handle.pause(Tween::default());
+            } else if fade_in_ms > 0 {
+                handle.set_volume(Volume::Amplitude(0.0), Tween::default());
+                handle.set_volume(Volume::Amplitude(amplitude), Self::tween_for_ms(fade_in_ms));
+            } else {
+                handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
+                if !loop_flag && duration_ms > 40 {
+                    handle.set_volume(
+                        Volume::Amplitude(0.0),
+                        Self::tween_for_ms(duration_ms as i64 - 12),
+                    );
+                }
+            }
+        }
+
+        let now = Instant::now();
+        self.handle = handle;
+        self.duration_ms = Some(duration_ms);
+        self.looping = loop_flag;
+        self.last_name = Some(display_name.to_string());
+        self.ready_only = ready_only;
+        self.fade_until = None;
+        self.paused_at = ready_only.then_some(now);
+        self.resume_at = None;
+        self.resume_fade_ms = 0;
+        self.until = (!ready_only && !loop_flag).then(|| now + Duration::from_millis(duration_ms));
+    }
+
     fn resume_now(&mut self, fade_ms: i64) {
         if !self.has_source() || self.fade_until.is_some() {
             self.resume_at = None;
@@ -194,16 +283,14 @@ impl Slot {
         let now = Instant::now();
         let was_ready = self.ready_only;
         if let Some(mut handle) = self.handle.take() {
+            let amplitude = self.amplitude();
             if fade_ms > 0 {
-                let amplitude = self.amplitude();
-                let _ = handle.set_volume(Volume::Amplitude(0.0), Tween::default());
-                let _ = handle.resume(Tween::default());
-                let _ =
-                    handle.set_volume(Volume::Amplitude(amplitude), Self::tween_for_ms(fade_ms));
+                handle.set_volume(Volume::Amplitude(0.0), Tween::default());
+                handle.resume(Tween::default());
+                handle.set_volume(Volume::Amplitude(amplitude), Self::tween_for_ms(fade_ms));
             } else {
-                let amplitude = self.amplitude();
-                let _ = handle.resume(Tween::default());
-                let _ = handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
+                handle.resume(Tween::default());
+                handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
             }
             self.handle = Some(handle);
         }
@@ -396,14 +483,14 @@ impl SfxEngine {
         let fade_ms = fade_time_ms.unwrap_or(0).max(0);
         if fade_ms == 0 || !s.has_source() {
             if let Some(mut handle) = s.handle.take() {
-                let _ = handle.stop(Tween::default());
+                handle.stop(Tween::default());
             }
             s.clear();
             return Ok(());
         }
 
         if let Some(handle) = &mut s.handle {
-            let _ = handle.stop(Slot::tween_for_ms(fade_ms));
+            handle.stop(Slot::tween_for_ms(fade_ms));
         }
         s.until = None;
         s.paused_at = None;
@@ -437,11 +524,78 @@ impl SfxEngine {
             bail!("slot out of range: {slot}");
         }
         let path = self.resolve_path(file_name)?;
-        let wav = self.decode_to_wav(&path)?;
-        self.play_decoded_wav_in_slot_with_options(
-            audio, slot, file_name, wav, loop_flag, fade_in_ms, ready_only,
+        self.play_path_in_slot_with_options(
+            audio, slot, file_name, &path, loop_flag, fade_in_ms, ready_only,
         )?;
         Ok(path)
+    }
+
+    fn play_path_in_slot_with_options(
+        &mut self,
+        audio: &mut AudioHub,
+        slot: usize,
+        display_name: &str,
+        path: &Path,
+        loop_flag: bool,
+        fade_in_ms: i64,
+        ready_only: bool,
+    ) -> Result<()> {
+        if slot >= self.slots.len() {
+            bail!("slot out of range: {slot}");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.track_kind == TrackKind::Pcm
+            && (loop_flag || ready_only)
+            && matches!(
+                BgmContainer::from_path(path),
+                BgmContainer::Ogg | BgmContainer::Owp | BgmContainer::Ovk
+            )
+        {
+            // PCMCH loops can be minutes long and are restarted during load.
+            // Use the same streaming backend as BGM for their Vorbis data.
+            let prepared = extract_ogg_bytes(path, None).and_then(|(bytes, _)| {
+                StreamingSoundData::from_cursor(Cursor::new(bytes))
+                    .context("kira: prepare PCMCH playback stream")
+            });
+            match prepared {
+                Ok(mut data) => {
+                    let duration_ms = data.duration().as_millis() as u64;
+                    if loop_flag {
+                        data = data.loop_region(0.0..);
+                    } else {
+                        data = data.fade_in_tween(Slot::tween_for_ms(4));
+                    }
+                    self.stop_slot(slot, None)?;
+                    let handle = if audio.is_enabled() {
+                        Some(SlotHandle::Streaming(
+                            audio.play_streaming(self.track_kind, data)?,
+                        ))
+                    } else {
+                        None
+                    };
+                    self.slots[slot].start(
+                        handle,
+                        display_name,
+                        duration_ms,
+                        loop_flag,
+                        fade_in_ms,
+                        ready_only,
+                    );
+                    return Ok(());
+                }
+                Err(error) => {
+                    log::debug!(
+                        "PCMCH stream preparation failed for {}: {error:#}",
+                        path.display()
+                    );
+                }
+            }
+        }
+
+        let wav = self.decode_to_wav(path)?;
+        self.play_decoded_wav_in_slot_with_options(
+            audio, slot, display_name, wav, loop_flag, fade_in_ms, ready_only,
+        )
     }
 
     pub fn play_koe_no_in_slot(
@@ -515,13 +669,12 @@ impl SfxEngine {
         if slot >= self.slots.len() {
             bail!("slot out of range: {slot}");
         }
-        let duration_ms = wav_duration_ms(&wav).or(Some(2000));
+        let duration_ms = wav_duration_ms(&wav).unwrap_or(2000);
 
         // C_tnm_player::reinit/release_sound discards the previous slot source.
         self.stop_slot(slot, None)?;
 
-        let mut handle = None;
-        if audio.is_enabled() {
+        let handle = if audio.is_enabled() {
             let mut data =
                 StaticSoundData::from_cursor(Cursor::new(wav)).context("kira: decode WAV bytes")?;
             if loop_flag {
@@ -532,46 +685,13 @@ impl SfxEngine {
                 // applied at the beginning (and the end is faded by the handle).
                 data = data.fade_in_tween(Slot::tween_for_ms(4));
             }
-            let mut new_handle = audio.play_static(self.track_kind, data)?;
-            let amplitude = self.slots[slot].amplitude();
-            if ready_only {
-                let _ = new_handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
-                let _ = new_handle.pause(Tween::default());
-            } else if fade_in_ms > 0 {
-                let _ = new_handle.set_volume(Volume::Amplitude(0.0), Tween::default());
-                let _ = new_handle
-                    .set_volume(Volume::Amplitude(amplitude), Slot::tween_for_ms(fade_in_ms));
-            } else {
-                let _ = new_handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
-                if !loop_flag {
-                    if let Some(ms) = duration_ms.filter(|ms| *ms > 40) {
-                        let _ = new_handle.set_volume(
-                            Volume::Amplitude(0.0),
-                            Slot::tween_for_ms((ms as i64) - 12),
-                        );
-                    }
-                }
-            }
-            handle = Some(new_handle);
-        }
-
-        let now = Instant::now();
-        let s = &mut self.slots[slot];
-        s.handle = handle;
-        s.duration_ms = duration_ms;
-        s.looping = loop_flag;
-        s.last_name = Some(display_name.to_string());
-        s.ready_only = ready_only;
-        s.fade_until = None;
-        s.paused_at = ready_only.then_some(now);
-        s.resume_at = None;
-        s.resume_fade_ms = 0;
-        s.until = if ready_only || loop_flag {
-            None
+            Some(SlotHandle::Static(audio.play_static(self.track_kind, data)?))
         } else {
-            duration_ms.map(|ms| now + Duration::from_millis(ms))
+            None
         };
-
+        self.slots[slot].start(
+            handle, display_name, duration_ms, loop_flag, fade_in_ms, ready_only,
+        );
         Ok(())
     }
 
@@ -626,7 +746,7 @@ impl SfxEngine {
         s.volume_raw = volume_raw;
         let amplitude = s.amplitude();
         if let Some(handle) = &mut s.handle {
-            let _ = handle.set_volume(
+            handle.set_volume(
                 Volume::Amplitude(amplitude),
                 Slot::tween_for_ms(fade_ms.max(0)),
             );
@@ -644,7 +764,7 @@ impl SfxEngine {
         s.system_volume_raw = volume_raw;
         let amplitude = s.amplitude();
         if let Some(handle) = &mut s.handle {
-            let _ = handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
+            handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
         }
         Ok(())
     }
@@ -659,7 +779,7 @@ impl SfxEngine {
         }
         let fade_ms = fade_time_ms.unwrap_or(0).max(0);
         if let Some(handle) = &mut s.handle {
-            let _ = handle.pause(Slot::tween_for_ms(fade_ms));
+            handle.pause(Slot::tween_for_ms(fade_ms));
         }
         let now = Instant::now();
         s.paused_at = Some(now + Duration::from_millis(fade_ms as u64));
@@ -861,6 +981,27 @@ impl PcmEngine {
             display_name,
             wav,
             loop_flag,
+        )
+    }
+
+    pub(crate) fn play_path_in_slot_with_options(
+        &mut self,
+        audio: &mut AudioHub,
+        channel: usize,
+        display_name: &str,
+        path: &Path,
+        loop_flag: bool,
+        fade_in_ms: i64,
+        ready_only: bool,
+    ) -> Result<()> {
+        self.inner.play_path_in_slot_with_options(
+            audio,
+            Self::channel_slot(channel),
+            display_name,
+            path,
+            loop_flag,
+            fade_in_ms,
+            ready_only,
         )
     }
 

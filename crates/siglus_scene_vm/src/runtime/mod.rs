@@ -1107,11 +1107,46 @@ impl CommandContext {
     /// for whole-runtime resets.  Live wipe completion must use this method so
     /// the copied NEXT stage and all of its backend sprites are reinitialized.
     pub fn finish_wipe_runtime(&mut self) {
-        let Some(stage_form_id) = self.globals.wipe.as_ref().map(|w| w.stage_form_id) else {
-            return;
-        };
-        self.globals.finish_wipe();
-        crate::runtime::forms::stage::reinit_wipe_next_stage(self, stage_form_id);
+        if let Some(wipe) = self.globals.wipe.take()
+            && wipe.game_wipe.is_none()
+        {
+            crate::runtime::forms::stage::reinit_wipe_next_stage(self, wipe.stage_form_id);
+        }
+    }
+
+    pub(crate) fn start_game_wipe(&mut self, direction: globals::GameWipe) {
+        self.finish_wipe_runtime();
+        let (wipe_type, duration_ms) = self
+            .tables
+            .gameexe
+            .as_ref()
+            .and_then(|config| config.get_value("LOAD.WIPE"))
+            .and_then(|value| {
+                let mut numbers = value
+                    .split(|ch: char| !(ch == '-' || ch.is_ascii_digit()))
+                    .filter_map(|part| part.parse::<i32>().ok());
+                Some((numbers.next()?, numbers.next().unwrap_or(1000)))
+            })
+            .unwrap_or((0, 1000));
+        let mut wipe = globals::WipeState::new(
+            crate::runtime::forms::stage::current_stage_form_id(self),
+            None,
+            None,
+            wipe_type,
+            duration_ms,
+            0,
+            0,
+            Vec::new(),
+            i32::MIN,
+            i32::MAX,
+            i32::MIN,
+            i32::MAX,
+            false,
+            0,
+            0,
+        );
+        wipe.game_wipe = Some(direction);
+        self.globals.start_wipe(wipe);
     }
 
     pub fn notify_wait_key(&mut self) -> bool {
@@ -4698,7 +4733,9 @@ impl CommandContext {
             .globals
             .wipe
             .as_ref()
-            .is_some_and(globals::WipeState::is_done)
+            // GAME_END_WIPE yields a fully black frame before the host
+            // continues with the load, menu return or exit.
+            .is_some_and(|wipe| wipe.is_done() && wipe.game_wipe != Some(globals::GameWipe::Out))
         {
             self.finish_wipe_runtime();
             if trace {
@@ -8266,69 +8303,79 @@ impl CommandContext {
     }
 
     fn render_frame_with_effects_inner(&mut self, include_mouse_cursor: bool) -> RenderFrame {
+        if self.globals.wipe.as_ref().is_some_and(|wipe| {
+            wipe.game_wipe == Some(globals::GameWipe::Out) && wipe.is_done()
+        }) {
+            let mut sprites = Vec::new();
+            if include_mouse_cursor {
+                self.append_mouse_cursor_sprite(&mut sprites);
+            }
+            return RenderFrame::ordinary(sprites);
+        }
+
         let (pre_wipe_list, debug_lines) = self.build_render_list_pre_wipe();
         let frame = if let Some(wipe_state) = self.globals.wipe.as_ref().cloned() {
-            let (wipe_begin_order, wipe_end_order) =
-                effective_wipe_render_order_bounds(self, &wipe_state);
-            let base = self.layers.render_list();
-            let (mut next_list, next_debug_lines) =
-                build_siglus_object_render_list(self, &base, TNM_STAGE_NEXT_I64);
-            self.apply_gan_effects(&mut next_list);
-            apply_button_visuals(self, &mut next_list);
-            apply_selbtn_item_visuals(self, &mut next_list);
-            apply_stage_render_effects(
-                &self.globals,
-                &self.ids,
-                TNM_STAGE_NEXT_I64,
-                &mut next_list,
-            );
-            if config_button_trace_enabled() {
-                eprintln!(
-                    "[SG_DEBUG][CONFIG_BUTTON_TRACE][RENDER_PHASE] wipe_active=true pre_wipe_len={} next_len={} next_debug_lines={} wipe_type={}",
-                    pre_wipe_list.len(),
-                    next_list.len(),
-                    next_debug_lines.len(),
-                    wipe_state.wipe_type,
-                );
-                for line in next_debug_lines
-                    .iter()
-                    .filter(|line| line.contains("CONFIG_BUTTON_TRACE"))
-                {
-                    eprintln!("{}", line);
-                }
-            }
-
-            let with_low = wipe_state.with_low_order != 0;
             let mut under = Vec::new();
-            let mut current = Vec::new();
             let mut over = Vec::new();
-            for rs in pre_wipe_list.iter().cloned() {
-                match classify_wipe_partition(
-                    &rs,
-                    wipe_state.begin_layer,
-                    wipe_state.end_layer,
-                    wipe_begin_order,
-                    wipe_end_order,
-                    with_low,
-                ) {
-                    WipePartition::Under => under.push(rs),
-                    WipePartition::Target => current.push(rs),
-                    WipePartition::Over => over.push(rs),
+            let (mut current, mut next) = if let Some(direction) = wipe_state.game_wipe {
+                // The compositor transitions from NEXT to FRONT. Use the
+                // complete visible scene, including any active EXCALL menu.
+                match direction {
+                    globals::GameWipe::In => (pre_wipe_list, Vec::new()),
+                    globals::GameWipe::Out => (Vec::new(), pre_wipe_list),
                 }
-            }
-            let mut next = next_list
-                .into_iter()
-                .filter(|rs| {
+            } else {
+                let (wipe_begin_order, wipe_end_order) =
+                    effective_wipe_render_order_bounds(self, &wipe_state);
+                let base = self.layers.render_list();
+                let (mut next_list, next_debug_lines) =
+                    build_siglus_object_render_list(self, &base, TNM_STAGE_NEXT_I64);
+                self.apply_gan_effects(&mut next_list);
+                apply_button_visuals(self, &mut next_list);
+                apply_selbtn_item_visuals(self, &mut next_list);
+                apply_stage_render_effects(
+                    &self.globals,
+                    &self.ids,
+                    TNM_STAGE_NEXT_I64,
+                    &mut next_list,
+                );
+                if config_button_trace_enabled() {
+                    eprintln!(
+                        "[SG_DEBUG][CONFIG_BUTTON_TRACE][RENDER_PHASE] wipe_active=true pre_wipe_len={} next_len={} next_debug_lines={} wipe_type={}",
+                        pre_wipe_list.len(),
+                        next_list.len(),
+                        next_debug_lines.len(),
+                        wipe_state.wipe_type,
+                    );
+                    for line in next_debug_lines
+                        .iter()
+                        .filter(|line| line.contains("CONFIG_BUTTON_TRACE"))
+                    {
+                        eprintln!("{}", line);
+                    }
+                }
+
+                let partition = |sprite: &RenderSprite| {
                     classify_wipe_partition(
-                        rs,
+                        sprite,
                         wipe_state.begin_layer,
                         wipe_state.end_layer,
                         wipe_begin_order,
                         wipe_end_order,
-                        with_low,
-                    ) == WipePartition::Target
-                })
-                .collect::<Vec<_>>();
+                        wipe_state.with_low_order != 0,
+                    )
+                };
+                let mut current = Vec::new();
+                for rs in pre_wipe_list {
+                    match partition(&rs) {
+                        WipePartition::Under => under.push(rs),
+                        WipePartition::Target => current.push(rs),
+                        WipePartition::Over => over.push(rs),
+                    }
+                }
+                next_list.retain(|rs| partition(rs) == WipePartition::Target);
+                (current, next_list)
+            };
 
             under.retain(render_sprite_visible_for_submit);
             current.retain(render_sprite_visible_for_submit);
@@ -8347,12 +8394,14 @@ impl CommandContext {
             // sprites against an opaque black offscreen clear and then place
             // that full-screen black texture over the actual lower orders.
             // Promote both target lists to complete scene inputs instead.
-            compose_basic_wipe_scene_inputs(
-                wipe_state.wipe_type,
-                &mut under,
-                &mut current,
-                &mut next,
-            );
+            if !under.is_empty() {
+                compose_basic_wipe_scene_inputs(
+                    wipe_state.wipe_type,
+                    &mut under,
+                    &mut current,
+                    &mut next,
+                );
+            }
             if include_mouse_cursor {
                 self.append_mouse_cursor_sprite(&mut over);
             }
@@ -16264,7 +16313,7 @@ mod scene_restart_tests {
 
 #[cfg(test)]
 mod basic_wipe_scene_input_tests {
-    use super::compose_basic_wipe_scene_inputs;
+    use super::{CommandContext, compose_basic_wipe_scene_inputs, globals::GameWipe};
 
     #[test]
     fn cross_fade_inputs_are_complete_front_and_next_scenes() {
@@ -16290,6 +16339,37 @@ mod basic_wipe_scene_input_tests {
         assert_eq!(under, vec![1, 2]);
         assert_eq!(front, vec![3]);
         assert_eq!(next, vec![4]);
+    }
+
+    #[test]
+    fn game_wipes_fade_to_black_and_restore_from_black() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        let image = ctx.images.solid_rgba((255, 255, 255, 255));
+        let layer = ctx.layers.create_layer();
+        let layer = ctx.layers.layer_mut(layer).unwrap();
+        let sprite = layer.create_sprite();
+        let sprite = layer.sprite_mut(sprite).unwrap();
+        sprite.image_id = Some(image);
+        sprite.visible = true;
+        ctx.start_game_wipe(GameWipe::Out);
+        let plan = ctx.render_frame_with_effects_inner(false).wipe.unwrap();
+        assert!(plan.current.is_empty());
+        assert_eq!(plan.next[0].sprite.image_id, Some(image));
+
+        let wipe = ctx.globals.wipe.as_mut().unwrap();
+        wipe.advance(16);
+        wipe.advance(16);
+        wipe.advance(1000);
+        ctx.tick_frame();
+        let frame = ctx.render_frame_with_effects_inner(false);
+        assert!(ctx.globals.wipe_done());
+        assert!(frame.wipe.is_none());
+        assert!(frame.sprites.is_empty());
+
+        ctx.start_game_wipe(GameWipe::In);
+        let plan = ctx.render_frame_with_effects_inner(false).wipe.unwrap();
+        assert_eq!(plan.current[0].sprite.image_id, Some(image));
+        assert!(plan.next.is_empty());
     }
 }
 
