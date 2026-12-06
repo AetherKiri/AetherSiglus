@@ -12596,6 +12596,10 @@ impl<'a> SceneVm<'a> {
         // Without this, picking a slot in the save menu would otherwise serialize the
         // menu itself - the bug we're fixing.
         if self.ctx.local_save_snapshot.is_none() {
+            self.ctx.platform.log.write(format_args!(
+                "save skipped kind={:?} slot={} reason=no savepoint",
+                req.kind, req.index
+            ));
             log::error!(
                 "[SG_SAVELOAD] save dropped (kind={:?} idx={}): no local_save snapshot. \
                  SAVEPOINT has not fired in the current message block - either the script \
@@ -12614,6 +12618,7 @@ impl<'a> SceneVm<'a> {
 
         // Refresh local_ex_stream from the live runtime; mirrors C++ `save_local_ex()`
         // being called inside `tnm_save_local_on_file` right before writing.
+        let started = crate::platform_time::Instant::now();
         let refreshed_ex = self.build_original_local_ex_stream();
         if let Some(snapshot) = self.ctx.local_save_snapshot.as_mut() {
             snapshot.local_ex_stream = refreshed_ex;
@@ -12722,10 +12727,18 @@ impl<'a> SceneVm<'a> {
                 crate::runtime::forms::syscom::CAPTURE_PRIOR_SAVE,
             );
         }
+        self.ctx.platform.log.write(format_args!(
+            "save written kind={:?} slot={} file={} elapsed_ms={:.2}",
+            req.kind,
+            req.index,
+            path.display(),
+            started.elapsed().as_secs_f64() * 1000.0
+        ));
         Ok(true)
     }
 
     fn perform_runtime_load_request(&mut self, req: RuntimeLoadRequest) -> Result<()> {
+        let started = crate::platform_time::Instant::now();
         if Self::save_load_trace_enabled() {
             eprintln!(
                 "[SG_SAVELOAD_TRACE][VM] load begin kind={:?} idx={}",
@@ -12860,7 +12873,16 @@ impl<'a> SceneVm<'a> {
             );
             return Ok(());
         }
-        self.activate_original_runtime_snapshot(snapshot)
+        self.activate_original_runtime_snapshot(snapshot)?;
+        self.ctx.platform.log.write(format_args!(
+            "save loaded kind={:?} slot={} scene={:?} line={} elapsed_ms={:.2}",
+            req.kind,
+            req.index,
+            self.current_scene_name,
+            self.current_line_no,
+            started.elapsed().as_secs_f64() * 1000.0
+        ));
+        Ok(())
     }
 
     fn activate_original_runtime_snapshot(&mut self, snapshot: RuntimeDiskSnapshot) -> Result<()> {

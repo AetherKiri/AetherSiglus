@@ -284,6 +284,10 @@ impl SiglusHost {
         self.vm.ctx.platform.set_callback(callback, user_data);
     }
 
+    pub(crate) fn set_log_sink(&mut self, sink: crate::runtime::platform::LogSink) {
+        self.vm.ctx.platform.log = sink;
+    }
+
     pub fn submit_platform_response(&mut self, operation: &str, argument: &str) -> Result<bool> {
         let handled = match operation {
             "siglus_capture_file" => {
