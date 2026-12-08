@@ -14793,17 +14793,16 @@ fn normalize_mwnd_ui_sprite_sorter(
         return unpack_legacy_sorter_key(order);
     };
     let layer = match order {
-        1_000_000 | 1_000_030 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.waku_layer_rep),
-        1_000_005 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.filter_layer_rep),
+        1_000_000 | 1_000_018 | 1_000_030 => {
+            mwnd_layer.saturating_add(ctx.tables.mwnd_render.waku_layer_rep)
+        }
+        1_000_005 | 1_000_017 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.filter_layer_rep),
         1_000_008 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.face_layer_rep),
         1_000_010 | 1_000_020 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.shadow_layer_rep),
         1_000_011 | 1_000_021 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.fuchi_layer_rep),
         1_000_012 | 1_000_013 | 1_000_022 => {
             mwnd_layer.saturating_add(ctx.tables.mwnd_render.moji_layer_rep)
         }
-        // The name-window backing filter precedes the main name frame, both at
-        // the textbox waku layer so the name waku draws above the textbox waku.
-        1_000_018 | 1_000_017 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.waku_layer_rep),
         _ => return unpack_legacy_sorter_key(order),
     };
     (

@@ -14324,14 +14324,19 @@ fn clear_mwnd_face_list(ctx: &mut CommandContext, stage_idx: i64, m: &mut MwndSt
     m.face_list = face_list;
 }
 
-fn clear_mwnd_message_block_now(ctx: &mut CommandContext, stage_idx: i64, m: &mut MwndState) {
-    clear_mwnd_face_list(ctx, stage_idx, m);
-    mwnd_clear_message_layout(m);
+fn clear_mwnd_name(m: &mut MwndState) {
     m.name_text.clear();
+    m.name_glyphs.clear();
     m.chara_color_mod = None;
     m.chara_moji_color = None;
     m.chara_shadow_color = None;
     m.chara_fuchi_color = None;
+}
+
+fn clear_mwnd_message_block_now(ctx: &mut CommandContext, stage_idx: i64, m: &mut MwndState) {
+    clear_mwnd_face_list(ctx, stage_idx, m);
+    mwnd_clear_message_layout(m);
+    clear_mwnd_name(m);
     m.key_icon_appear = false;
     m.key_icon_pos = None;
     ctx.ui.clear_message();
@@ -14385,6 +14390,20 @@ fn start_mwnd_msg_block_if_needed(ctx: &mut CommandContext, stage_idx: i64, m: &
 mod message_block_savepoint_tests {
     use super::{MwndState, start_mwnd_msg_block_if_needed};
     use crate::runtime::{CommandContext, LocalSaveSnapshot};
+
+    #[test]
+    fn starting_narration_clears_the_previous_speakers_glyphs() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        let mut mwnd = MwndState {
+            name_text: "初雪".into(),
+            name_glyphs: vec![Default::default(); 2],
+            clear_ready: true,
+            ..Default::default()
+        };
+        start_mwnd_msg_block_if_needed(&mut ctx, 0, &mut mwnd);
+        assert!(mwnd.name_text.is_empty());
+        assert!(mwnd.name_glyphs.is_empty());
+    }
 
     #[test]
     fn disabled_auto_savepoint_keeps_the_last_explicit_snapshot() {
@@ -15407,11 +15426,7 @@ fn dispatch_mwnd_item_op(
             true
         }
         MwndOpKind::ClearName => {
-            m.name_text.clear();
-            m.chara_color_mod = None;
-            m.chara_moji_color = None;
-            m.chara_shadow_color = None;
-            m.chara_fuchi_color = None;
+            clear_mwnd_name(m);
             push_ok(ctx, ret_form);
             true
         }

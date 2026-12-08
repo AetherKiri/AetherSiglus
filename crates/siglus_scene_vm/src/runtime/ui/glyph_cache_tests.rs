@@ -2,6 +2,23 @@ use super::*;
 use crate::image_manager::ImageManager;
 
 #[test]
+fn narration_from_an_older_save_does_not_restore_the_previous_nameplate() {
+    let mut ui = UiRuntime::default();
+    let mut page = MwndProjectionState {
+        name_text: "初雪".into(),
+        name_glyphs: vec![glyph()],
+        ..Default::default()
+    };
+    ui.apply_mwnd_projection(&page);
+    assert_eq!(ui.mwnd.name.glyphs.len(), 1);
+
+    page.name_text.clear();
+    ui.apply_mwnd_projection(&page);
+    assert!(ui.mwnd.name.text.is_none());
+    assert!(ui.mwnd.name.glyphs.is_empty());
+}
+
+#[test]
 fn name_layout_uses_margins_for_an_extending_window() {
     let mut ui = UiRuntime::default();
     let window = &mut ui.mwnd.window;
