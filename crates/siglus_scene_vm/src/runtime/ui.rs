@@ -2529,15 +2529,12 @@ impl UiRuntime {
                 return None;
             }
             let rep = match sentinel_order {
-                1_000_000 | 1_000_030 => waku_rep,
-                1_000_005 => filter_rep,
+                1_000_000 | 1_000_018 | 1_000_030 => waku_rep,
+                1_000_005 | 1_000_017 => filter_rep,
                 1_000_008 => face_rep,
                 1_000_010 | 1_000_020 => shadow_rep,
                 1_000_011 | 1_000_021 => fuchi_rep,
                 1_000_012 | 1_000_013 | 1_000_022 => moji_rep,
-                // The NAME_WAKU_NO backing filter draws before the main name
-                // frame, matching the textbox waku pair.
-                1_000_018 | 1_000_017 => waku_rep,
                 _ => return None,
             };
             Some((
@@ -2884,10 +2881,15 @@ impl UiRuntime {
             proj.name_message_pos_rep,
             proj.name_message_margin,
         );
-        self.set_name(proj.name_text.clone());
-        if self.mwnd.name.glyphs != proj.name_glyphs {
-            self.mwnd.name.glyphs = proj.name_glyphs.clone();
-            self.mwnd.name.text_dirty = true;
+        if proj.name_text.is_empty() {
+            // Saves from older players can retain the previous glyphs on a narration page.
+            self.clear_name();
+        } else {
+            self.set_name(proj.name_text.clone());
+            if self.mwnd.name.glyphs != proj.name_glyphs {
+                self.mwnd.name.glyphs.clone_from(&proj.name_glyphs);
+                self.mwnd.name.text_dirty = true;
+            }
         }
         if self.mwnd.msg.glyphs != proj.glyphs {
             self.mwnd.msg.glyphs = proj.glyphs.clone();
