@@ -8396,20 +8396,10 @@ impl CommandContext {
             next.retain(render_sprite_visible_for_submit);
             over.retain(render_sprite_visible_for_submit);
 
-            // Siglus types 0/1/2 do not process isolated target sprites over a
-            // separately rendered `under` texture. The original engine draws
-            // complete scenes for these three basic modes:
-            //
-            //   type 0: base   = under + NEXT, wipe buffer = under + FRONT
-            //   type 1: result = under + FRONT
-            //   type 2: result = under + NEXT
-            //
-            // Keeping `under` separate here would render FRONT/NEXT target
-            // sprites against an opaque black offscreen clear and then place
-            // that full-screen black texture over the actual lower orders.
-            // Promote both target lists to complete scene inputs instead.
+            // Fixed scenes, crossfades and radial blurs draw the lower orders
+            // into each stage before sampling; the upper orders stay sharp.
             if !under.is_empty() {
-                compose_basic_wipe_scene_inputs(
+                compose_wipe_scene_inputs(
                     wipe_state.wipe_type,
                     &mut under,
                     &mut current,
@@ -15898,13 +15888,13 @@ enum WipePartition {
     Over,
 }
 
-fn compose_basic_wipe_scene_inputs<T: Clone>(
+fn compose_wipe_scene_inputs<T: Clone>(
     wipe_type: i32,
     under: &mut Vec<T>,
     front: &mut Vec<T>,
     next: &mut Vec<T>,
 ) {
-    if !matches!(wipe_type, 0 | 1 | 2) {
+    if !matches!(wipe_type, 0..=2 | 240..=243) {
         return;
     }
 
@@ -16326,19 +16316,21 @@ mod scene_restart_tests {
 
 #[cfg(test)]
 mod basic_wipe_scene_input_tests {
-    use super::{CommandContext, compose_basic_wipe_scene_inputs, globals::GameWipe};
+    use super::{CommandContext, compose_wipe_scene_inputs, globals::GameWipe};
 
     #[test]
-    fn cross_fade_inputs_are_complete_front_and_next_scenes() {
-        let mut under = vec![1, 2];
-        let mut front = vec![3];
-        let mut next = vec![4];
+    fn complete_scene_wipes_include_lower_orders_in_both_inputs() {
+        for kind in [0, 1, 2, 240, 241, 242, 243] {
+            let mut under = vec![1, 2];
+            let mut front = vec![3];
+            let mut next = vec![4];
 
-        compose_basic_wipe_scene_inputs(0, &mut under, &mut front, &mut next);
+            compose_wipe_scene_inputs(kind, &mut under, &mut front, &mut next);
 
-        assert!(under.is_empty());
-        assert_eq!(front, vec![1, 2, 3]);
-        assert_eq!(next, vec![1, 2, 4]);
+            assert!(under.is_empty());
+            assert_eq!(front, vec![1, 2, 3]);
+            assert_eq!(next, vec![1, 2, 4]);
+        }
     }
 
     #[test]
@@ -16347,7 +16339,7 @@ mod basic_wipe_scene_input_tests {
         let mut front = vec![3];
         let mut next = vec![4];
 
-        compose_basic_wipe_scene_inputs(50, &mut under, &mut front, &mut next);
+        compose_wipe_scene_inputs(50, &mut under, &mut front, &mut next);
 
         assert_eq!(under, vec![1, 2]);
         assert_eq!(front, vec![3]);
