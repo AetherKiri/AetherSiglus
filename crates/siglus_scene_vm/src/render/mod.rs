@@ -4322,9 +4322,17 @@ impl Renderer {
         for (dst, src) in values.iter_mut().zip(wipe.option.iter().copied()) {
             *dst = src as f32;
         }
-        // Types 242/243 choose their random explosion center at wipe start.
-        // The seed is stable for the wipe lifetime but changes on the next WIPE.
-        values[15] = wipe.random_seed as f32;
+        if matches!(wipe.wipe_type, 242 | 243) {
+            // The random-center variants pick a new screen pixel on each draw.
+            let mut seed =
+                wipe.random_seed ^ (self.debug_frame_serial as u32).wrapping_mul(2654435761);
+            let mut coordinate = |extent: f32| {
+                seed = seed.wrapping_mul(214013).wrapping_add(2531011);
+                (((seed >> 16) & 0x7fff) % extent.max(1.0) as u32) as f32
+            };
+            values[14] = coordinate(self.logical_width);
+            values[15] = coordinate(self.logical_height);
+        }
         let uniform = WipeUniform {
             kind_progress: [
                 wipe.wipe_type as f32,
@@ -6904,9 +6912,9 @@ fn mask_fade(mode: i32) -> f32 {
     }
 }
 
-fn mask_reveal(progress: f32, threshold: f32, fade: f32) -> f32 {
-    if (fade <= 0.000001) { return select(0.0, 1.0, progress >= threshold); }
-    return clamp((progress - threshold * (1.0 - fade)) / fade, 0.0, 1.0);
+fn mask_reveal(progress: f32, mask: f32, fade: f32) -> f32 {
+    let slope = mix(256.0, 2.0, fade);
+    return clamp(progress * slope - (1.0 - mask) * (slope - 1.0), 0.0, 1.0);
 }
 
 fn luminance(c: vec4<f32>) -> f32 {
@@ -7009,13 +7017,21 @@ fn sample_mosaic(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>, size: f32) -
     return textureSample(tex, smp, clamp(px / dims, vec2<f32>(0.0), vec2<f32>(1.0)));
 }
 
-fn explosion(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>, center: vec2<f32>, power: f32) -> vec4<f32> {
-    var sum = vec4<f32>(0.0);
-    let delta = (center - uv) * power / 16.0;
-    for (var i = 0; i < 16; i = i + 1) {
-        sum += textureSample(tex, smp, clamp(uv + delta * f32(i), vec2<f32>(0.0), vec2<f32>(1.0)));
+fn cross_blur_sample(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>, step: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(tex, smp, uv, 0.0) * 0.40
+        + textureSampleLevel(tex, smp, uv + 2.0 * step, 0.0) * 0.24
+        + textureSampleLevel(tex, smp, uv + 4.0 * step, 0.0) * 0.16
+        + textureSampleLevel(tex, smp, uv + 6.0 * step, 0.0) * 0.14
+        + textureSampleLevel(tex, smp, uv + 8.0 * step, 0.0) * 0.06;
+}
+
+fn single_blur_sample(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>, step: vec2<f32>) -> vec3<f32> {
+    var rgb = vec3<f32>(0.0);
+    for (var i = 0; i < 10; i++) {
+        let weight = 0.19 - 0.02 * f32(i);
+        rgb += textureSampleLevel(tex, smp, uv + f32(i) * step, 0.0).rgb * weight;
     }
-    return sum / 16.0;
+    return rgb;
 }
 
 fn raster_offset(uv: vec2<f32>, vertical: bool, fraction: f32, wave: f32, power: f32, progress: f32) -> vec2<f32> {
@@ -7052,9 +7068,35 @@ fn triangular_parameter(kind: i32, reverse: bool, progress: f32) -> f32 {
     return clamp(select(value, 1.0 - value, reverse), 0.0, 1.0);
 }
 
+fn explosion_wipe(kind: i32, uv: vec2<f32>, progress: f32) -> vec4<f32> {
+    let fixed_center = kind <= 241;
+    let first = select(0, 2, fixed_center);
+    let alpha_curve = triangular_parameter(i32(option(first)), false, progress);
+    let opacity = floor(255.0 * alpha_curve) / 255.0;
+    let alpha = select(opacity, 1.0 - opacity, option(first + 1) != 0.0);
+    let power = triangular_parameter(i32(option(first + 2)), option(first + 3) != 0.0, progress);
+    let size = max(wipe.kind_progress.zw, vec2<f32>(1.0));
+    let center = select(vec2<f32>(option(14), option(15)), vec2<f32>(option(0), option(1)), fixed_center) / size;
+    // Both UV axes use the reciprocal texture width in the Siglus effect.
+    let step = (center - uv) * (power * option(first + 4) / size.x);
+
+    if (kind == 240 || kind == 242) {
+        let old_scene = cross_blur_sample(next_tex, next_smp, uv, step);
+        let new_scene = cross_blur_sample(current_tex, current_smp, uv, step);
+        return mix(new_scene, old_scene, alpha);
+    }
+    if (option(first + 5) == 0.0) {
+        let base = textureSampleLevel(current_tex, current_smp, uv, 0.0);
+        return alpha_over(base, vec4<f32>(single_blur_sample(next_tex, next_smp, uv, step), alpha));
+    }
+    let base = textureSampleLevel(next_tex, next_smp, uv, 0.0);
+    return alpha_over(base, vec4<f32>(single_blur_sample(current_tex, current_smp, uv, step), alpha));
+}
+
 fn affected_color(uv: vec2<f32>) -> vec4<f32> {
     let kind = i32(round(wipe.kind_progress.x));
     let p = clamp(wipe.kind_progress.y, 0.0, 1.0);
+    if (kind >= 240 && kind <= 243) { return explosion_wipe(kind, uv, p); }
     let current = textureSample(current_tex, current_smp, uv);
     let next = textureSample(next_tex, next_smp, uv);
 
@@ -7172,45 +7214,6 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
         let src = select(sample_mosaic(current_tex, current_smp, uv, size), sample_mosaic(next_tex, next_smp, uv, size), use_next);
         return vec4<f32>(src.rgb, src.a * select(1.0 - p, p, use_next));
     }
-    if (kind >= 240 && kind <= 243) {
-        // C_tnm_wnd::disp_proc_wipe_for_explosion_blur_get_stage returns the
-        // stage drawn underneath. The opposite stage is the sprite processed
-        // by the explosion-blur technique.
-        var base_is_current = false;
-        if (kind == 241) { base_is_current = i32(option(7)) == 0; }
-        if (kind == 243) { base_is_current = i32(option(5)) == 0; }
-        let processed_is_next = base_is_current;
-        let base = select(next, current, base_is_current);
-        let processed = select(current, next, processed_is_next);
-
-        let alpha_type = i32(select(option(0), option(2), kind <= 241));
-        let alpha_reverse = i32(select(option(1), option(3), kind <= 241)) != 0;
-        // The C++ value is rp.tr (transparency), so convert it to visible alpha.
-        let visible_alpha = 1.0 - triangular_parameter(alpha_type, alpha_reverse, p);
-
-        let power_type = i32(select(option(2), option(4), kind <= 241));
-        let power_reverse = i32(select(option(3), option(5), kind <= 241)) != 0;
-        let power = triangular_parameter(power_type, power_reverse, p);
-        let coefficient = max(select(option(4), option(6), kind <= 241), 0.0);
-
-        var center = vec2<f32>(0.5);
-        if (kind <= 241) {
-            center = vec2<f32>(
-                option(0) / max(wipe.kind_progress.z, 1.0),
-                option(1) / max(wipe.kind_progress.w, 1.0),
-            );
-        } else {
-            let seed = option(15);
-            center = fract(vec2<f32>(sin(seed * 12.9898), sin(seed * 78.233)) * 43758.5453);
-        }
-        let blurred = select(
-            explosion(current_tex, current_smp, uv, center, power * coefficient),
-            explosion(next_tex, next_smp, uv, center, power * coefficient),
-            processed_is_next,
-        );
-        let processed_color = vec4<f32>(blurred.rgb, processed.a * visible_alpha);
-        return alpha_over(base, processed_color);
-    }
     if (kind == 50) {
         // Original type 50 draws NEXT first and then draws FRONT through
         // tec_tex1_shimi / tec_tex1_shimi_inv. option[0] selects the fade
@@ -7245,7 +7248,7 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
     }
     if (kind == 900 || (kind >= 5 && kind < 200)) {
         let mask_value = luminance(textureSample(mask_tex, mask_smp, uv));
-        let reveal = mask_reveal(p, 1.0 - mask_value, mask_fade(i32(option(0))));
+        let reveal = mask_reveal(p, mask_value, mask_fade(i32(option(0))));
         // After C_elm_stage_list::wipe(), FRONT is the prepared/new scene and
         // NEXT is the saved pre-wipe/old scene. C++ disp_proc_wipe_for_mask()
         // draws NEXT first, then draws FRONT into wipe buffer 0 and reveals
@@ -7261,7 +7264,7 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
     let kind = i32(round(wipe.kind_progress.x));
-    if (kind == 0 || kind == 1 || kind == 2) {
+    if ((kind >= 0 && kind <= 2) || (kind >= 240 && kind <= 243)) {
         return affected_color(uv);
     }
     let under = textureSample(under_tex, under_smp, uv);
