@@ -12398,6 +12398,7 @@ impl<'a> SceneVm<'a> {
         let _perf = crate::perf_trace::Span::new("load.local_stream");
         self.preflight_original_local_procs(local_stream)?;
         let mut rd = crate::original_save::OriginalStreamReader::new(local_stream);
+        rd.allow_inline_fixed_array_jumps();
         let flag_cnt = self.local_flag_count();
         use crate::runtime::forms::codes;
 

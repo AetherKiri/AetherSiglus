@@ -592,6 +592,7 @@ pub struct OriginalStreamReader<'a> {
     /// Early Rust saves omitted GAN/orbit state and weather POD padding.
     /// Selected transactionally while reading a stage, never by file name.
     pub(crate) legacy_object_layout: bool,
+    inline_fixed_array_jumps: bool,
 }
 
 impl<'a> OriginalStreamReader<'a> {
@@ -599,6 +600,7 @@ impl<'a> OriginalStreamReader<'a> {
         Self {
             rd: Reader::new(data),
             legacy_object_layout: false,
+            inline_fixed_array_jumps: false,
         }
     }
 
@@ -700,7 +702,17 @@ impl<'a> OriginalStreamReader<'a> {
         self.rd.str_len()
     }
 
+    /// Some native local saves store fixed-array values inline and use a zero
+    /// boundary instead of an absolute end offset. The caller enables this
+    /// only after recognizing the surrounding local-save stream.
+    pub(crate) fn allow_inline_fixed_array_jumps(&mut self) {
+        self.inline_fixed_array_jumps = true;
+    }
+
     fn finish_fixed_array(&mut self, jump: i32) -> Result<()> {
+        if jump == 0 && self.inline_fixed_array_jumps {
+            return Ok(());
+        }
         if jump < 0 {
             bail!("negative fixed-array jump {}", jump);
         }
@@ -1410,6 +1422,29 @@ mod writer_fast_path_tests {
             ..placeholder
         };
         assert!(stamped.to_slot().exist);
+    }
+
+    #[test]
+    fn zero_fixed_array_boundary_keeps_contiguous_values() {
+        let bytes = [
+            0, 0, 0, 0, // No jump table for this inline array.
+            2, 0, 0, 0, // Two values.
+            17, 0, 0, 0, 29, 0, 0, 0, 91, 0, 0, 0, // Following field.
+        ];
+        let mut unrelated = OriginalStreamReader::new(&bytes);
+        assert!(unrelated.fixed_i32_list().is_err());
+
+        let mut rd = OriginalStreamReader::new(&bytes);
+        rd.allow_inline_fixed_array_jumps();
+        assert_eq!(rd.fixed_i32_list().unwrap(), [17, 29]);
+        assert_eq!(rd.i32().unwrap(), 91);
+
+        let mut malformed = OriginalStreamReader::new(&[
+            24, 0, 0, 0, // Boundary past the stream.
+            1, 0, 0, 0, 17, 0, 0, 0,
+        ]);
+        malformed.allow_inline_fixed_array_jumps();
+        assert!(malformed.fixed_i32_list().is_err());
     }
 }
 
