@@ -986,16 +986,8 @@ impl VmWait {
         ids: &RuntimeConstants,
     ) -> bool {
         // Auto-clear time waits when the deadline is reached.
-        if let Some(t) = self.until {
-            if Instant::now() >= t {
-                let key_skippable_timewait = self.skip_time_on_key;
-                self.until = None;
-                self.skip_time_on_key = false;
-                if key_skippable_timewait {
-                    anim_skip_trace("timewait_key naturally finished pending=0");
-                    self.pending_value = Some(Value::Int(0));
-                }
-            }
+        if self.until.is_some_and(|t| Instant::now() >= t) {
+            self.finish_time_wait();
         }
 
         if let Some(frame) = self.until_frame {
@@ -1287,6 +1279,15 @@ impl VmWait {
 
     pub fn system_modal_active(&self) -> bool {
         self.system_modal
+    }
+
+    /// tnm_time_wait_proc returns 0 for timeout and fast-forward alike.
+    pub(super) fn finish_time_wait(&mut self) {
+        self.until = None;
+        if std::mem::take(&mut self.skip_time_on_key) {
+            anim_skip_trace("timewait_key finished pending=0");
+            self.pending_value = Some(Value::Int(0));
+        }
     }
 
     pub fn wait_ms(&mut self, ms: u64) {

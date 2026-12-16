@@ -434,7 +434,7 @@ fn get_toggle_get(op: i32, ctx: &CommandContext) -> Option<i64> {
                 0
             }
         }
-        CHECK_READ_SKIP_ENABLE => st.read_skip.check_enabled(),
+        CHECK_READ_SKIP_ENABLE => i64::from(ctx.read_skip_enabled()),
         GET_AUTO_SKIP_ONOFF_FLAG => {
             if st.auto_skip.onoff {
                 1
@@ -612,7 +612,6 @@ fn apply_toggle_set(
     st: &mut crate::runtime::globals::SyscomRuntimeState,
 ) -> bool {
     match op {
-        SET_READ_SKIP_ONOFF_FLAG => st.read_skip.onoff = v,
         SET_READ_SKIP_ENABLE_FLAG => st.read_skip.enable = v,
         SET_READ_SKIP_EXIST_FLAG => st.read_skip.exist = v,
         SET_AUTO_SKIP_ONOFF_FLAG => st.auto_skip.onoff = v,
@@ -4933,6 +4932,12 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
     };
     let op = call.op;
     let params = call.params;
+
+    if op == SET_READ_SKIP_ONOFF_FLAG {
+        ctx.globals.syscom.read_skip.onoff = p_bool(params, 0) && ctx.read_skip_enabled();
+        ctx.push(Value::Int(0));
+        return Ok(true);
+    }
 
     {
         let st = &ctx.globals.syscom;

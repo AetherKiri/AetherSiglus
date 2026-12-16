@@ -14484,6 +14484,8 @@ fn apply_mwnd_novel_clear(ctx: &mut CommandContext, m: &mut MwndState) {
     m.key_icon_pos = None;
     ctx.ui.clear_message();
     // C_elm_mwnd_msg::novel_clear keeps the cursor on the next indented line.
+    ctx.ui.mwnd.msg.voice_auto_wait = false;
+    ctx.globals.skip_because_skip_trigger = false;
     mwnd_new_line_indent_state(m);
     m.msg_text.push('\n');
     m.multi_msg = false;
@@ -14541,15 +14543,7 @@ fn mark_mwnd_clear_ready(ctx: &mut CommandContext, m: &mut MwndState) {
     m.clear_ready = true;
     m.msg_block_started = false;
     m.multi_msg = false;
-    ctx.globals.script.multi_msg_mode = false;
-    ctx.globals.script.cur_koe_no = -1;
-    ctx.globals.script.cur_chr_no = -1;
-    ctx.globals.script.auto_mode_moji_cnt = 0;
-    ctx.globals.syscom.replay_koe = None;
-    if ctx.globals.script.async_msg_mode_once {
-        ctx.globals.script.async_msg_mode = false;
-        ctx.globals.script.async_msg_mode_once = false;
-    }
+    ctx.finish_message_block();
     m.text_dirty = false;
     // tnm_msg_proc_clear_ready commits every PRINT/KOE/selection flag that
     // belongs to this message block before the next block can begin.
@@ -14570,6 +14564,7 @@ fn wait_after_mwnd_print_if_needed(ctx: &mut CommandContext, m: &mut MwndState) 
 }
 
 pub fn cd_text_current_mwnd(ctx: &mut CommandContext, text: &str, rf_flag_no: i64) -> bool {
+    ctx.update_message_read_flag(ctx.current_scene_no.unwrap_or(-1), rf_flag_no);
     ctx.prepare_text_font();
     let text = super::global::expand_name_flags(ctx, text);
     let text = text.as_str();
@@ -15048,6 +15043,10 @@ fn dispatch_mwnd_item_op(
             true
         }
         MwndOpKind::R => {
+            if ctx.globals.script.ignore_r_flag {
+                push_ok(ctx, ret_form);
+                return true;
+            }
             // Normal-mode R queues MESSAGE_WAIT -> MESSAGE_KEY_WAIT -> CLEAR.
             // Novel mode uses NOVEL_CLEAR unless the prospective newline would
             // overflow, in which case it behaves like PAGE.  The common game
@@ -15212,6 +15211,9 @@ fn dispatch_mwnd_item_op(
             crate::runtime::forms::global::remember_global_koe(ctx, koe_no, chara_no, is_ex_koe);
             if !is_ex_koe {
                 m.koe = Some((koe_no, chara_no));
+                if matches!(k, MwndOpKind::Koe) && named_i64(script_args, 0).unwrap_or(0) != 0 {
+                    ctx.ui.mwnd.msg.voice_auto_wait = false;
+                }
             }
             let append_dir = ctx.globals.append_dir.clone();
             let rate = ctx.koe_jitan_rate(

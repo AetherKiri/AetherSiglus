@@ -6516,6 +6516,11 @@ impl<'a> SceneVm<'a> {
             let nested = self.pop_arg_list()?;
             return Ok(Value::List(nested));
         }
+        // ifc_stack.cpp passes OBJECT by element path. CREATE_COPY_FROM
+        // resolves that path against the stage when the command executes.
+        if form_code == codes::FM_OBJECT {
+            return Ok(Value::Element(self.pop_element()?));
+        }
 
         // Unknown form: treat as element.
         self.trace_unknown_form(form_code, "pop_value_for_form");
@@ -14160,6 +14165,20 @@ mod user_prop_command_tests {
     }
 
     #[test]
+    fn object_argument_pops_only_the_source_element() {
+        use codes::elm_value::{GLOBAL_BACK, GLOBAL_FRONT, OBJECT_CREATE_COPY_FROM, STAGE_OBJECT};
+        let mut vm = test_vm();
+        let command = vec![GLOBAL_BACK, STAGE_OBJECT, ELM_ARRAY, 1, OBJECT_CREATE_COPY_FROM];
+        let source = vec![GLOBAL_FRONT, STAGE_OBJECT, ELM_ARRAY, 1];
+        vm.push_element(command.clone());
+        vm.push_element(source.clone());
+        let arg = vm.pop_value_for_form(codes::FM_OBJECT).unwrap();
+        assert!(matches!(arg, Value::Element(element) if element == source));
+        assert_eq!(vm.pop_element().unwrap(), command);
+        assert!(vm.unknown_forms.is_empty());
+    }
+
+    #[test]
     fn syscom_get_total_play_time_writes_all_five_references() {
         let mut vm = test_vm();
         vm.ctx.globals.syscom.total_play_time = 93_784_005;
@@ -14659,7 +14678,7 @@ mod user_prop_command_tests {
         assert_eq!(state.1, 2);
         assert_eq!(state.2, 1000);
         assert!((500..800).contains(&state.3));
-        vm.ctx.globals.script.skip_trigger = true;
+        vm.ctx.globals.skip_because_skip_trigger = true;
         assert!(vm.poll_native_proc(&raw, true).unwrap());
         let mwnd = &vm.ctx.globals.stage_forms[&form].mwnd_lists[&1][0];
         assert_eq!(mwnd.open_anime_type, 4);

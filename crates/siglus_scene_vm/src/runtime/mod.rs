@@ -512,7 +512,8 @@ pub struct CommandContext {
     last_button_hover_sound_pos: Option<(i32, i32)>,
     stage_button_focus: Option<button_navigation::StageButton>,
     suppress_next_right_syscom_open: bool,
-    pending_flick_advance: bool,
+    pending_mouse_advance: bool,
+    pending_trigger_key: Option<u8>,
 }
 
 /// Convert a high-resolution wall-clock interval into the integer-millisecond
@@ -669,10 +670,39 @@ impl CommandContext {
         self.pending_mwnd_read_flag_target = None;
     }
 
+    fn current_message_skippable(&self) -> bool {
+        let script = &self.globals.script;
+        let syscom = &self.globals.syscom;
+        script.skip_unread_message
+            || syscom
+                .config_int
+                .get(&constants::elm_value::SYSCOM_GET_SKIP_UNREAD_MESSAGE_ONOFF)
+                .map_or(syscom.original_config.skip_unread_message_flag, |v| *v != 0)
+            || self.globals.read_flag(script.cur_read_flag_scn_no, script.cur_read_flag_flag_no)
+    }
+
+    fn read_skip_enabled(&self) -> bool {
+        self.globals.syscom.read_skip.check_enabled() != 0 && self.current_message_skippable()
+    }
+
+    // eng_etc.cpp checks the flag before PRINT commits it at clear-ready.
+    // Stopping read-skip must leave Ctrl and the current effect independent.
+    fn update_message_read_flag(&mut self, scene: i64, flag: i64) {
+        self.globals.script.cur_read_flag_scn_no = scene;
+        self.globals.script.cur_read_flag_flag_no = flag;
+        if !self.current_message_skippable() {
+            self.globals.syscom.read_skip.onoff = false;
+            self.globals.cant_auto_skip_before_click = true;
+        } else if !self.globals.cant_auto_skip_before_click && self.globals.syscom.auto_skip.onoff {
+            self.globals.syscom.read_skip.onoff = self.globals.syscom.read_skip.check_enabled() != 0;
+        }
+    }
+
     pub fn submit_read_flag_no(&mut self, value: i32) {
         if std::mem::take(&mut self.pending_selbtn_read_flag_no) {
             self.pending_mwnd_read_flag_target = None;
             self.globals.selbtn.read_flag_flag_no = value as i64;
+            self.update_message_read_flag(self.globals.selbtn.read_flag_scene_no, value as i64);
             return;
         }
 
@@ -681,8 +711,7 @@ impl CommandContext {
         else {
             return;
         };
-        self.globals.script.cur_read_flag_scn_no = scene_no;
-        self.globals.script.cur_read_flag_flag_no = value as i64;
+        self.update_message_read_flag(scene_no, value as i64);
         let mut commit_now = false;
         if let Some(mwnd) = self
             .globals
@@ -877,7 +906,10 @@ impl CommandContext {
         self.frame_clock_last = None;
         self.frame_clock_sub_ms_ns = 0;
         self.last_button_hover_sound_pos = None;
-        self.pending_flick_advance = false;
+        self.pending_mouse_advance = false;
+        self.pending_trigger_key = None;
+        self.globals.skip_because_skip_trigger = false;
+        self.globals.cant_auto_skip_before_click = false;
         self.stage_button_focus = None;
         // The save/load menu runs as an EXCALL scene. Loading replaces that
         // script context without executing EXCALL.FREE, so its ready flag must
@@ -1204,7 +1236,7 @@ impl CommandContext {
         if script.skip_disable {
             return false;
         }
-        script.skip_trigger || self.globals.syscom.read_skip.onoff
+        self.globals.skip_because_skip_trigger || self.globals.syscom.read_skip.onoff
     }
 
     pub(crate) fn runtime_is_auto_mode(&self) -> bool {
@@ -1216,11 +1248,10 @@ impl CommandContext {
     }
 
     fn should_wheel_advance_message(&self) -> bool {
-        const GET_WHEEL_NEXT_MESSAGE_ONOFF: i32 = 305;
         self.globals
             .syscom
             .config_int
-            .get(&GET_WHEEL_NEXT_MESSAGE_ONOFF)
+            .get(&constants::elm_value::SYSCOM_GET_WHEEL_NEXT_MESSAGE_ONOFF)
             .copied()
             .unwrap_or(1)
             != 0
@@ -1401,17 +1432,55 @@ impl CommandContext {
         }
     }
 
+    fn script_skip_armed(&self) -> bool {
+        self.globals.script.skip_trigger
+            && !self.excall_state.ex_call_flag
+            && !self.globals.syscom.msg_back_open
+            && !self.globals.syscom.hide_mwnd.onoff
+    }
+
+    /// eng_frame.cpp handles the trigger on DECIDE release, even while
+    /// asynchronous PRINT is running an effect without a VM key wait.
+    fn on_message_decide(&mut self) {
+        if self.script_skip_armed() {
+            if !self.ui.message_wait_text_fully_revealed() {
+                self.ui.reveal_message_now();
+                return;
+            }
+            if !self.wait.waiting_for_key() {
+                self.globals.skip_because_skip_trigger = true;
+                return;
+            }
+        }
+        self.advance_message_by_input();
+    }
+
+    fn advance_message_by_input(&mut self) {
+        if self.globals.script.not_skip_msg_by_click
+            && self.ui.message_waiting()
+            && !self.ui.message_wait_text_fully_revealed()
+        {
+            return;
+        }
+        if !self.advance_message_wait() {
+            self.notify_wait_key();
+        }
+    }
+
     /// Advance the current message wait.
     ///
     /// Returns true when the input was consumed only to reveal the rest of the
     /// typewriter text. In that case the VM key wait must stay blocked.
-    fn advance_message_wait(&mut self, allow: bool) -> bool {
-        if !allow || !self.ui.mwnd.msg.waiting {
+    fn advance_message_wait(&mut self) -> bool {
+        if !self.ui.mwnd.msg.waiting {
             return false;
         }
         if !self.ui.message_wait_text_fully_revealed() {
             self.ui.reveal_message_now();
             return true;
+        }
+        if self.wait.waiting_for_key() {
+            self.globals.script.skip_trigger = false;
         }
         match self.ui.end_wait_message() {
             ui::MessageWaitClearAction::None => {}
@@ -1464,6 +1533,13 @@ impl CommandContext {
         for (scene_no, flag_no) in read_flags {
             self.globals.set_read_flag(scene_no, flag_no);
         }
+        self.finish_message_block();
+    }
+
+    fn finish_message_block(&mut self) {
+        self.ui.mwnd.msg.voice_auto_wait = false;
+        self.globals.script.skip_trigger = false;
+        self.globals.skip_because_skip_trigger = false;
         self.globals.script.multi_msg_mode = false;
         self.globals.script.cur_koe_no = -1;
         self.globals.script.cur_chr_no = -1;
@@ -1562,7 +1638,8 @@ impl CommandContext {
             last_button_hover_sound_pos: None,
             stage_button_focus: None,
             suppress_next_right_syscom_open: false,
-            pending_flick_advance: false,
+            pending_mouse_advance: false,
+            pending_trigger_key: None,
         };
         if let Ok(language) = std::env::var("SIGLUS_LANGUAGE") {
             ctx.globals.system.language_code = language;
@@ -2191,6 +2268,8 @@ impl CommandContext {
     }
 
     pub fn reset_for_scene_restart(&mut self) {
+        self.pending_mouse_advance = false;
+        self.pending_trigger_key = None;
         self.bgm = BgmEngine::new(self.project_dir.clone());
         self.audio = AudioHub::new();
         self.koe = KoeEngine::new(self.project_dir.clone());
@@ -3473,6 +3552,7 @@ impl CommandContext {
     /// separate controls; clicking Back there must preserve the mode selected
     /// by the menu itself.
     fn stop_read_skip_on_decide(&mut self) -> bool {
+        self.globals.cant_auto_skip_before_click = false;
         if !self.globals.syscom.read_skip.onoff
             || self.globals.script.not_stop_skip_by_click
             || self.excall_state.ex_call_flag
@@ -3480,6 +3560,7 @@ impl CommandContext {
             return false;
         }
         self.globals.syscom.read_skip.onoff = false;
+        self.globals.cant_auto_skip_before_click = true;
         true
     }
 
@@ -3604,6 +3685,9 @@ impl CommandContext {
             }
         }
 
+        if matches!(k, input::VmKey::Control | input::VmKey::Escape) {
+            self.globals.cant_auto_skip_before_click = false;
+        }
         let stopped_read_skip = matches!(k, input::VmKey::Enter) && self.stop_read_skip_on_decide();
 
         if self.globals.syscom.hide_mwnd.onoff
@@ -3718,8 +3802,12 @@ impl CommandContext {
             }
         }
 
-        if !stopped_read_skip && !self.advance_message_wait(true) {
-            self.notify_wait_key();
+        if !stopped_read_skip {
+            if self.script_skip_armed() && matches!(vk, Some(0x0D | 0x20 | b'X')) {
+                self.pending_trigger_key = vk;
+            } else {
+                self.advance_message_by_input();
+            }
         }
         false
     }
@@ -3730,6 +3818,11 @@ impl CommandContext {
             return;
         }
         self.input.on_key_up(k);
+        let vk = input::vmkey_to_vk_code(k);
+        let trigger_release = vk.is_some() && self.pending_trigger_key == vk;
+        if trigger_release {
+            self.pending_trigger_key = None;
+        }
         if self.editbox_accepts_keyboard_input()
             && !matches!(k, input::VmKey::F(_) | input::VmKey::Other(_))
         {
@@ -3744,8 +3837,12 @@ impl CommandContext {
             self.globals.syscom.hide_mwnd.onoff = false;
             return;
         }
-        if let Some(vk) = input::vmkey_to_vk_code(k) {
+        if let Some(vk) = vk {
             if !self.input.vk_down_up_stock(vk) || self.handle_configured_shortcut(vk, 1) {
+                return;
+            }
+            if trigger_release {
+                self.on_message_decide();
                 return;
             }
             match vk {
@@ -3927,6 +4024,9 @@ impl CommandContext {
     }
 
     pub fn on_mouse_move(&mut self, x: i32, y: i32) {
+        if self.ui.message_waiting() && (x, y) != (self.input.mouse_x, self.input.mouse_y) {
+            self.ui.mwnd.msg.wait_started_at = Some(crate::platform_time::Instant::now());
+        }
         self.stage_button_focus = None;
         self.input.on_mouse_move(x, y);
         // Frame-action callbacks are evaluated even while the script is blocked
@@ -3977,7 +4077,7 @@ impl CommandContext {
     pub fn on_mouse_down(&mut self, b: input::VmMouseButton) {
         let left = matches!(b, input::VmMouseButton::Left);
         if left {
-            self.pending_flick_advance = false;
+            self.pending_mouse_advance = false;
         }
         self.stage_button_focus = None;
         if sg_input_trace_enabled() {
@@ -3995,6 +4095,9 @@ impl CommandContext {
             return;
         }
         self.cancel_pending_editbox_composition();
+        if matches!(b, input::VmMouseButton::Right) {
+            self.globals.cant_auto_skip_before_click = false;
+        }
         let stopped_read_skip =
             matches!(b, input::VmMouseButton::Left) && self.stop_read_skip_on_decide();
         if self.begin_editbox_mouse_down(b) {
@@ -4051,12 +4154,11 @@ impl CommandContext {
                 && self.tables.gameexe.as_ref()
                     .and_then(|config| config.get_usize("FLICK_SCENE.CNT"))
                     .unwrap_or(0) > 0;
-            if can_flick {
-                // A configured gesture is decided on release. Advancing here
-                // would consume the story wait before the flick runs.
-                self.pending_flick_advance = true;
-            } else if !self.advance_message_wait(true) {
-                self.notify_wait_key();
+            if can_flick || (left && self.script_skip_armed()) {
+                // Both flick gestures and the script trigger use release.
+                self.pending_mouse_advance = true;
+            } else {
+                self.advance_message_by_input();
             }
         }
     }
@@ -4146,7 +4248,7 @@ impl CommandContext {
         }
         self.input.on_mouse_up(b);
         let left = matches!(b, input::VmMouseButton::Left);
-        let advance_on_release = left && std::mem::take(&mut self.pending_flick_advance);
+        let advance_on_release = left && std::mem::take(&mut self.pending_mouse_advance);
         if self.finish_editbox_mouse_up(b) {
             return;
         }
@@ -4171,6 +4273,12 @@ impl CommandContext {
             }
             return;
         }
+        // The trigger takes DECIDE before a running TIMEWAIT_KEY can claim
+        // the same release as a manual cancel and return 1 to the script.
+        if advance_on_release && self.script_skip_armed() && self.input.vk_down_up_stock(0x01) {
+            self.on_message_decide();
+            return;
+        }
         let movie_skipped = match b {
             input::VmMouseButton::Left if self.input.vk_down_up_stock(0x01) => {
                 self.notify_movie_wait_down_up(1)
@@ -4192,12 +4300,8 @@ impl CommandContext {
             }
         }
         let handled_button = self.handle_object_button_mouse_up(b);
-        if advance_on_release
-            && !handled_button
-            && self.input.vk_down_up_stock(0x01)
-            && !self.advance_message_wait(true)
-        {
-            self.notify_wait_key();
+        if advance_on_release && !handled_button && self.input.vk_down_up_stock(0x01) {
+            self.on_message_decide();
         }
         // Generic/message key waits otherwise advance on mouse-down.
         // Do not consume the same physical click again on mouse-up: the
@@ -4222,7 +4326,9 @@ impl CommandContext {
             self.open_msg_back_proc();
             return;
         }
-        if !self.advance_message_wait(self.should_wheel_advance_message()) {
+        if delta_y < 0 && self.should_wheel_advance_message() {
+            self.on_message_decide();
+        } else if !self.ui.message_waiting() && !self.script_skip_armed() {
             self.notify_wait_key();
         }
     }
@@ -4375,6 +4481,12 @@ impl CommandContext {
 
     pub fn wait_poll(&mut self) -> bool {
         self.poll_native_messagebox_result();
+        if self.wait.until.is_some()
+            && !self.wait.is_native_predicate()
+            && self.runtime_is_skipping()
+        {
+            self.wait.finish_time_wait();
+        }
         // TNM_PROC_TYPE_MESSAGE_WAIT is not a key wait: it completes as soon
         // as C_elm_mwnd has revealed the full typewriter message.
         if self.wait.message_reveal_waiting() && self.ui.message_wait_text_fully_revealed() {
@@ -4384,6 +4496,15 @@ impl CommandContext {
             if !self.wait.waiting_for_key() {
                 self.ui.finish_message_reveal_wait();
             }
+        }
+        // flow_proc.cpp disarms the saved latch on entry to MESSAGE_KEY_WAIT.
+        // A trigger already fired during the effect lasts until clear-ready.
+        if self.globals.script.skip_trigger
+            && self.wait.waiting_for_key()
+            && self.ui.message_waiting()
+            && self.ui.message_wait_text_fully_revealed()
+        {
+            self.globals.script.skip_trigger = false;
         }
         let (wait, stack, bgm, koe, se, pcm, globals) = (
             &mut self.wait,
@@ -4689,19 +4810,21 @@ impl CommandContext {
         // typewriter wait remained blocked forever unless the user clicked.
         // Match eng_frame.cpp: the first skipped frame reveals the pending
         // text, and the next one advances the VM wait.
-        if skipping && self.ui.message_waiting() {
-            if !self.advance_message_wait(true) {
+        if skipping && self.ui.message_waiting() && !self.globals.syscom.hide_mwnd.onoff {
+            if !self.advance_message_wait() {
                 self.notify_wait_key();
             }
         }
-        // Sync message length for auto-mode timing.
-        self.globals.script.auto_mode_moji_cnt =
-            self.ui.message_text().unwrap_or("").chars().count() as i64;
-        if self
-            .ui
-            .auto_advance_due(&self.globals.script, &self.globals.syscom)
-        {
-            if !self.advance_message_wait(true) {
+        if !skipping && self.ui.message_waiting() && self.wait.waiting_for_key() {
+            // MESSAGE_KEY_WAIT starts counting after reveal and voice playback.
+            // SET_AUTO_MODE_MOJI_CNT is a script override, reset at clear-ready.
+            if !self.ui.message_wait_text_fully_revealed() || self.koe.is_playing_any() {
+                self.ui.mwnd.msg.wait_started_at = Some(now);
+            } else if self.runtime_is_auto_mode()
+                && !self.globals.syscom.hide_mwnd.onoff
+                && self.ui.auto_advance_due(&self.globals.script, &self.globals.syscom)
+                && !self.advance_message_wait()
+            {
                 self.notify_wait_key();
             }
         }
@@ -16498,7 +16621,194 @@ mod selection_tests {
 
 #[cfg(test)]
 mod skip_message_wait_tests {
-    use super::{CommandContext, globals, input::VmMouseButton};
+    use super::{
+        CommandContext, Value, VmCallMeta,
+        forms::{codes::*, script, stage, syscom},
+        globals,
+        input::{VmKey, VmMouseButton},
+    };
+
+    fn run_script(ctx: &mut CommandContext, op: i32) -> i64 {
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![ELM_GLOBAL_SCRIPT, op],
+            ..Default::default()
+        });
+        assert!(script::dispatch(ctx, ELM_GLOBAL_SCRIPT as u32, &[]).unwrap());
+        ctx.vm_call = None;
+        ctx.stack.pop().unwrap().as_i64().unwrap()
+    }
+
+    #[test]
+    fn async_trigger_waits_for_decide_and_stops_at_the_next_message() {
+        let mut ctx = CommandContext::new(".".into());
+        run_script(&mut ctx, ELM_SCRIPT_SET_MSG_ASYNC_MODE_ON_ONCE);
+        run_script(&mut ctx, ELM_SCRIPT_SET_SKIP_TRIGGER);
+        assert!(stage::cd_text_current_mwnd(&mut ctx, "effect", 1));
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 0);
+        assert!(!ctx.wait_poll());
+
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.on_mouse_up(VmMouseButton::Left);
+        assert!(ctx.ui.message_wait_text_fully_revealed());
+        assert!(!ctx.runtime_is_skipping(), "the first click only reveals");
+
+        ctx.on_mouse_down(VmMouseButton::Left);
+        assert!(!ctx.runtime_is_skipping());
+        ctx.on_mouse_up(VmMouseButton::Left);
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 1);
+        assert!(stage::dispatch_current_mwnd_global_op(&mut ctx, ELM_GLOBAL_R, &[]));
+        assert!(ctx.wait_poll());
+        assert!(!ctx.globals.script.skip_trigger);
+        assert!(ctx.runtime_is_skipping());
+        ctx.tick_frame();
+        assert!(!ctx.wait_poll());
+        assert!(!ctx.globals.script.async_msg_mode);
+        assert!(!ctx.runtime_is_skipping());
+
+        assert!(stage::cd_text_current_mwnd(&mut ctx, "next", 2));
+        ctx.ui.reveal_message_now();
+        ctx.wait_poll();
+        assert!(stage::dispatch_current_mwnd_global_op(&mut ctx, ELM_GLOBAL_R, &[]));
+        ctx.tick_frame();
+        assert!(ctx.wait_poll(), "the next message still needs a click");
+    }
+
+    #[test]
+    fn untouched_trigger_disarms_at_key_wait_without_skipping() {
+        let mut ctx = CommandContext::new(".".into());
+        run_script(&mut ctx, ELM_SCRIPT_SET_SKIP_TRIGGER);
+        ctx.ui.set_message("wait".into());
+        ctx.ui.begin_wait_message();
+        ctx.wait.wait_key();
+        ctx.ui.reveal_message_now();
+        assert!(ctx.wait_poll());
+        assert!(!ctx.globals.script.skip_trigger);
+        assert!(!ctx.runtime_is_skipping());
+        ctx.on_mouse_down(VmMouseButton::Left);
+        assert!(!ctx.wait_poll());
+    }
+
+    #[test]
+    fn trigger_respects_menu_input_wheel_setting_and_load_boundary() {
+        let mut ctx = CommandContext::new(".".into());
+        run_script(&mut ctx, ELM_SCRIPT_SET_SKIP_TRIGGER);
+        ctx.excall_state.ex_call_flag = true;
+        ctx.on_mouse_wheel(-1);
+        assert!(!ctx.runtime_is_skipping());
+        ctx.excall_state.ex_call_flag = false;
+        let wheel = ELM_SYSCOM_GET_WHEEL_NEXT_MESSAGE_ONOFF;
+        ctx.globals.syscom.config_int.insert(wheel, 0);
+        ctx.on_mouse_wheel(-1);
+        assert!(!ctx.runtime_is_skipping());
+        ctx.globals.syscom.config_int.insert(wheel, 1);
+        ctx.on_mouse_wheel(-1);
+        assert!(ctx.runtime_is_skipping());
+        ctx.begin_runtime_load_apply();
+        assert!(!ctx.runtime_is_skipping());
+        run_script(&mut ctx, ELM_SCRIPT_SET_SKIP_TRIGGER);
+        ctx.on_key_down(VmKey::Enter);
+        assert!(!ctx.runtime_is_skipping());
+        ctx.on_key_up(VmKey::Enter);
+        assert!(ctx.runtime_is_skipping());
+        assert!(stage::dispatch_current_mwnd_global_op(&mut ctx, ELM_GLOBAL_CLEAR, &[]));
+        assert!(!ctx.runtime_is_skipping());
+    }
+
+    #[test]
+    fn instant_text_and_auto_mode_are_not_skip_modes() {
+        let mut ctx = CommandContext::new(".".into());
+        ctx.globals.script.msg_nowait = true;
+        ctx.ui.set_message("instant".into());
+        ctx.ui.begin_wait_message();
+        ctx.wait.wait_key();
+        ctx.tick_frame();
+        assert!(ctx.ui.message_wait_text_fully_revealed());
+        assert!(ctx.wait_poll());
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 0);
+        ctx.globals.script.auto_mode_flag = true;
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 0);
+        ctx.globals.syscom.read_skip.onoff = true;
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 1);
+        ctx.globals.syscom.msg_back_open = true;
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 0);
+    }
+
+    #[test]
+    fn ignore_r_and_protected_reveal_leave_page_and_ctrl_available() {
+        let mut ctx = CommandContext::new(".".into());
+        run_script(&mut ctx, ELM_SCRIPT_IGNORE_R_ON);
+        assert!(stage::dispatch_current_mwnd_global_op(&mut ctx, ELM_GLOBAL_R, &[]));
+        assert!(!ctx.wait_poll());
+        ctx.ui.set_message("protected".into());
+        assert!(stage::dispatch_current_mwnd_global_op(&mut ctx, ELM_GLOBAL_PAGE, &[]));
+        run_script(&mut ctx, ELM_SCRIPT_SET_END_MSG_BY_KEY_DISABLE);
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.on_mouse_up(VmMouseButton::Left);
+        assert!(!ctx.ui.message_wait_text_fully_revealed());
+        ctx.on_key_down(VmKey::Control);
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 1);
+        ctx.tick_frame();
+        assert!(ctx.ui.message_wait_text_fully_revealed());
+        ctx.on_key_up(VmKey::Control);
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 0);
+    }
+
+    #[test]
+    fn read_skip_checks_the_new_flag_before_clear_commits_it() {
+        let mut ctx = CommandContext::new(".".into());
+        ctx.current_scene_no = Some(2);
+        ctx.globals.set_read_flag(2, 5);
+        ctx.globals.syscom.auto_skip.onoff = true;
+        assert!(stage::cd_text_current_mwnd(&mut ctx, "read", 5));
+        assert!(ctx.runtime_is_skipping());
+        assert!(stage::cd_text_current_mwnd(&mut ctx, "unread", 6));
+        assert!(!ctx.runtime_is_skipping());
+        ctx.update_message_read_flag(2, 5);
+        assert!(!ctx.runtime_is_skipping(), "auto-skip waits for user input");
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.globals.script.skip_unread_message = true;
+        ctx.update_message_read_flag(2, 6);
+        assert!(ctx.runtime_is_skipping());
+    }
+
+    #[test]
+    fn effect_trigger_finishes_timewait_key_as_timeout_not_manual_cancel() {
+        let mut ctx = CommandContext::new(".".into());
+        run_script(&mut ctx, ELM_SCRIPT_SET_SKIP_TRIGGER);
+        ctx.wait.wait_ms_key(60_000);
+        assert!(ctx.wait_poll());
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.on_mouse_up(VmMouseButton::Left);
+        assert!(!ctx.wait_poll());
+        assert_eq!(ctx.stack.pop().unwrap().as_i64(), Some(0));
+        assert!(ctx.stack.is_empty());
+        ctx.wait.wait_ms(60_000);
+        ctx.globals.script.skip_disable = true;
+        assert!(ctx.wait_poll());
+        ctx.globals.script.skip_disable = false;
+        assert!(!ctx.wait_poll());
+    }
+
+    #[test]
+    fn syscom_read_skip_requires_a_read_line_or_permission_to_skip_unread() {
+        let mut ctx = CommandContext::new(".".into());
+        ctx.update_message_read_flag(1, 1);
+        for (allow, enabled) in [(false, 0), (true, 1)] {
+            ctx.globals.script.skip_unread_message = allow;
+            for op in [ELM_SYSCOM_SET_READ_SKIP_ONOFF_FLAG, ELM_SYSCOM_CHECK_READ_SKIP_ENABLE] {
+                ctx.vm_call = Some(VmCallMeta {
+                    element: vec![ELM_GLOBAL_SYSCOM, op],
+                    ..Default::default()
+                });
+                assert!(syscom::dispatch(&mut ctx, ELM_GLOBAL_SYSCOM as u32, &[Value::Int(1)]).unwrap());
+                let result = ctx.stack.pop().unwrap();
+                if op == ELM_SYSCOM_CHECK_READ_SKIP_ENABLE {
+                    assert_eq!(result.as_i64(), Some(enabled));
+                }
+                assert_eq!(ctx.runtime_is_skipping(), allow);
+            }
+        }
+    }
 
     #[test]
     fn read_skip_reveals_then_consumes_message_wait() {
@@ -16509,11 +16819,11 @@ mod skip_message_wait_tests {
         ctx.ui.begin_wait_message();
 
         assert!(ctx.runtime_is_skipping());
-        assert!(ctx.advance_message_wait(true));
+        assert!(ctx.advance_message_wait());
         assert_eq!(ctx.ui.message_visible_chars(), 7);
         assert!(ctx.ui.message_waiting(), "first skip frame reveals only");
 
-        assert!(!ctx.advance_message_wait(true));
+        assert!(!ctx.advance_message_wait());
         assert!(
             !ctx.ui.message_waiting(),
             "second skip frame must unblock VM"

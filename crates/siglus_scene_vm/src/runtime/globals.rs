@@ -221,6 +221,7 @@ pub struct ScriptRuntimeState {
     pub emote_mouth_stop_flag: bool,
     pub bgmfade_flag: bool,
     pub wait_display_vsync_off_flag: bool,
+    /// Saved SCRIPT.SET_SKIP_TRIGGER latch. Only a subsequent decide can fire it.
     pub skip_trigger: bool,
     pub ignore_r_flag: bool,
     pub cursor_no: i64,
@@ -1165,6 +1166,9 @@ pub struct GlobalState {
 
     /// Script/global runtime state translated from the original the original implementation command handlers.
     pub script: ScriptRuntimeState,
+    /// Transient acceleration of the current message, never part of a save.
+    pub skip_because_skip_trigger: bool,
+    pub cant_auto_skip_before_click: bool,
 
     /// System helper runtime state.
     pub system: SystemRuntimeState,
@@ -1271,6 +1275,8 @@ impl Default for GlobalState {
             msgbk_forms: HashMap::new(),
 
             script: ScriptRuntimeState::default(),
+            skip_because_skip_trigger: false,
+            cant_auto_skip_before_click: false,
             system: SystemRuntimeState::default(),
             syscom: SyscomRuntimeState::default(),
             mov: GlobalMovieState::default(),
