@@ -1160,11 +1160,15 @@ pub fn read_read_save_file(project_dir: &Path) -> Result<Vec<(String, Vec<u8>)>>
     Ok(rows)
 }
 
-pub fn write_config_save_file(project_dir: &Path, config_stream: &[u8]) -> Result<()> {
+pub fn write_config_save_file(
+    project_dir: &Path,
+    minor_version: i32,
+    config_stream: &[u8],
+) -> Result<()> {
     let packed = pack_buffer(config_stream);
     let header = OriginalConfigSaveHeader {
         major_version: 1,
-        minor_version: 3,
+        minor_version,
         config_data_size: packed.len() as i32,
     };
     let path = save_dir(project_dir).join("config.sav");
@@ -1187,9 +1191,7 @@ pub fn read_config_save_file(project_dir: &Path) -> Result<(OriginalConfigSaveHe
         bail!("config save file too short: {}", path.display());
     }
     let header = OriginalConfigSaveHeader::from_bytes(&data[..CONFIG_SAVE_HEADER_SIZE])?;
-    // The loader below supports the 1.1, 1.2, and 1.3 stream layouts used by
-    // native Siglus titles.  Seishoujo ships a 1.1 config.sav.
-    if header.major_version != 1 || !matches!(header.minor_version, 1 | 2 | 3) {
+    if header.major_version != 1 || !matches!(header.minor_version, 1..=4) {
         bail!(
             "unsupported config save version {}.{}",
             header.major_version,

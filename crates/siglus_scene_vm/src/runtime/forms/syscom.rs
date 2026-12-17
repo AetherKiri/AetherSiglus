@@ -1715,8 +1715,21 @@ pub fn write_config_save(ctx: &CommandContext) {
     stream.push_str(&cfg.koe_path);
     stream.push_str(&cfg.koe_tool_path);
 
-    if let Err(err) = original_save::write_config_save_file(&ctx.project_dir, &stream.into_inner())
-    {
+    // Keep older games on the 1.3 output layout unless 1.4 settings are needed.
+    let minor_version =
+        if cfg.config_save_minor_version == 4 || cfg.joypad_swap_ab || cfg.joypad_swap_xy {
+            stream.push_bool(cfg.joypad_swap_ab);
+            stream.push_bool(cfg.joypad_swap_xy);
+            4
+        } else {
+            3
+        };
+
+    if let Err(err) = original_save::write_config_save_file(
+        &ctx.project_dir,
+        minor_version,
+        &stream.into_inner(),
+    ) {
         log::error!("[SG_SAVE] failed to write config.sav: {err:#}");
     }
 }
@@ -1844,6 +1857,15 @@ fn load_config_save(ctx: &mut CommandContext) -> Result<()> {
         cfg.editor_path = rd.string()?;
         cfg.koe_path = rd.string()?;
         cfg.koe_tool_path = rd.string()?;
+        if header.minor_version == 4 {
+            cfg.joypad_swap_ab = rd.bool()?;
+            cfg.joypad_swap_xy = rd.bool()?;
+            anyhow::ensure!(
+                rd.remaining().is_empty(),
+                "unexpected trailing config save 1.4 data"
+            );
+            cfg.config_save_minor_version = 4;
+        }
         Ok(())
     })();
     result?;
@@ -6969,6 +6991,48 @@ mod global_save_init_tests {
         assert!(!m.is_empty() && m.iter().all(String::is_empty));
 
         let _ = fs::remove_dir_all(project_dir);
+    }
+
+    #[test]
+    fn config_save_1_4_loads_and_retains_native_controller_settings() {
+        let project_dir = test_project_dir();
+        let ctx = CommandContext::new(project_dir.clone());
+        write_config_save(&ctx);
+        let (header, legacy_payload) = original_save::read_config_save_file(&project_dir).unwrap();
+        assert_eq!(header.minor_version, 3);
+
+        for flags in [[1, 0], [0, 1], [0, 0]] {
+            // Native 1.4 extends the 1.3 layout with two one-byte controller flags.
+            let mut native_payload = legacy_payload.clone();
+            native_payload.extend_from_slice(&flags);
+            original_save::write_config_save_file(&project_dir, 4, &native_payload).unwrap();
+
+            let mut restored = CommandContext::new(project_dir.clone());
+            load_global_save(&mut restored).unwrap();
+            let cfg = &restored.globals.syscom.original_config;
+            assert_eq!(cfg.joypad_swap_ab, flags[0] != 0);
+            assert_eq!(cfg.joypad_swap_xy, flags[1] != 0);
+
+            write_config_save(&restored);
+            let (rewritten, payload) =
+                original_save::read_config_save_file(&project_dir).unwrap();
+            assert_eq!(rewritten.minor_version, 4);
+            assert!(payload.ends_with(&flags));
+
+            let mut reopened = CommandContext::new(project_dir.clone());
+            load_global_save(&mut reopened).unwrap();
+            let cfg = &reopened.globals.syscom.original_config;
+            assert_eq!(cfg.joypad_swap_ab, flags[0] != 0);
+            assert_eq!(cfg.joypad_swap_xy, flags[1] != 0);
+        }
+
+        let mut truncated = legacy_payload;
+        truncated.push(1);
+        original_save::write_config_save_file(&project_dir, 4, &truncated).unwrap();
+        let mut restored = CommandContext::new(project_dir.clone());
+        assert!(load_global_save(&mut restored).is_err());
+        assert!(!restored.globals.syscom.original_config.joypad_swap_ab);
+        fs::remove_dir_all(project_dir).unwrap();
     }
 
     #[test]
