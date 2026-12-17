@@ -802,8 +802,11 @@ impl<'a> OriginalStreamReader<'a> {
         for _ in 0..cnt {
             out.push(read_one(self)?);
         }
-        if self.rd.pos != jump as usize {
-            bail!("fixed array layout mismatch");
+        if self.rd.pos != jump as usize && !(jump == 0 && self.inline_fixed_array_jumps) {
+            bail!(
+                "fixed array layout mismatch: read through {}, expected {jump}",
+                self.rd.pos
+            );
         }
         Ok(out)
     }
@@ -1160,11 +1163,15 @@ pub fn read_read_save_file(project_dir: &Path) -> Result<Vec<(String, Vec<u8>)>>
     Ok(rows)
 }
 
-pub fn write_config_save_file(project_dir: &Path, config_stream: &[u8]) -> Result<()> {
+pub fn write_config_save_file(
+    project_dir: &Path,
+    minor_version: i32,
+    config_stream: &[u8],
+) -> Result<()> {
     let packed = pack_buffer(config_stream);
     let header = OriginalConfigSaveHeader {
         major_version: 1,
-        minor_version: 3,
+        minor_version,
         config_data_size: packed.len() as i32,
     };
     let path = save_dir(project_dir).join("config.sav");
@@ -1187,9 +1194,7 @@ pub fn read_config_save_file(project_dir: &Path) -> Result<(OriginalConfigSaveHe
         bail!("config save file too short: {}", path.display());
     }
     let header = OriginalConfigSaveHeader::from_bytes(&data[..CONFIG_SAVE_HEADER_SIZE])?;
-    // The loader below supports the 1.1, 1.2, and 1.3 stream layouts used by
-    // native Siglus titles.  Seishoujo ships a 1.1 config.sav.
-    if header.major_version != 1 || !matches!(header.minor_version, 1 | 2 | 3) {
+    if header.major_version != 1 || !matches!(header.minor_version, 1..=4) {
         bail!(
             "unsupported config save version {}.{}",
             header.major_version,
@@ -1438,6 +1443,19 @@ mod writer_fast_path_tests {
         rd.allow_inline_fixed_array_jumps();
         assert_eq!(rd.fixed_i32_list().unwrap(), [17, 29]);
         assert_eq!(rd.i32().unwrap(), 91);
+
+        let mut exact = OriginalStreamReader::new(&bytes);
+        assert!(exact.fixed_items_exact(|rd| rd.i32()).is_err());
+        let mut exact = OriginalStreamReader::new(&bytes);
+        exact.allow_inline_fixed_array_jumps();
+        assert_eq!(exact.fixed_items_exact(|rd| rd.i32()).unwrap(), [17, 29]);
+        assert_eq!(exact.i32().unwrap(), 91);
+
+        let mut wrong_boundary = bytes;
+        wrong_boundary[0] = 20;
+        let mut exact = OriginalStreamReader::new(&wrong_boundary);
+        exact.allow_inline_fixed_array_jumps();
+        assert!(exact.fixed_items_exact(|rd| rd.i32()).is_err());
 
         let mut malformed = OriginalStreamReader::new(&[
             24, 0, 0, 0, // Boundary past the stream.

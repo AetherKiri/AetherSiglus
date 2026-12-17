@@ -575,6 +575,8 @@ pub struct OriginalConfigRuntimeState {
     pub editor_path: String,
     pub koe_path: String,
     pub koe_tool_path: String,
+    /// Keeps an existing 1.4 config in the format the original game wrote.
+    pub(crate) config_save_minor_version: i32,
     // config.sav v1.4 additions from SiglusEngine 1.1.141.x.
     pub joypad_swap_ab: bool,
     pub joypad_swap_xy: bool,
@@ -638,6 +640,7 @@ impl Default for OriginalConfigRuntimeState {
             editor_path: String::new(),
             koe_path: String::new(),
             koe_tool_path: String::new(),
+            config_save_minor_version: 3,
             joypad_swap_ab: false,
             joypad_swap_xy: false,
         }

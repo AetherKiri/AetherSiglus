@@ -10921,11 +10921,13 @@ impl<'a> SceneVm<'a> {
             .insert(stage_idx, rd.fixed_items(|rd| Self::read_cpp_group(rd))?);
         st.object_lists.insert(
             stage_idx,
-            rd.fixed_items_exact(|rd| Self::read_cpp_object(rd))?,
+            rd.fixed_items_exact(|rd| Self::read_cpp_object(rd))
+                .with_context(|| format!("stage {stage_idx} object array"))?,
         );
         st.mwnd_lists.insert(
             stage_idx,
-            rd.fixed_items_exact(|rd| Self::read_cpp_mwnd(rd))?,
+            rd.fixed_items_exact(|rd| Self::read_cpp_mwnd(rd))
+                .with_context(|| format!("stage {stage_idx} message window array"))?,
         );
         let btn_select = Self::read_cpp_btn_select(rd)?;
         st.btn_select_states.insert(stage_idx, btn_select.clone());
@@ -10934,7 +10936,8 @@ impl<'a> SceneVm<'a> {
             let w = Self::read_cpp_world(rd, world_no);
             world_no += 1;
             w
-        })?;
+        })
+        .with_context(|| format!("stage {stage_idx} world array"))?;
         st.world_lists.insert(stage_idx, worlds);
         st.effect_lists
             .insert(stage_idx, rd.fixed_items(|rd| Self::read_cpp_effect(rd))?);
