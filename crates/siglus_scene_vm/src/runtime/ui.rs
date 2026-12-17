@@ -179,6 +179,9 @@ pub struct MwndMsgRuntime {
     pub waiting: bool,
     pub wait_started_at: Option<Instant>,
     pub wait_message_len: usize,
+    /// Normal KOE uses the configured post-voice delay. Its optional
+    /// no-auto-mode flag selects the text timer instead.
+    pub voice_auto_wait: bool,
     pub reveal_start: Option<Instant>,
     pub visible_chars: usize,
     pub reveal_base: usize,
@@ -3266,11 +3269,10 @@ impl UiRuntime {
         script: &ScriptRuntimeState,
         syscom: &SyscomRuntimeState,
     ) -> bool {
-        if !self.mwnd.msg.waiting {
+        // MESSAGE_NOWAIT controls glyph reveal only. Even instant text must
+        // pass through MESSAGE_KEY_WAIT unless auto mode or skip is active.
+        if !self.mwnd.msg.waiting || !self.message_fully_revealed() {
             return false;
-        }
-        if script.msg_nowait {
-            return true;
         }
         let auto_mode = script.auto_mode_flag || syscom.auto_mode.onoff;
         if !auto_mode {
@@ -3279,11 +3281,13 @@ impl UiRuntime {
         let Some(start) = self.mwnd.msg.wait_started_at else {
             return false;
         };
-        let (moji_wait, min_wait) = auto_mode_timing(script, syscom);
-        let len = self.mwnd.msg.wait_message_len.max(1) as i64;
-        let by_len = moji_wait.saturating_mul(len);
-        let total = by_len.max(min_wait).max(0) as u64;
-        start.elapsed() >= Duration::from_millis(total)
+        let delay = auto_mode_delay_ms(
+            script,
+            syscom,
+            self.mwnd.msg.wait_message_len,
+            self.mwnd.msg.voice_auto_wait,
+        );
+        start.elapsed() >= Duration::from_millis(delay)
     }
 
     fn update_message_reveal(&mut self, script: &ScriptRuntimeState, syscom: &SyscomRuntimeState) {
@@ -4765,27 +4769,60 @@ impl UiRuntime {
     }
 }
 
-fn auto_mode_timing(script: &ScriptRuntimeState, syscom: &SyscomRuntimeState) -> (i64, i64) {
-    const GET_AUTO_MODE_MOJI_WAIT: i32 = 254;
-    const GET_AUTO_MODE_MIN_WAIT: i32 = 257;
-
-    let moji_wait = if script.auto_mode_moji_wait >= 0 {
-        script.auto_mode_moji_wait
-    } else {
-        *syscom
-            .config_int
-            .get(&GET_AUTO_MODE_MOJI_WAIT)
-            .unwrap_or(&-1)
+fn auto_mode_delay_ms(
+    script: &ScriptRuntimeState,
+    syscom: &SyscomRuntimeState,
+    message_len: usize,
+    voice_auto_wait: bool,
+) -> u64 {
+    use crate::runtime::constants::elm_value::{
+        SYSCOM_GET_AUTO_MODE_MIN_WAIT, SYSCOM_GET_AUTO_MODE_MOJI_WAIT,
     };
-    let min_wait = if script.auto_mode_min_wait >= 0 {
+    let configured = |key, default| syscom.config_int.get(&key).copied().unwrap_or(default).max(0);
+    let min_wait = configured(
+        SYSCOM_GET_AUTO_MODE_MIN_WAIT,
+        syscom.original_config.auto_mode_min_wait,
+    );
+    if voice_auto_wait {
+        return min_wait as u64;
+    }
+    let base = if script.auto_mode_flag && script.auto_mode_min_wait >= 0 {
         script.auto_mode_min_wait
     } else {
-        *syscom.config_int.get(&GET_AUTO_MODE_MIN_WAIT).unwrap_or(&0)
+        min_wait
     };
+    let per_char = if script.auto_mode_flag && script.auto_mode_moji_wait >= 0 {
+        script.auto_mode_moji_wait
+    } else {
+        configured(
+            SYSCOM_GET_AUTO_MODE_MOJI_WAIT,
+            syscom.original_config.auto_mode_moji_wait,
+        )
+    };
+    let count = if script.auto_mode_moji_cnt > 0 {
+        script.auto_mode_moji_cnt
+    } else {
+        message_len as i64
+    };
+    base.saturating_add(per_char.saturating_mul(count)) as u64
+}
 
-    let moji_wait = if moji_wait >= 0 { moji_wait } else { 80 };
-    let min_wait = if min_wait >= 0 { min_wait } else { 0 };
-    (moji_wait, min_wait)
+#[test]
+fn auto_delay_uses_config_then_script_count_and_post_voice_minimum() {
+    use crate::runtime::constants::elm_value::{
+        SYSCOM_GET_AUTO_MODE_MIN_WAIT, SYSCOM_GET_AUTO_MODE_MOJI_WAIT,
+    };
+    let mut script = ScriptRuntimeState::default();
+    let mut syscom = SyscomRuntimeState::default();
+    syscom.config_int.insert(SYSCOM_GET_AUTO_MODE_MOJI_WAIT, 31);
+    syscom.config_int.insert(SYSCOM_GET_AUTO_MODE_MIN_WAIT, 452);
+    assert_eq!(auto_mode_delay_ms(&script, &syscom, 10, false), 762);
+    script.auto_mode_flag = true;
+    script.auto_mode_moji_wait = 50;
+    script.auto_mode_min_wait = 100;
+    script.auto_mode_moji_cnt = 3;
+    assert_eq!(auto_mode_delay_ms(&script, &syscom, 10, false), 250);
+    assert_eq!(auto_mode_delay_ms(&script, &syscom, 10, true), 452);
 }
 
 fn message_speed_ms(script: &ScriptRuntimeState, syscom: &SyscomRuntimeState) -> Option<u64> {

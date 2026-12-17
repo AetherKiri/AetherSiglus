@@ -1129,6 +1129,7 @@ pub(crate) fn remember_global_koe(
     ctx.globals.sound_routing.koe_chara_no = chara_no;
     ctx.globals.sound_routing.koe_ex_flag = is_ex;
     if !is_ex {
+        ctx.ui.mwnd.msg.voice_auto_wait = koe_no >= 0;
         ctx.globals.script.cur_koe_no = koe_no;
         ctx.globals.script.cur_chr_no = chara_no;
         ctx.globals.syscom.replay_koe = Some((koe_no, chara_no));
@@ -1184,6 +1185,9 @@ fn dispatch_global_koe_command(
             }
             .unwrap_or(-1);
             remember_global_koe(ctx, koe_no, chara_no, is_ex);
+            if !is_ex && named_i64(args, 0).unwrap_or(0) != 0 {
+                ctx.ui.mwnd.msg.voice_auto_wait = false;
+            }
             let append_dir = ctx.globals.append_dir.clone();
             let rate =
                 ctx.koe_jitan_rate(is_ex.then(|| named_i64(args, 4).unwrap_or(0) != 0), false);
@@ -2007,6 +2011,7 @@ fn dispatch_global_message_command(
             Ok(true)
         }
         constants::elm_value::GLOBAL_CLEAR => {
+            ctx.finish_message_block();
             ctx.ui.clear_message();
             ctx.ui.clear_name();
             push_global_message_ok(ctx);
@@ -2087,6 +2092,10 @@ fn dispatch_global_message_command(
             Ok(true)
         }
         constants::elm_value::GLOBAL_R | constants::elm_value::GLOBAL_PAGE => {
+            if (form_id as i32) == constants::elm_value::GLOBAL_R && ctx.globals.script.ignore_r_flag {
+                push_global_message_ok(ctx);
+                return Ok(true);
+            }
             if (form_id as i32) == constants::elm_value::GLOBAL_PAGE {
                 ctx.ui.begin_wait_page_message();
             } else {

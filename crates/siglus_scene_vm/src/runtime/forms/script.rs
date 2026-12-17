@@ -292,7 +292,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             return Ok(true);
         }
         CHECK_SKIP => {
-            let v = !st.skip_disable && (st.skip_trigger || st.auto_mode_flag || st.msg_nowait);
+            let v = ctx.runtime_is_skipping();
             if crate::perf_flags::is_set("SG_DEBUG")
                 && ctx.current_scene_name.as_deref() == Some("sys10_cf01")
                 && matches!(ctx.current_line_no, 700..=730 | 870..=895)
@@ -306,10 +306,10 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                     scene_no,
                     ctx.current_line_no,
                     if v { 1 } else { 0 },
-                    st.skip_disable,
-                    st.skip_trigger,
-                    st.auto_mode_flag,
-                    st.msg_nowait
+                    ctx.globals.script.skip_disable,
+                    ctx.globals.script.skip_trigger,
+                    ctx.globals.script.auto_mode_flag,
+                    ctx.globals.script.msg_nowait
                 );
             }
             ctx.push(Value::Int(if v { 1 } else { 0 }));
