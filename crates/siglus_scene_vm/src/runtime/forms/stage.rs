@@ -220,6 +220,19 @@ fn split_create_pct_file_name_like_cpp(file_name: &str) -> (&str, Option<i64>) {
     }
 }
 
+fn button_parameter(op: i32, button: &crate::runtime::globals::ObjectButtonState) -> Option<i64> {
+    use constants::elm_value::*;
+    Some(match op {
+        OBJECT_GET_BUTTON_NO => button.button_no,
+        OBJECT_GET_BUTTON_GROUP_NO => button
+            .group_idx_override
+            .map_or(button.group_no.max(-1), |index| index as i64),
+        OBJECT_GET_BUTTON_ACTION_NO => button.action_no,
+        OBJECT_GET_BUTTON_SE_NO => button.se_no,
+        _ => return None,
+    })
+}
+
 fn set_object_button_param_like_cpp(
     obj: &mut ObjectState,
     button_no: i64,
@@ -282,6 +295,23 @@ mod create_pct_file_name_tests {
             split_create_pct_file_name_like_cpp("cg/foo"),
             ("cg/foo", None)
         );
+    }
+
+    #[test]
+    fn button_queries_follow_group_rebinding_and_clear() {
+        use super::button_parameter;
+        use crate::runtime::constants::elm_value::*;
+        let mut obj = ObjectState::default();
+        set_object_button_param_like_cpp(&mut obj, 7, 3, 5, 9);
+        let params = |obj: &ObjectState| {
+            [188, 189, 190, 191].map(|op| button_parameter(op, &obj.button).unwrap())
+        };
+        assert_eq!(params(&obj), [7, 3, 5, 9]);
+        obj.button.restore_group_element(vec![-1, 12]);
+        assert_eq!(params(&obj), [7, 12, 5, 9]);
+        obj.button.clear();
+        assert_eq!(params(&obj), [0, -1, -1, -1]);
+        assert_eq!(button_parameter(OBJECT_GET_BUTTON_STATE, &obj.button), None);
     }
 
     #[test]
@@ -4776,8 +4806,6 @@ pub(crate) fn resolve_capture_file_path(
 const TNM_SCALE_UNIT: i64 = 1000;
 const TNM_SCREEN_RATE: i64 = 1;
 const TNM_BTN_STATE_NORMAL: i64 = 0;
-const TNM_BTN_STATE_HIT: i64 = 1;
-const TNM_BTN_STATE_PUSH: i64 = 2;
 const TNM_BTN_STATE_SELECT: i64 = 3;
 const TNM_BTN_STATE_DISABLE: i64 = 4;
 
@@ -6438,7 +6466,7 @@ fn restore_object_backend_after_load(
                             };
                             obj.movie.total_ms = movie_total_time_ms(ctx, &file);
                             obj.movie.timer_ms = 0;
-                            obj.movie.playing = !obj.movie.pause_flag;
+                            obj.movie.playing = true;
                             obj.movie.last_tick = Some(crate::platform_time::Instant::now());
                         }
                     }
@@ -10025,8 +10053,6 @@ fn dispatch_object_op(
     }
     if ctx.ids.obj_resume_movie != 0 && op == ctx.ids.obj_resume_movie {
         obj.movie.pause_flag = false;
-        // If a movie was created in ready-only mode, resume starts playback.
-        obj.movie.playing = true;
         if let Some(id) = obj.movie.audio_id {
             ctx.movie.resume_audio(id);
         }
@@ -10039,7 +10065,9 @@ fn dispatch_object_op(
             .and_then(|v| v.as_i64())
             .unwrap_or(0)
             .max(0) as u64;
-        obj.movie.seek(t);
+        if obj.object_type == 9 {
+            obj.movie.seek(t);
+        }
         if let Some(id) = obj.movie.audio_id.take() {
             ctx.movie.stop_audio(id);
         }
@@ -10305,51 +10333,23 @@ fn dispatch_object_op(
         return true;
     }
 
-    // Newer system scripts used by this title call OBJECT opcode 188 for
-    // C_elm_object::get_button_no(). The original C++ accessor returns button_no
-    // stored by SET_BUTTON verbatim; it does not consult group hit/decide
-    // state. __ui_slider uses it to compare $$get_pushed_btn() with the
-    // background/handle button identities.
-    if op == constants::elm_value::OBJECT_GET_BUTTON_NO {
-        ctx.stack.push(Value::Int(obj.button.button_no));
+    if let Some(value) = button_parameter(op, &obj.button) {
+        ctx.stack.push(Value::Int(value));
         return true;
     }
 
-    if ctx.ids.obj_get_button_hit_state != 0 && op == ctx.ids.obj_get_button_hit_state {
-        ctx.stack
-            .push(Value::Int(if obj.button.action_no >= 0 && obj.button.hit {
-                TNM_BTN_STATE_HIT
-            } else {
-                TNM_BTN_STATE_NORMAL
-            }));
-        return true;
-    }
-
-    if ctx.ids.obj_get_button_real_state != 0 && op == ctx.ids.obj_get_button_real_state {
-        if obj.button.action_no < 0 {
-            ctx.stack.push(Value::Int(TNM_BTN_STATE_NORMAL));
-            return true;
-        }
-        // Conservative: incorporate group selection.
-        let mut stt = obj.button.state;
-        if stt != TNM_BTN_STATE_SELECT && stt != TNM_BTN_STATE_DISABLE {
-            if let Some(gidx) = obj.button.group_idx() {
-                if let Some(gl) = st.group_lists.get(&stage_idx).and_then(|v| v.get(gidx)) {
-                    if gl.decided_button_no == obj.button.button_no {
-                        stt = TNM_BTN_STATE_PUSH;
-                    } else if gl.hit_button_no == obj.button.button_no {
-                        stt = TNM_BTN_STATE_HIT;
-                    } else if gl.pushed_button_no == obj.button.button_no {
-                        stt = TNM_BTN_STATE_PUSH;
-                    }
-                }
-            } else if obj.button.pushed {
-                stt = TNM_BTN_STATE_PUSH;
-            } else if obj.button.hit {
-                stt = TNM_BTN_STATE_HIT;
-            }
-        }
-        ctx.stack.push(Value::Int(stt));
+    let hit_query = ctx.ids.obj_get_button_hit_state != 0 && op == ctx.ids.obj_get_button_hit_state;
+    let real_query =
+        ctx.ids.obj_get_button_real_state != 0 && op == ctx.ids.obj_get_button_real_state;
+    if hit_query || real_query {
+        let state = if obj.button.action_no as usize >= ctx.tables.button_action_templates.len() {
+            TNM_BTN_STATE_NORMAL
+        } else if hit_query {
+            crate::runtime::button_hit_state(&obj.button)
+        } else {
+            crate::runtime::button_real_state(&ctx.globals.syscom, st, stage_idx, obj, None)
+        };
+        ctx.stack.push(Value::Int(state));
         return true;
     }
 

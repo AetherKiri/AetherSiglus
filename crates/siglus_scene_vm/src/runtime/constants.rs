@@ -964,6 +964,12 @@ pub mod elm_value {
         crate::runtime::forms::codes::elm_value::OBJECT_GET_BUTTON_REAL_STATE;
     pub const OBJECT_GET_BUTTON_NO: i32 =
         crate::runtime::forms::codes::elm_value::OBJECT_GET_BUTTON_NO;
+    pub const OBJECT_GET_BUTTON_GROUP_NO: i32 =
+        crate::runtime::forms::codes::elm_value::OBJECT_GET_BUTTON_GROUP_NO;
+    pub const OBJECT_GET_BUTTON_ACTION_NO: i32 =
+        crate::runtime::forms::codes::elm_value::OBJECT_GET_BUTTON_ACTION_NO;
+    pub const OBJECT_GET_BUTTON_SE_NO: i32 =
+        crate::runtime::forms::codes::elm_value::OBJECT_GET_BUTTON_SE_NO;
     pub const OBJECT_SET_BUTTON_PUSHKEEP: i32 =
         crate::runtime::forms::codes::elm_value::OBJECT_SET_BUTTON_PUSHKEEP;
     pub const OBJECT_GET_BUTTON_PUSHKEEP: i32 =
