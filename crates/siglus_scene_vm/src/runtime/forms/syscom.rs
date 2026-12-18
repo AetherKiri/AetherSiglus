@@ -2798,6 +2798,37 @@ pub(crate) fn complete_host_dialog(
     {
         return Ok(false);
     }
+    // Cancel sends only the request ID. Apply edits atomically and only to
+    // the matching script wait, including when a previous dialog closes late.
+    match operation {
+        "siglus_font_config" => {
+            if let (Some(name), Some(bold), Some(decoration)) = (
+                fields.get("font").filter(|n| !n.trim().is_empty()),
+                fields.get("bold").and_then(|v| v.parse::<i64>().ok()),
+                fields.get("decoration").and_then(|v| v.parse::<i64>().ok()),
+            ) {
+                let st = &mut ctx.globals.syscom;
+                let decoration = crate::text_render::normalize_font_shadow_mode(decoration);
+                st.original_config.font_name = name.clone();
+                st.original_config.font_futoku = bold != 0;
+                st.original_config.font_shadow = decoration;
+                cfg_set_str(st, GET_FONT_NAME, name.clone());
+                cfg_set_int(st, GET_FONT_BOLD, i64::from(bold != 0));
+                cfg_set_int(st, GET_FONT_DECORATION, decoration);
+            }
+        }
+        "siglus_movie_config" => {
+            if let (Some(enabled), Some(volume)) = (
+                fields.get("enabled").and_then(|v| v.parse::<i64>().ok()),
+                fields.get("volume").and_then(|v| v.parse::<i64>().ok()),
+            ) {
+                set_sound_onoff_by_type(ctx, 4, enabled != 0);
+                set_sound_volume_by_type(ctx, 4, volume);
+                apply_audio_config(ctx);
+            }
+        }
+        _ => {}
+    }
     ctx.pending_host_dialog = None;
     ctx.input.clear_all();
     ctx.script_input.clear_all();
@@ -2805,15 +2836,17 @@ pub(crate) fn complete_host_dialog(
     Ok(true)
 }
 
-fn open_host_dialog(ctx: &mut CommandContext, operation: &str, text: &str) -> bool {
+fn open_host_dialog(ctx: &mut CommandContext, operation: &str, fields: &[(&str, &str)]) -> bool {
     if !ctx.platform.available() {
         return false;
     }
     let id = ctx.platform.next_id();
     ctx.pending_host_dialog = Some((id, operation.to_string()));
     ctx.wait.wait_system_modal();
-    ctx.platform
-        .request(operation, &[("id", &id.to_string()), ("text", text)])
+    let id = id.to_string();
+    let mut request = vec![("id", id.as_str())];
+    request.extend_from_slice(fields);
+    ctx.platform.request(operation, &request)
 }
 
 fn named_i64(params: &[Value], id: i32, default: i64) -> i64 {
@@ -4914,38 +4947,17 @@ fn font_exists(project_dir: &Path, name: &str) -> bool {
         return true;
     }
 
-    let name_lower = name.to_ascii_lowercase();
-    for font_dir in [project_dir.join("font"), project_dir.join("fonts")] {
-        let Some(font_dir) = crate::resource::resolve_game_path(&font_dir).ok().flatten() else {
-            continue;
-        };
-        let Ok(entries) = fs::read_dir(font_dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if ext != "ttf" && ext != "otf" && ext != "ttc" {
-                continue;
-            }
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if stem == name_lower {
-                return true;
-            }
-        }
+    let target = crate::text_render::normalized_font_name(name);
+    if target.is_empty() {
+        return false;
     }
-    false
+    crate::text_render::project_font_paths(project_dir).any(|path| {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| crate::text_render::normalized_font_name(stem) == target)
+    }) || crate::text_render::project_font_names(project_dir)
+        .iter()
+        .any(|face| crate::text_render::normalized_font_name(face) == target)
 }
 
 pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Result<bool> {
@@ -5809,6 +5821,44 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.globals.syscom.last_menu_call = op;
             ctx.push(Value::Int(if ok { 1 } else { 0 }));
             return Ok(true);
+        }
+        // These two solo dialogs can be opened from CONFIG_SCENE itself.
+        // Calling the root scene again recursively stacks its script frames.
+        CALL_CONFIG_FONT_MENU if ctx.platform.available() => {
+            let st = &ctx.globals.syscom;
+            let mut font = cfg_get_str(st, GET_FONT_NAME);
+            if font.is_empty() {
+                font = config_default_font_name(ctx);
+            }
+            let mut fonts = crate::text_render::project_font_names(&ctx.project_dir);
+            if let Some(name) = crate::text_render::embedded_default_font_names().first() {
+                fonts.push(name.to_string());
+            }
+            let bold = cfg_get_int(st, GET_FONT_BOLD, 0).to_string();
+            let decoration = cfg_get_int(st, GET_FONT_DECORATION, 2).to_string();
+            return Ok(open_host_dialog(
+                ctx,
+                "siglus_font_config",
+                &[
+                    ("font", &font),
+                    ("fonts", &fonts.join("\n")),
+                    ("bold", &bold),
+                    ("decoration", &decoration),
+                ],
+            ));
+        }
+        CALL_CONFIG_MOVIE_MENU if ctx.platform.available() => {
+            let enabled = if get_sound_onoff_by_type(ctx, 4) {
+                "1"
+            } else {
+                "0"
+            };
+            let volume = get_sound_volume_by_type(ctx, 4).to_string();
+            return Ok(open_host_dialog(
+                ctx,
+                "siglus_movie_config",
+                &[("enabled", enabled), ("volume", &volume)],
+            ));
         }
         CALL_CONFIG_MENU
         | CALL_CONFIG_WINDOW_MODE_MENU
@@ -6753,7 +6803,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         }
         OPEN_TWEET_DIALOG => {
             let text = gameexe_unquoted_owned(ctx, "TWITTER.INITIAL_TWEET_TEXT");
-            if open_host_dialog(ctx, "siglus_tweet", &text) {
+            if open_host_dialog(ctx, "siglus_tweet", &[("text", &text)]) {
                 return Ok(true);
             }
             log::warn!("this host does not provide a Tweet composer");
@@ -6799,7 +6849,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             return Ok(true);
         }
         OPEN_JOYPAD_CONFIG => {
-            if open_host_dialog(ctx, "siglus_joypad_config", "") {
+            if open_host_dialog(ctx, "siglus_joypad_config", &[]) {
                 return Ok(true);
             }
             log::warn!("this host does not provide a gamepad configuration window");
@@ -6811,6 +6861,42 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
 
     ctx.push(Value::Int(0));
     Ok(true)
+}
+
+#[cfg(test)]
+mod solo_config_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_matching_dialog_response_applies_settings_and_releases_the_wait() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        let font = "siglus_font_config";
+        let movie = "siglus_movie_config";
+        ctx.pending_host_dialog = Some((4, font.to_owned()));
+        ctx.wait.wait_system_modal();
+        assert!(!complete_host_dialog(&mut ctx, movie, "id=4").unwrap());
+        assert!(!complete_host_dialog(&mut ctx, font, "id=3").unwrap());
+        assert!(ctx.wait.system_modal_active());
+        assert!(
+            complete_host_dialog(&mut ctx, font, "id=4&font=Round%20Face&bold=1&decoration=3")
+                .unwrap()
+        );
+        assert!(!ctx.wait.system_modal_active());
+        let st = &ctx.globals.syscom;
+        assert_eq!(st.original_config.font_name, "Round Face");
+        assert_eq!(cfg_get_int(st, GET_FONT_BOLD, 0), 1);
+        assert_eq!(cfg_get_int(st, GET_FONT_DECORATION, 0), 3);
+        ctx.pending_host_dialog = Some((5, movie.to_owned()));
+        ctx.wait.wait_system_modal();
+        assert!(complete_host_dialog(&mut ctx, movie, "id=5&enabled=0&volume=91").unwrap());
+        assert!(!get_sound_onoff_by_type(&ctx, 4));
+        assert_eq!(get_sound_volume_by_type(&ctx, 4), 91);
+        ctx.pending_host_dialog = Some((6, movie.to_owned()));
+        ctx.wait.wait_system_modal();
+        assert!(complete_host_dialog(&mut ctx, movie, "id=6").unwrap());
+        assert_eq!(get_sound_volume_by_type(&ctx, 4), 91);
+        assert!(!ctx.wait.system_modal_active());
+    }
 }
 
 #[cfg(test)]

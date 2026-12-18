@@ -2683,7 +2683,7 @@ fn font_file_face(path: &Path, normalized_name: &str) -> Option<(&'static [u8], 
     Some((data?, face_index?))
 }
 
-/// The normalized engine-visible names (family, full, typographic family,
+/// The original engine-visible names (family, full, typographic family,
 /// WWS family, PostScript) of every face in a font file or collection.
 fn font_face_names(bytes: &[u8]) -> Vec<Vec<String>> {
     let face_count = ttf_parser::fonts_in_collection(bytes).unwrap_or(1);
@@ -2706,7 +2706,6 @@ fn font_face_names(bytes: &[u8]) -> Vec<Vec<String>> {
                     )
                 })
                 .filter_map(|name| name.to_string())
-                .map(|value| normalize_font_name_for_match(value.trim_start_matches('@')))
                 .collect()
         })
         .collect()
@@ -2719,7 +2718,8 @@ fn matching_face_in_names(face_names: &[Vec<String>], normalized_name: &str) -> 
     let mut partial_match = None;
     for (face_index, names) in face_names.iter().enumerate() {
         let face_index = face_index as u32;
-        for key in names {
+        for name in names {
+            let key = normalized_font_name(name);
             if key == normalized_name {
                 return Some(face_index);
             }
@@ -2777,6 +2777,50 @@ fn font_path_priority(path: &Path) -> (u8, u8, String) {
 
 // Share the same project-first order for named faces, generic primary fonts,
 // and per-glyph fallback. Some games keep their only font in dat/.
+pub(crate) fn project_font_paths(project_dir: &Path) -> impl Iterator<Item = PathBuf> {
+    project_font_dirs(project_dir)
+        .into_iter()
+        .filter_map(|dir| crate::resource::resolve_game_path(&dir).ok().flatten())
+        .filter_map(|dir| crate::resource::fs::read_dir(&dir).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_supported_font_path(path) && crate::resource::game_file_exists(path))
+}
+
+// Keep the family spelling for the picker. Localized fonts commonly keep
+// the original filename while changing their internal OpenType names.
+pub(crate) fn project_font_names(project_dir: &Path) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let files = FONT_FILES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    for path in project_font_paths(project_dir) {
+        let Ok(mut cache) = files.lock() else {
+            continue;
+        };
+        let info = match cache.entry(path) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let Ok(bytes) = crate::resource::read_file_bytes(e.key()) else {
+                    continue;
+                };
+                e.insert(FontFileInfo {
+                    face_names: font_face_names(&bytes),
+                    data: None,
+                })
+            }
+        };
+        for face in &info.face_names {
+            if let Some(name) = face
+                .first()
+                .filter(|n| !n.is_empty() && !n.contains(['\r', '\n']))
+            {
+                names.insert(name.clone());
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
 fn project_font_dirs(project_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![
         project_dir.join("font"),
@@ -3233,6 +3277,7 @@ mod fallback_tests {
         let path = project.write("dat", "bundled.ttf", DEFAULT_FONT_BYTES);
         let family = font_face_names(DEFAULT_FONT_BYTES)[0][0].clone();
         assert!(!family.is_empty());
+        assert!(project_font_names(&project.0).contains(&family));
         for requested in [family.clone(), format!("@{family}")] {
             let mut cache = FontCache::new();
             assert!(cache.load_for_project_named(&project.0, &requested));

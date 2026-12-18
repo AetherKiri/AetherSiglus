@@ -994,7 +994,9 @@ impl CommandContext {
             obj.any_event_active()
                 || frame_action_needs_tick(&obj.frame_action)
                 || obj.frame_action_ch.iter().any(frame_action_needs_tick)
-                || obj.movie.playing
+                || (obj.movie.playing && !obj.movie.pause_flag)
+                || obj.movie.seeked
+                || obj.movie.just_finished
                 || obj.gan.is_active()
                 || obj.runtime.child_objects.iter().any(object_needs_tick)
         }
@@ -9725,7 +9727,61 @@ fn object_button_renderable_by_syscom(
     !obj.button.enabled || button_syscom_mode_visible(syscom, &obj.button)
 }
 
-fn button_real_state_for_visual(
+#[cfg(test)]
+mod button_query_tests {
+    use super::*;
+
+    #[test]
+    fn group_decisions_override_pointer_and_idle_groups_use_live_hit_state() {
+        let syscom = globals::SyscomRuntimeState::default();
+        let mut stage = globals::StageFormState::default();
+        stage
+            .group_lists
+            .insert(0, vec![globals::GroupState::default()]);
+        let mut obj = globals::ObjectState::default();
+        obj.button.enabled = true;
+        obj.button.action_no = 0;
+        obj.button.group_no = 0;
+        obj.button.button_no = 8;
+        obj.button.hit = true;
+        obj.button.pushed = true;
+        assert_eq!(button_hit_state(&obj.button), TNM_BTN_STATE_PUSH);
+        assert_eq!(
+            button_real_state(&syscom, &stage, 0, &obj, None),
+            TNM_BTN_STATE_PUSH
+        );
+        stage.group_lists.get_mut(&0).unwrap()[0].hit_button_no = 8;
+        assert_eq!(
+            button_real_state(&syscom, &stage, 0, &obj, None),
+            TNM_BTN_STATE_HIT
+        );
+        obj.button.state = TNM_BTN_STATE_DISABLE;
+        assert_eq!(
+            button_real_state(&syscom, &stage, 0, &obj, None),
+            TNM_BTN_STATE_DISABLE
+        );
+        obj.button.state = TNM_BTN_STATE_NORMAL;
+        obj.button.button_no = -1;
+        obj.button.pushed = false;
+        obj.button.hit = false;
+        assert_eq!(
+            button_real_state(&syscom, &stage, 0, &obj, None),
+            TNM_BTN_STATE_NORMAL
+        );
+    }
+}
+
+fn button_hit_state(button: &globals::ObjectButtonState) -> i64 {
+    if button.pushed {
+        TNM_BTN_STATE_PUSH
+    } else if button.hit {
+        TNM_BTN_STATE_HIT
+    } else {
+        TNM_BTN_STATE_NORMAL
+    }
+}
+
+fn button_real_state(
     syscom: &globals::SyscomRuntimeState,
     st: &globals::StageFormState,
     stage_idx: i64,
@@ -9773,28 +9829,24 @@ fn button_real_state_for_visual(
         }
         return TNM_BTN_STATE_NORMAL;
     }
-    if let Some(gidx) = obj.button.group_idx() {
-        if let Some(gl) = st
-            .group_lists
-            .get(&stage_idx)
-            .and_then(|groups| groups.get(gidx))
-        {
-            if gl.decided_button_no == obj.button.button_no {
-                return TNM_BTN_STATE_PUSH;
-            }
-            if gl.hit_button_no == obj.button.button_no {
-                return TNM_BTN_STATE_HIT;
-            }
-            if gl.pushed_button_no == obj.button.button_no {
-                return TNM_BTN_STATE_PUSH;
-            }
+    // Group decisions take precedence. An idle group still defers to the
+    // object's own pointer state. Negative group values mean no button.
+    let no = obj.button.button_no;
+    if no >= 0
+        && let Some(idx) = obj.button.group_idx()
+        && let Some(group) = st.group_lists.get(&stage_idx).and_then(|v| v.get(idx))
+    {
+        if group.decided_button_no == no {
+            return TNM_BTN_STATE_PUSH;
         }
-    } else if obj.button.pushed {
-        return TNM_BTN_STATE_PUSH;
-    } else if obj.button.hit {
-        return TNM_BTN_STATE_HIT;
+        if group.hit_button_no == no {
+            return TNM_BTN_STATE_HIT;
+        }
+        if group.pushed_button_no == no {
+            return TNM_BTN_STATE_PUSH;
+        }
     }
-    TNM_BTN_STATE_NORMAL
+    button_hit_state(&obj.button)
 }
 
 fn collect_button_decided_action_by_runtime_slot_recursive(
@@ -15496,7 +15548,7 @@ fn collect_button_visuals_recursive(
         && (owns_button || inherited_selected || inherited_disabled)
     {
         let own_state = if owns_button {
-            button_real_state_for_visual(&ctx.globals.syscom, st, stage_idx, obj, mwnd_button_idx)
+            button_real_state(&ctx.globals.syscom, st, stage_idx, obj, mwnd_button_idx)
         } else {
             obj.button.state
         };

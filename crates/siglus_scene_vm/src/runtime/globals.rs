@@ -3480,7 +3480,8 @@ impl ObjectMovieState {
         self.real_time_flag = real_time_flag;
         self.pause_flag = ready_only;
         self.timer_ms = 0;
-        self.playing = !ready_only;
+        // CHECK_MOVIE reads the decoder's end flag, independent of pause.
+        self.playing = true;
         self.last_tick = Some(Instant::now());
         self.last_frame_idx = None;
         self.audio_id = None;
@@ -3493,7 +3494,8 @@ impl ObjectMovieState {
     }
 
     pub fn tick(&mut self, past_game_time: i32, past_real_time: i32) {
-        self.just_finished = false;
+        // A seek or an audio callback can finish playback outside tick().
+        // Keep that edge until the render sync consumes it for auto-free.
         self.just_looped = false;
         if !self.playing || self.pause_flag || self.seeked || self.audio_id.is_some() {
             // The audio device is the master clock while a movie soundtrack is
@@ -3528,6 +3530,10 @@ impl ObjectMovieState {
         // C_elm_object::seek_movie stores m_omv_timer verbatim. Loop wrapping
         // happens later from the movie update path, not in SEEK_MOVIE itself.
         self.timer_ms = time_ms;
+        // Native update_time_only changes the end flag synchronously. A
+        // script can query it or start a wait before another frame is drawn.
+        self.playing = self.total_ms.is_none_or(|total| time_ms < total);
+        self.just_finished = !self.playing;
         self.last_tick = Some(Instant::now());
         self.last_frame_idx = None;
         self.audio_started_once = false;
@@ -3545,6 +3551,34 @@ impl ObjectMovieState {
 
     pub fn check_movie(&self) -> bool {
         self.playing
+    }
+}
+
+#[cfg(test)]
+mod object_movie_tests {
+    use super::ObjectMovieState;
+
+    #[test]
+    fn paused_seek_rearms_a_finished_movie_without_advancing_the_clock() {
+        let mut movie = ObjectMovieState::default();
+        movie.start(Some(1000), false, false, true, true);
+        assert!(movie.check_movie());
+        movie.tick(80, 80);
+        assert_eq!(movie.timer_ms, 0);
+        movie.seek(1000);
+        assert!(!movie.check_movie());
+        movie.tick(80, 80);
+        assert!(movie.just_finished);
+        movie.seek(420);
+        assert!(movie.check_movie());
+        assert!(!movie.just_finished);
+        assert!(movie.pause_flag);
+        assert_eq!(movie.get_seek_time(), 420);
+        movie.seeked = false;
+        movie.pause_flag = false;
+        movie.tick(5, 580);
+        assert!(!movie.check_movie());
+        assert!(movie.just_finished);
     }
 }
 

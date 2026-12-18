@@ -294,7 +294,10 @@ impl SiglusHost {
             "siglus_capture_file" => {
                 syscom_form::complete_capture_file_dialog(&mut self.vm.ctx, argument)?
             }
-            "siglus_tweet" | "siglus_joypad_config" => {
+            "siglus_tweet"
+            | "siglus_joypad_config"
+            | "siglus_font_config"
+            | "siglus_movie_config" => {
                 syscom_form::complete_host_dialog(&mut self.vm.ctx, operation, argument)?
             }
             _ => false,
