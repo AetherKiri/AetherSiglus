@@ -6,7 +6,6 @@ struct SiglusLauncherApp: App {
 
     init() {
         AchievementNotifications.install()
-        registerSystemFontsForGames()
     }
 
     var body: some Scene {
