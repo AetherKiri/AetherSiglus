@@ -1,3 +1,6 @@
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+use siglus_scene_vm::desktop_controller as controller;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -165,6 +168,8 @@ struct App {
     last_cursor_hide_on: Option<i64>,
     last_cursor_hide_time: Option<i64>,
     cursor_hidden: bool,
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    gamepad: Option<std::sync::mpsc::Receiver<(usize, bool)>>,
     last_mouse_move: Instant,
     redraw_count: u32,
     frame_dirty: bool,
@@ -292,6 +297,18 @@ impl App {
         (viewport_x, viewport_y, viewport_w, viewport_h)
     }
 
+    fn game_point_to_surface(
+        (x, y): (i32, i32),
+        surface: PhysicalSize<u32>,
+        (gw, gh): (u32, u32),
+    ) -> winit::dpi::PhysicalPosition<i32> {
+        let (vx, vy, vw, vh) = Self::aspect_fit_viewport(surface.width, surface.height, gw, gh);
+        let axis = |p: i32, offset: u32, span: u32, logical: u32| {
+            (i64::from(offset) + i64::from(p) * i64::from(span) / i64::from(logical.max(1))) as i32
+        };
+        winit::dpi::PhysicalPosition::new(axis(x, vx, vw, gw), axis(y, vy, vh, gh))
+    }
+
     fn surface_point_to_game(
         position_x: f64,
         position_y: f64,
@@ -372,6 +389,8 @@ impl App {
             last_cursor_hide_on: None,
             last_cursor_hide_time: None,
             cursor_hidden: false,
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            gamepad: None,
             last_mouse_move: Instant::now(),
             redraw_count: 0,
             frame_dirty: true,
@@ -1793,7 +1812,7 @@ impl App {
                     let Some(vm) = self.vm.as_mut() else {
                         return Ok(false);
                     };
-                    syscom::open_fallback_dialog(&mut vm.ctx, SyscomPendingProcKind::OpenConfig);
+                    syscom::open_fallback_dialog(&mut vm.ctx, proc.kind);
                     Ok(true)
                 }
             }
@@ -2766,6 +2785,7 @@ impl App {
             .unwrap_or(false)
     }
 
+
     fn needs_continuous_frame(&self) -> bool {
         if self.pending_exit {
             return false;
@@ -3039,6 +3059,10 @@ impl ApplicationHandler for App {
         let mut vm = self.init_vm().expect("vm init");
         let capture_backend: FrameCaptureBackendRef = renderer.clone();
         vm.ctx.set_frame_capture_backend(Some(capture_backend));
+        #[cfg(target_os = "windows")]
+        {
+            vm.ctx.desktop_window = Some(window);
+        }
 
         self.window_id = Some(window.id());
         self.window = Some(window);
@@ -3091,6 +3115,11 @@ impl ApplicationHandler for App {
         let is_hud = self.hud_window_id == Some(id);
         if !is_main && !is_hud {
             return;
+        }
+        if matches!(event, WindowEvent::Focused(false))
+            && let Some(vm) = self.vm.as_mut()
+        {
+            vm.ctx.release_controller();
         }
         if is_main && self.native_messagebox_pending() {
             // The original owner window is disabled for the duration of the
@@ -3474,6 +3503,18 @@ impl ApplicationHandler for App {
             self.apply_syscom_window_config();
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             {
+                if let Some(point) = self
+                    .vm
+                    .as_mut()
+                    .and_then(|vm| vm.ctx.pending_cursor_position.take())
+                    && let Some(window) = self.window.as_ref().filter(|w| w.has_focus())
+                {
+                    let pos =
+                        Self::game_point_to_surface(point, window.inner_size(), self.game_size);
+                    if let Err(err) = window.set_cursor_position(pos.into()) {
+                        log::debug!("Host cursor positioning unavailable: {err}");
+                    }
+                }
                 self.pump_desktop_messagebox_requests(elwt);
                 self.pump_desktop_twitter_request(elwt);
             }
@@ -3585,6 +3626,7 @@ fn run_headless_capture(args: Args) -> Result<()> {
 mod desktop_coordinate_tests {
     use super::App;
 
+    // Note: upstream's winit-0.31/virtual-clock tests live on standalone siglus_rs.
     #[test]
     fn aspect_fit_16_inch_retina_surface_keeps_1920x1080_ratio() {
         assert_eq!(
@@ -3599,6 +3641,19 @@ mod desktop_coordinate_tests {
             App::surface_point_to_game(1728.0, 1117.0, 3456, 2234, 1920, 1080),
             (960, 540)
         );
+    }
+
+    #[test]
+    fn script_cursor_uses_the_letterboxed_physical_viewport() {
+        let size = winit::dpi::PhysicalSize::new(1920, 1200);
+        for point in [(0, 0), (640, 360), (1278, 718)] {
+            let p = App::game_point_to_surface(point, size, (1280, 720));
+            assert_eq!(p.y, point.1 * 3 / 2 + 60);
+            assert_eq!(
+                App::surface_point_to_game(p.x.into(), p.y.into(), 1920, 1200, 1280, 720),
+                point
+            );
+        }
     }
 
     #[test]

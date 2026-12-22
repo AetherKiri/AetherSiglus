@@ -103,6 +103,8 @@ pub struct MwndGlyphLayerRuntime {
 
 #[derive(Debug, Default)]
 pub struct MwndNameRuntime {
+    pub appear: bool,
+    pub waku_extend_type: i64,
     /// NAME_WAKU_NO background/filter behind the speaker name.
     pub waku: MwndWakuRuntime,
     tiled_waku_size: Option<(u32, u32)>,
@@ -462,6 +464,7 @@ pub struct MwndProjectionState {
     pub name_filter_config_color: bool,
     pub name_filter_config_tr: bool,
     pub name_waku_no: Option<i64>,
+    pub name_waku_extend_type: i64,
     pub face_file: Option<String>,
     pub face_no: i64,
     pub rep_pos: Option<(i64, i64)>,
@@ -506,6 +509,7 @@ pub struct MwndProjectionState {
     pub slide_time: i64,
     pub vertical_writing: bool,
     pub name_text: String,
+    pub name_appear: bool,
     pub name_extend_type: i64,
     pub name_window_align: i64,
     pub name_window_pos: (i64, i64),
@@ -657,20 +661,34 @@ impl UiRuntime {
         name_shadow_color: (u8, u8, u8),
         name_fuchi_color: Option<(u8, u8, u8)>,
     ) {
+        let next_fuchi_enabled = msg_fuchi_color.is_some();
+        let next_fuchi_color = msg_fuchi_color.unwrap_or(self.fuchi_color);
+        let msg_changed = self.text_color != msg_text_color
+            || self.shadow_color != msg_shadow_color
+            || self.fuchi_enabled != next_fuchi_enabled
+            || self.fuchi_color != next_fuchi_color;
         self.text_color = msg_text_color;
         self.shadow_color = msg_shadow_color;
-        self.fuchi_enabled = msg_fuchi_color.is_some();
-        if let Some(color) = msg_fuchi_color {
-            self.fuchi_color = color;
-        }
+        self.fuchi_enabled = next_fuchi_enabled;
+        self.fuchi_color = next_fuchi_color;
+
+        let next_name_fuchi_enabled = name_fuchi_color.is_some();
+        let next_name_fuchi_color = name_fuchi_color.unwrap_or(self.name_fuchi_color);
+        let name_changed = self.name_text_color != name_text_color
+            || self.name_shadow_color != name_shadow_color
+            || self.name_fuchi_enabled != next_name_fuchi_enabled
+            || self.name_fuchi_color != next_name_fuchi_color;
         self.name_text_color = name_text_color;
         self.name_shadow_color = name_shadow_color;
-        self.name_fuchi_enabled = name_fuchi_color.is_some();
-        if let Some(color) = name_fuchi_color {
-            self.name_fuchi_color = color;
+        self.name_fuchi_enabled = next_name_fuchi_enabled;
+        self.name_fuchi_color = next_name_fuchi_color;
+
+        if msg_changed {
+            self.mwnd.msg.text_dirty = true;
         }
-        self.mwnd.msg.text_dirty = true;
-        self.mwnd.name.text_dirty = true;
+        if name_changed {
+            self.mwnd.name.text_dirty = true;
+        }
     }
 
     fn mwnd_message_text_style(&self) -> TextStyle {
@@ -1025,37 +1043,68 @@ impl UiRuntime {
     }
 
     fn name_layout(&self, w: u32, h: u32) -> ((i32, i32, u32, u32), (i32, i32)) {
-        let rect = self.window_rect(w, h);
-        let (anchor_x, anchor_y) = (
-            rect.x + self.mwnd.window.name_window_pos.0 as i32,
-            rect.y + self.mwnd.window.name_window_pos.1 as i32,
-        );
-        let (width, height) = self.mwnd.name.waku.bg_size.unwrap_or((
-            self.mwnd.window.name_window_size.0.max(1) as u32,
-            self.mwnd.window.name_window_size.1.max(1) as u32,
-        ));
-        let (left, top, right) = if self.mwnd.window.name_extend_type == 0 {
-            let (x, y) = self.mwnd.window.name_message_pos;
-            (x, y, x)
+        // A fixed WAKU with a texture supplies its original dimensions.
+        // An extendable WAKU uses the layout rectangle to construct its frame.
+        let window = self.window_rect(w, h);
+        let (left, top, right, bottom) = if self.mwnd.window.name_extend_type == 0
+            && self.mwnd.name.waku_extend_type == 0
+            && let Some((bg_w, bg_h)) = self.mwnd.name.waku.bg_size
+            && bg_w > 0
+            && bg_h > 0
+        {
+            let width = bg_w as i64;
+            let height = bg_h as i64;
+            let left = match self.mwnd.window.name_window_align {
+                1 => -(width / 2),
+                2 => -width,
+                _ => 0,
+            };
+            (left, 0, left.saturating_add(width), height)
         } else {
-            let (left, top, right, _) = self.mwnd.window.name_message_margin;
-            (left, top, right)
+            let (width, height) = self.mwnd.window.name_window_size;
+            let left = match self.mwnd.window.name_window_align {
+                1 => -(width / 2),
+                2 => -width,
+                _ => 0,
+            };
+            (left, 0, left.saturating_add(width), height)
         };
-        let msg_x = match self.mwnd.window.name_window_align {
-            1 => anchor_x,
-            2 => anchor_x - right as i32,
-            _ => anchor_x + left as i32,
+        let width = right.saturating_sub(left).max(1) as u32;
+        let height = bottom.saturating_sub(top).max(1) as u32;
+        let base_x = window.x + self.mwnd.window.name_window_pos.0 as i32;
+        let base_y = window.y + self.mwnd.window.name_window_pos.1 as i32;
+        let frame_x = base_x.saturating_add(left as i32);
+        let frame_y = base_y.saturating_add(top as i32);
+
+        let (msg_x, msg_y) = if self.mwnd.window.name_extend_type == 1 {
+            let (margin_left, margin_top, margin_right, _) = self.mwnd.window.name_message_margin;
+            let x = match self.mwnd.window.name_window_align {
+                1 => base_x,
+                2 => base_x.saturating_sub(margin_right as i32),
+                _ => base_x.saturating_add(margin_left as i32),
+            }
+            .saturating_add(self.mwnd.window.name_message_pos_rep.0 as i32);
+            let y = base_y
+                .saturating_add(margin_top as i32)
+                .saturating_add(self.mwnd.window.name_message_pos_rep.1 as i32);
+            (x, y)
+        } else {
+            let (left, top, right) = if self.mwnd.window.name_extend_type == 0 {
+                let (x, y) = self.mwnd.window.name_message_pos;
+                (x, y, x)
+            } else {
+                let (left, top, right, _) = self.mwnd.window.name_message_margin;
+                (left, top, right)
+            };
+            let msg_x = match self.mwnd.window.name_window_align {
+                1 => base_x,
+                2 => base_x - right as i32,
+                _ => base_x + left as i32,
+            };
+            let (rep_x, rep_y) = self.mwnd.window.name_message_pos_rep;
+            (msg_x + rep_x as i32, base_y + top as i32 + rep_y as i32)
         };
-        let frame_x = match (self.mwnd.window.name_extend_type, self.mwnd.window.name_window_align) {
-            (0, 1) => anchor_x - (width / 2) as i32,
-            (0, 2) => anchor_x - width as i32,
-            _ => anchor_x,
-        };
-        let (rep_x, rep_y) = self.mwnd.window.name_message_pos_rep;
-        (
-            (frame_x, anchor_y, width, height),
-            (msg_x + rep_x as i32, anchor_y + top as i32 + rep_y as i32),
-        )
+        ((frame_x, frame_y, width, height), (msg_x, msg_y))
     }
 
     fn face_rect(&self, w: u32, h: u32) -> UiRect {
@@ -2201,20 +2250,65 @@ impl UiRuntime {
             .glyph_layers
             .iter()
             .any(|runtime| runtime.source_index.is_some());
-        let name_visible = name_has_glyph_sprites
+        let name_visible = mwnd_visible && (!self.mwnd.projection_active || self.mwnd.name.appear);
+        for (sprite_id, image) in [
+            (
+                self.mwnd.name.shadow_sprite,
+                self.mwnd.name.shadow_image,
+            ),
+            (
+                self.mwnd.name.fuchi_sprite,
+                self.mwnd.name.fuchi_image,
+            ),
+            (
+                self.mwnd.name.text_sprite,
+                self.mwnd.name.text_image,
+            ),
+        ] {
+            if let Some(sprite_id) = sprite_id
+                && let Some(s) = layers
+                    .layer_mut(ui_layer)
+                    .and_then(|l| l.sprite_mut(sprite_id))
+            {
+                s.visible = name_visible && !name_has_glyph_sprites && image.is_some();
+                s.image_id = image;
+                s.alpha = anim_alpha;
+            }
+        }
+        for runtime in &self.mwnd.name.glyph_layers {
+            let glyph_visible = runtime.source_index.is_some();
+            for (sprite_id, image) in [
+                (runtime.shadow_sprite, runtime.shadow_image),
+                (runtime.fuchi_sprite, runtime.fuchi_image),
+                (runtime.body_sprite, runtime.body_image),
+            ] {
+                let Some(sprite_id) = sprite_id else {
+                    continue;
+                };
+                if let Some(sprite) = layers
+                    .layer_mut(ui_layer)
+                    .and_then(|layer| layer.sprite_mut(sprite_id))
+                {
+                    sprite.visible = name_visible && glyph_visible && image.is_some();
+                    sprite.image_id = image;
+                    sprite.alpha = anim_alpha;
+                }
+            }
+        }
+        let name_has_content = name_has_glyph_sprites
             || self
                 .mwnd
                 .name
                 .text
                 .as_deref()
                 .is_some_and(|text| !text.is_empty());
-        let name_waku_active = self.mwnd.name.waku_active && name_visible;
+        let name_waku_visible = self.mwnd.name.waku_active && name_visible && name_has_content;
         if let Some(sprite_id) = self.mwnd.name.waku.bg_sprite
             && let Some(s) = layers
                 .layer_mut(ui_layer)
                 .and_then(|l| l.sprite_mut(sprite_id))
         {
-            s.visible = mwnd_visible && name_waku_active && self.mwnd.name.waku.bg_image.is_some();
+            s.visible = name_waku_visible && self.mwnd.name.waku.bg_image.is_some();
             s.image_id = self.mwnd.name.waku.bg_image;
             s.alpha = anim_alpha;
         }
@@ -2232,7 +2326,7 @@ impl UiRuntime {
                 .layer_mut(ui_layer)
                 .and_then(|l| l.sprite_mut(sprite_id))
             {
-                s.visible = mwnd_visible && name_waku_active && image_id.is_some();
+                s.visible = name_waku_visible && image_id.is_some();
                 s.image_id = image_id;
                 const GET_FILTER_COLOR_R: i32 = 84;
                 const GET_FILTER_COLOR_G: i32 = 91;
@@ -2794,6 +2888,11 @@ impl UiRuntime {
         self.mwnd.waku.filter_config_tr = proj.filter_config_tr;
 
         self.mwnd.name.waku_active = proj.name_waku_no.is_some_and(|no| no >= 0);
+        self.mwnd.name.appear = proj.name_appear;
+        if self.mwnd.name.waku_extend_type != proj.name_waku_extend_type {
+            self.mwnd.name.waku_extend_type = proj.name_waku_extend_type;
+            self.mwnd.name.text_dirty = true;
+        }
         let name_bg_file = proj
             .name_bg_file
             .as_deref()
@@ -2806,6 +2905,7 @@ impl UiRuntime {
             self.mwnd.name.tiled_waku_size = proj.name_bg_tile_size;
             self.mwnd.name.waku.bg_image = None;
             self.mwnd.name.waku.bg_size = None;
+            self.mwnd.name.text_dirty = true;
         }
         let name_filter_file = proj
             .name_filter_file
@@ -2943,9 +3043,42 @@ impl UiRuntime {
         name_message_pos_rep: (i64, i64),
         name_message_margin: (i64, i64, i64, i64),
     ) {
-        self.mwnd.window.pos = window_pos.map(|(x, y)| (x as i32, y as i32));
-        self.mwnd.window.size = window_size.map(|(w, h)| (w.max(1) as u32, h.max(1) as u32));
-        self.mwnd.window.message_pos = message_pos.map(|(x, y)| (x as i32, y as i32));
+        let next_pos = window_pos.map(|(x, y)| (x as i32, y as i32));
+        let next_size = window_size.map(|(w, h)| (w.max(1) as u32, h.max(1) as u32));
+        let next_message_pos = message_pos.map(|(x, y)| (x as i32, y as i32));
+        let next_slide_time = slide_time.max(0) as u64;
+        let msg_layout_changed = self.mwnd.window.pos != next_pos
+            || self.mwnd.window.size != next_size
+            || self.mwnd.window.message_pos != next_message_pos
+            || self.mwnd.window.message_margin != message_margin
+            || self.mwnd.window.moji_cnt != window_moji_cnt
+            || self.mwnd.window.moji_size != moji_size
+            || self.mwnd.window.moji_space != moji_space
+            || self.mwnd.window.extend_type != mwnd_extend_type
+            || self.mwnd.window.vertical_writing != vertical_writing
+            || self.mwnd.window.moji_color != moji_color
+            || self.mwnd.window.shadow_color != shadow_color
+            || self.mwnd.window.fuchi_color != fuchi_color
+            || self.mwnd.face.rep_pos != rep_pos
+            || self.mwnd.msg.slide_enabled != slide_enabled
+            || self.mwnd.msg.slide_time_ms != next_slide_time;
+        let name_layout_changed = self.mwnd.window.pos != next_pos
+            || self.mwnd.window.size != next_size
+            || self.mwnd.window.moji_size != moji_size
+            || self.mwnd.window.moji_space != moji_space
+            || self.mwnd.window.moji_color != moji_color
+            || self.mwnd.window.shadow_color != shadow_color
+            || self.mwnd.window.fuchi_color != fuchi_color
+            || self.mwnd.window.name_extend_type != name_extend_type
+            || self.mwnd.window.name_window_align != name_window_align
+            || self.mwnd.window.name_window_pos != name_window_pos
+            || self.mwnd.window.name_window_size != name_window_size
+            || self.mwnd.window.name_message_pos != name_message_pos
+            || self.mwnd.window.name_message_pos_rep != name_message_pos_rep
+            || self.mwnd.window.name_message_margin != name_message_margin;
+        self.mwnd.window.pos = next_pos;
+        self.mwnd.window.size = next_size;
+        self.mwnd.window.message_pos = next_message_pos;
         self.mwnd.window.message_margin = message_margin;
         self.mwnd.window.moji_cnt = window_moji_cnt;
         self.mwnd.window.moji_size = moji_size;
@@ -2964,15 +3097,19 @@ impl UiRuntime {
         self.mwnd.window.name_message_margin = name_message_margin;
         self.mwnd.face.rep_pos = rep_pos;
         self.mwnd.msg.slide_enabled = slide_enabled;
-        self.mwnd.msg.slide_time_ms = slide_time.max(0) as u64;
+        self.mwnd.msg.slide_time_ms = next_slide_time;
         let new_face = face_file.filter(|s| !s.is_empty()).map(str::to_string);
         if self.mwnd.face.file != new_face || self.mwnd.face.no != face_no {
             self.mwnd.face.file = new_face;
             self.mwnd.face.no = face_no;
             self.mwnd.face.image = None;
         }
-        self.mwnd.msg.text_dirty = true;
-        self.mwnd.name.text_dirty = true;
+        if msg_layout_changed {
+            self.mwnd.msg.text_dirty = true;
+        }
+        if name_layout_changed {
+            self.mwnd.name.text_dirty = true;
+        }
     }
 
     pub fn clear_mwnd_window_state(&mut self) {
@@ -3407,6 +3544,17 @@ impl UiRuntime {
                 let (r, g, b, _) = waku.filter_color;
                 waku.solid_filter_image = Some(images.solid_rgba((r, g, b, 255)));
             }
+        }
+        let name_bg_size = self
+            .mwnd
+            .name
+            .waku
+            .bg_image
+            .as_ref()
+            .and_then(|id| images.original_size(*id));
+        if self.mwnd.name.waku.bg_size != name_bg_size {
+            self.mwnd.name.waku.bg_size = name_bg_size;
+            self.mwnd.name.text_dirty = true;
         }
     }
 
@@ -4868,5 +5016,334 @@ impl UiRuntime {
                 }
             }
         }
+    }
+}
+#[cfg(test)]
+mod projection_dirty_tests {
+    use super::*;
+
+    #[test]
+    fn cropped_waku_and_filter_share_intrinsic_geometry_and_animation_origin() {
+        let mut ui = UiRuntime::default();
+        let mut images = crate::image_manager::ImageManager::new(PathBuf::from("."));
+        let mut layers = crate::layer::LayerManager::new();
+        ui.apply_mwnd_projection(&MwndProjectionState {
+            window_pos: Some((0, 640)),
+            window_size: Some((1280, 320)),
+            ..Default::default()
+        });
+        ui.show_message_bg(true);
+        let image = images.insert_image(crate::assets::RgbaImage {
+            width: 1240,
+            height: 240,
+            center_x: -40,
+            center_y: -80,
+            rgba: vec![255; 1240 * 240 * 4],
+        });
+        ui.set_message_bg(image);
+        ui.set_message_filter(Some(image));
+        ui.refresh_waku_images(&mut images, Path::new("."));
+
+        // Repeated layouts, including a surface resize, must not accumulate
+        // the G00 cut offset or stretch the cut to WINDOW_SIZE.
+        for (w, h) in [(1280, 960), (1920, 1080), (1280, 960)] {
+            ui.sync_layout(&mut layers, w, h);
+            let layer = layers.layer(ui.mwnd.layer.unwrap()).unwrap();
+            for id in [ui.mwnd.waku.bg_sprite, ui.mwnd.waku.filter_sprite] {
+                let sprite = layer.sprite(id.unwrap()).unwrap();
+                assert!(matches!(sprite.size_mode, SpriteSizeMode::Intrinsic));
+                assert_eq!((sprite.x, sprite.y), (40, 720));
+                assert_eq!((sprite.pivot_x, sprite.pivot_y), (600.0, 80.0));
+                let mut scaled = sprite.clone();
+                scaled.scale_x = 0.5;
+                scaled.scale_y = 0.5;
+                let quad = crate::render_math::sprite_quad_points(
+                    &scaled, 40.0, 720.0, 1240.0, 240.0, w as f32, h as f32,
+                )
+                .unwrap();
+                assert_eq!((quad[0].x, quad[0].y), (340.0, 760.0));
+                assert_eq!((quad[2].x, quad[2].y), (960.0, 880.0));
+            }
+        }
+
+        // A solid filter uses the window margins and no previous cut offset.
+        ui.set_message_filter(None);
+        ui.mwnd.waku.filter_margin = (4, 5, 6, 7);
+        ui.refresh_waku_images(&mut images, Path::new("."));
+        ui.sync_layout(&mut layers, 1280, 960);
+        let filter = layers
+            .layer(ui.mwnd.layer.unwrap())
+            .unwrap()
+            .sprite(ui.mwnd.waku.filter_sprite.unwrap())
+            .unwrap();
+        assert_eq!((filter.x, filter.y), (4, 645));
+        assert!(matches!(
+            filter.size_mode,
+            SpriteSizeMode::Explicit {
+                width: 1270,
+                height: 308,
+            }
+        ));
+    }
+
+    #[test]
+    fn name_waku_uses_the_name_window_rect_and_filter_margins() {
+        let mut ui = UiRuntime::default();
+        let mut images = crate::image_manager::ImageManager::new(PathBuf::from("."));
+        let mut layers = crate::layer::LayerManager::new();
+        ui.apply_mwnd_projection(&MwndProjectionState {
+            window_pos: Some((0, 640)),
+            window_size: Some((1280, 320)),
+            name_waku_no: Some(0),
+            name_window_pos: (10, -50),
+            name_window_size: (300, 100),
+            name_filter_margin: Some((0, 0, 0, 0)),
+            ..Default::default()
+        });
+        let image = images.insert_image(crate::assets::RgbaImage {
+            width: 300,
+            height: 100,
+            center_x: -10,
+            center_y: -20,
+            rgba: vec![255; 300 * 100 * 4],
+        });
+        ui.mwnd.name.waku.bg_image = Some(image);
+        ui.mwnd.name.waku.filter_image = Some(image);
+        ui.refresh_waku_images(&mut images, Path::new("."));
+        ui.sync_layout(&mut layers, 1280, 960);
+
+        let layer = layers.layer(ui.mwnd.layer.unwrap()).unwrap();
+        let bg = layer.sprite(ui.mwnd.name.waku.bg_sprite.unwrap()).unwrap();
+        assert_eq!((bg.x, bg.y), (20, 610));
+        assert!(matches!(bg.size_mode, SpriteSizeMode::Intrinsic));
+        let filter = layer
+            .sprite(ui.mwnd.name.waku.filter_sprite.unwrap())
+            .unwrap();
+        assert_eq!((filter.x, filter.y), (20, 610));
+
+        // Without a filter texture the solid filter is inset by the record's
+        // FILTER_MARGIN inside the name window rect.
+        ui.mwnd.name.waku.filter_image = None;
+        ui.mwnd.name.waku.solid_filter_image = None;
+        ui.mwnd.name.waku.filter_margin = (4, 5, 6, 7);
+        ui.refresh_waku_images(&mut images, Path::new("."));
+        ui.sync_layout(&mut layers, 1280, 960);
+        let filter = layers
+            .layer(ui.mwnd.layer.unwrap())
+            .unwrap()
+            .sprite(ui.mwnd.name.waku.filter_sprite.unwrap())
+            .unwrap();
+        assert_eq!((filter.x, filter.y), (14, 595));
+        assert!(matches!(
+            filter.size_mode,
+            SpriteSizeMode::Explicit {
+                width: 290,
+                height: 88,
+            }
+        ));
+    }
+
+    #[test]
+    fn centered_name_waku_aligns_using_loaded_waku_texture_width() {
+        let mut ui = UiRuntime::default();
+        let mut images = crate::image_manager::ImageManager::new(PathBuf::from("."));
+        let mut layers = crate::layer::LayerManager::new();
+        let mut projection = MwndProjectionState {
+            window_pos: Some((7, 727)),
+            window_size: Some((1906, 353)),
+            name_waku_no: Some(1),
+            name_extend_type: 0,
+            name_window_align: 1,
+            name_window_pos: (618, 39),
+            name_window_size: (556, 54),
+            name_message_pos: (0, 9),
+            name_filter_margin: Some((0, 0, 0, 0)),
+            ..Default::default()
+        };
+        ui.apply_mwnd_projection(&projection);
+        let short_img = images.insert_image(crate::assets::RgbaImage {
+            width: 276,
+            height: 54,
+            center_x: 0,
+            center_y: 0,
+            rgba: vec![0; 276 * 54 * 4],
+        });
+        ui.mwnd.name.waku.bg_image = Some(short_img);
+        ui.mwnd.name.waku.filter_image = Some(short_img);
+        ui.refresh_waku_images(&mut images, Path::new("."));
+        ui.sync_layout(&mut layers, 1920, 1080);
+
+        let layer = layers.layer(ui.mwnd.layer.unwrap()).unwrap();
+        let bg = layer.sprite(ui.mwnd.name.waku.bg_sprite.unwrap()).unwrap();
+        let filter = layer
+            .sprite(ui.mwnd.name.waku.filter_sprite.unwrap())
+            .unwrap();
+        // base_x = 7 + 618 = 625; 276px waku centered on 625 => left = 625 - 138 = 487.
+        assert_eq!((bg.x, bg.y), (487, 766));
+        assert_eq!((filter.x, filter.y), (487, 766));
+
+        let long_img = images.insert_image(crate::assets::RgbaImage {
+            width: 580,
+            height: 54,
+            center_x: 0,
+            center_y: 0,
+            rgba: vec![0; 580 * 54 * 4],
+        });
+        ui.mwnd.name.waku.bg_image = Some(long_img);
+        ui.mwnd.name.waku.filter_image = Some(long_img);
+        ui.refresh_waku_images(&mut images, Path::new("."));
+        ui.sync_layout(&mut layers, 1920, 1080);
+
+        let layer = layers.layer(ui.mwnd.layer.unwrap()).unwrap();
+        let bg = layer.sprite(ui.mwnd.name.waku.bg_sprite.unwrap()).unwrap();
+        let filter = layer
+            .sprite(ui.mwnd.name.waku.filter_sprite.unwrap())
+            .unwrap();
+        // 580px waku centered on 625 => left = 625 - 290 = 335.
+        assert_eq!((bg.x, bg.y), (335, 766));
+        assert_eq!((filter.x, filter.y), (335, 766));
+
+        projection.name_waku_extend_type = 1;
+        ui.apply_mwnd_projection(&projection);
+        assert_eq!(ui.name_layout(1920, 1080).0, (347, 766, 556, 54));
+    }
+
+    #[test]
+    fn projected_name_window_respects_the_saved_visibility_flag() {
+        let mut ui = UiRuntime::default();
+        let mut images = crate::image_manager::ImageManager::new(PathBuf::from("."));
+        let mut layers = crate::layer::LayerManager::new();
+        let mut projection = MwndProjectionState {
+            open: true,
+            name_waku_no: Some(0),
+            name_text: "Speaker".to_string(),
+            ..Default::default()
+        };
+        let script = ScriptRuntimeState::default();
+        let syscom = SyscomRuntimeState::default();
+        for appear in [false, true] {
+            projection.name_appear = appear;
+            ui.apply_mwnd_projection(&projection);
+            ui.tick_mwnd_only(
+                &mut layers,
+                &mut images,
+                Path::new("."),
+                1280,
+                720,
+                &script,
+                &syscom,
+            );
+            let filter = layers
+                .layer(ui.mwnd.layer.unwrap())
+                .unwrap()
+                .sprite(ui.mwnd.name.waku.filter_sprite.unwrap())
+                .unwrap();
+            assert_eq!(filter.visible, appear);
+        }
+    }
+
+    #[test]
+    fn identical_mwnd_projection_does_not_rasterize_text_again() {
+        let mut ui = UiRuntime::default();
+        let mut projection = MwndProjectionState {
+            window_size: Some((1280, 240)),
+            message_pos: Some((40, 32)),
+            msg_text: "test".to_string(),
+            ..Default::default()
+        };
+
+        ui.apply_mwnd_projection(&projection);
+        ui.mwnd.msg.text_dirty = false;
+        ui.mwnd.name.text_dirty = false;
+
+        ui.apply_mwnd_projection(&projection);
+
+        assert!(!ui.mwnd.msg.text_dirty);
+        assert!(!ui.mwnd.name.text_dirty);
+
+        projection.window_size = Some((1024, 240));
+        ui.apply_mwnd_projection(&projection);
+        assert!(ui.mwnd.msg.text_dirty);
+        assert!(ui.mwnd.name.text_dirty);
+    }
+
+    #[test]
+    fn backlog_text_is_sorted_above_background_and_filter() {
+        let mut ui = UiRuntime::default();
+        let mut images = crate::image_manager::ImageManager::new(PathBuf::from("."));
+        let mut layers = crate::layer::LayerManager::new();
+        ui.set_msg_back_projection(Some(MsgBackUiProjection {
+            window_x: 0,
+            window_y: 0,
+            window_w: 1280,
+            window_h: 720,
+            disp_margin: (0, 0, 0, 0),
+            msg_pos: 100,
+            moji_size: 24,
+            moji_space: Some((0, 10)),
+            order: 10000,
+            // Typical Siglus values: filter 0, frame 10, text 50.
+            filter_layer_rep: 0,
+            waku_layer_rep: 10,
+            moji_layer_rep: 50,
+            waku_file: None,
+            filter_file: None,
+            filter_margin: (0, 0, 0, 0),
+            filter_rgba: (0, 0, 0, 0),
+            filter_config_rgba: (0, 0, 0, 0),
+            text_entries: vec![MsgBackTextProjection {
+                history_index: 0,
+                text: "backlog".to_string(),
+                x: 100,
+                y: 0,
+                width: 400,
+                height: 400,
+                style: TextStyle::default(),
+            }],
+            separators: Vec::new(),
+            koe_buttons: Vec::new(),
+            load_buttons: Vec::new(),
+            close_btn_file: None,
+            close_btn_pos: (0, 0),
+            msg_up_btn_file: None,
+            msg_up_btn_pos: (0, 0),
+            msg_down_btn_file: None,
+            msg_down_btn_pos: (0, 0),
+            slider_file: None,
+            slider_rect: (0, 0, 0, 0),
+            slider_pos: (0, 0),
+            ex_btn_files: [None, None, None, None],
+            ex_btn_pos: [(0, 0); 4],
+        }));
+        ui.sync_msg_back_ui(&mut layers, &mut images, Path::new("."));
+
+        let layer = layers.layer(ui.mwnd.layer.unwrap()).unwrap();
+        let waku_order = layer
+            .sprite(ui.msg_back.waku_sprite.unwrap())
+            .unwrap()
+            .order;
+        let filter_order = layer
+            .sprite(ui.msg_back.filter_sprite.unwrap())
+            .unwrap()
+            .order;
+        let text_order = layer
+            .sprite(
+                ui.msg_back.text_entries[0]
+                    .sprite
+                    .expect("backlog text sprite"),
+            )
+            .unwrap()
+            .order;
+
+        // C_elm_msg_back renders glyphs at (MSGBK.ORDER, MWND.MOJI_LAYER_REP).
+        assert_eq!(text_order, msg_back_packed_sorter_key(10000, 50));
+        assert!(
+            text_order > waku_order,
+            "backlog text must draw over MSGBK.BACK_FILE"
+        );
+        assert!(
+            text_order > filter_order,
+            "backlog text must draw over the filter"
+        );
     }
 }

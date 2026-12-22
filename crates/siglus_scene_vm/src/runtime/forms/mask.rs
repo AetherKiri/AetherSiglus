@@ -18,8 +18,7 @@ fn mask_cnt(ctx: &CommandContext) -> usize {
     ctx.tables
         .gameexe
         .as_ref()
-        .map(|cfg| cfg.indexed_count("MASK"))
-        .unwrap_or(0)
+        .map_or(16, |cfg| cfg.indexed_count_or("MASK", 16))
 }
 
 fn is_array_code(elm_array: i32, code: i32) -> bool {
@@ -84,6 +83,7 @@ fn dispatch_int_event_exact(
             } else {
                 0
             };
+            super::int_event::apply_named_event_start(ev, params);
             ev.set_event(value, total_time, delay_time, speed_type, real_flag);
             (None, MaskPostAction::None)
         }
@@ -237,49 +237,46 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             break 'blk (true, r, action);
         }
 
-        match op {
-            x if x == constants::elm_value::MASK_INIT => {
+        match (op, al_id) {
+            (x, _) if x == constants::elm_value::MASK_INIT => {
                 mask.reinit();
                 break 'blk (true, None, MaskPostAction::None);
             }
-            x if x == constants::elm_value::MASK_CREATE => {
+            (x, _) if x == constants::elm_value::MASK_CREATE => {
                 let name = params.first().and_then(|v| v.as_str()).map(str::to_string);
                 mask.reinit();
                 mask.name = name;
                 break 'blk (true, None, MaskPostAction::None);
             }
-            x if x == constants::elm_value::MASK_X => {
-                if al_id == 0 {
-                    let r = if ret_form != 0 {
-                        Some(Value::Int(mask.x_event.get_total_value() as i64))
-                    } else {
-                        None
-                    };
-                    break 'blk (true, r, MaskPostAction::None);
-                }
-                if al_id == 1 {
-                    let v = params.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                    mask.x_event.set_value(v);
-                    mask.x_event.frame();
-                    break 'blk (true, None, MaskPostAction::None);
-                }
+            (constants::elm_value::MASK_X, 0) => {
+                let r = if ret_form != 0 {
+                    Some(Value::Int(mask.x_event.get_value() as i64))
+                } else {
+                    None
+                };
+                break 'blk (true, r, MaskPostAction::None);
+            }
+            (constants::elm_value::MASK_X, 1) => {
+                let v = params.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                mask.x_event.set_value(v);
+                mask.x_event.frame();
                 break 'blk (true, None, MaskPostAction::None);
             }
-            x if x == constants::elm_value::MASK_Y => {
-                if al_id == 0 {
-                    let r = if ret_form != 0 {
-                        Some(Value::Int(mask.y_event.get_total_value() as i64))
-                    } else {
-                        None
-                    };
-                    break 'blk (true, r, MaskPostAction::None);
-                }
-                if al_id == 1 {
-                    let v = params.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                    mask.y_event.set_value(v);
-                    mask.y_event.frame();
-                    break 'blk (true, None, MaskPostAction::None);
-                }
+            (constants::elm_value::MASK_Y, 0) => {
+                let r = if ret_form != 0 {
+                    Some(Value::Int(mask.y_event.get_value() as i64))
+                } else {
+                    None
+                };
+                break 'blk (true, r, MaskPostAction::None);
+            }
+            (constants::elm_value::MASK_Y, 1) => {
+                let v = params.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                mask.y_event.set_value(v);
+                mask.y_event.frame();
+                break 'blk (true, None, MaskPostAction::None);
+            }
+            (constants::elm_value::MASK_X | constants::elm_value::MASK_Y, _) => {
                 break 'blk (true, None, MaskPostAction::None);
             }
             _ => {

@@ -1,8 +1,14 @@
 //! Scene VM
 
+    #[cfg(test)]
+mod collection_tests;
+mod early_save;
+mod indexed_save;
 mod native_proc;
 #[cfg(test)]
 mod perf_tests;
+mod short_save;
+use crate::original_save::NativeLocalLayout;
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{BTreeMap, HashMap};
@@ -390,6 +396,19 @@ struct FrameActionWork {
     args: Vec<Value>,
     count: i64,
     end_time: i64,
+}
+
+struct SavedSound {
+    bgm_regist_name: String,
+    bgm_volume: u8,
+    bgm_delay_time: i64,
+    bgm_loop_flag: bool,
+    bgm_pause_flag: bool,
+    koe_volume: u8,
+    pcm_volume: u8,
+    pcmch: Vec<runtime::globals::PcmChPersistentState>,
+    se_volume: u8,
+    mov_file_name: String,
 }
 
 impl<'a> SceneVm<'a> {
@@ -9196,8 +9215,10 @@ impl<'a> SceneVm<'a> {
         g.cancel_priority = rd.i32()? as i64;
         g.cancel_se_no = rd.i32()? as i64;
         g.decided_button_no = rd.i32()? as i64;
-        g.result = rd.i32()? as i64;
-        g.result_button_no = rd.i32()? as i64;
+        if !rd.layout.is_indexed() {
+            g.result = rd.i32()? as i64;
+            g.result_button_no = rd.i32()? as i64;
+        }
         g.started = rd.bool()?;
         g.pause_flag = rd.bool()?;
         g.wait_flag = rd.bool()?;
@@ -9210,6 +9231,15 @@ impl<'a> SceneVm<'a> {
         &self,
         w: &mut crate::original_save::OriginalStreamWriter,
         obj: &runtime::globals::ObjectState,
+    ) {
+        self.write_cpp_object_in_stage(w, obj, 1);
+    }
+
+    fn write_cpp_object_in_stage(
+        &self,
+        w: &mut crate::original_save::OriginalStreamWriter,
+        obj: &runtime::globals::ObjectState,
+        stage_idx: i64,
     ) {
         let b = &obj.base;
         let ev = &obj.runtime.prop_events;
@@ -9415,7 +9445,7 @@ impl<'a> SceneVm<'a> {
         });
         obj.gan.write_save(w, obj.gan_file.as_deref());
         w.push_extend_items(&obj.runtime.child_objects, |w, child| {
-            self.write_cpp_object(w, child)
+            self.write_cpp_object_in_stage(w, child, stage_idx)
         });
     }
 
@@ -10209,8 +10239,8 @@ impl<'a> SceneVm<'a> {
         w.push_i32(Self::save_i32(m.time));
         w.push_bool(m.msg_block_started);
         w.push_bool(m.auto_proc_ready);
-        w.push_bool(m.window_appear || m.open);
-        w.push_bool(m.name_appear || !m.name_text.is_empty());
+        w.push_bool(m.open);
+        w.push_bool(m.name_appear);
         w.push_bool(m.clear_ready);
         w.push_i32(Self::save_i32(m.auto_mode_end_moji_cnt));
         w.push_i32(Self::save_i32(m.target_msg_no));
@@ -10368,6 +10398,7 @@ impl<'a> SceneVm<'a> {
         &self,
         w: &mut crate::original_save::OriginalStreamWriter,
         world: &runtime::globals::WorldState,
+        with_orbit: bool,
     ) {
         w.push_i32(world.mode);
         for e in [
@@ -10385,26 +10416,59 @@ impl<'a> SceneVm<'a> {
         }
         w.push_i32(world.camera_view_angle);
         w.push_i32(world.mono);
-        let orbit = &world.camera_eye_xz_eve;
-        for v in [
-            orbit.cur_time,
-            orbit.end_time,
-            orbit.delay_time,
-            orbit.loop_type,
-            orbit.speed_type,
-            world.order,
-            world.layer,
-            world.wipe_copy,
-            world.wipe_erase,
-        ] {
+        if with_orbit {
+            let orbit = &world.camera_eye_xz_eve;
+            w.push_i32(orbit.cur_time);
+            w.push_i32(orbit.end_time);
+            w.push_i32(orbit.delay_time);
+            w.push_i32(orbit.loop_type);
+            w.push_i32(orbit.speed_type);
+        }
+        for v in [world.order, world.layer, world.wipe_copy, world.wipe_erase] {
             w.push_i32(v);
         }
+    }
+
+    fn read_world_orbit(
+        rd: &mut crate::original_save::OriginalStreamReader<'_>,
+    ) -> Result<runtime::globals::WorldRotateEvent> {
+        // S_tnm_camera_event_2 stores timing only. The X and Z events hold the endpoints.
+        Ok(runtime::globals::WorldRotateEvent {
+            cur_time: rd.i32()?,
+            end_time: rd.i32()?,
+            delay_time: rd.i32()?,
+            loop_type: rd.i32()?,
+            speed_type: rd.i32()?,
+            ..Default::default()
+        })
+    }
+
+    fn read_world_list(
+        rd: &mut crate::original_save::OriginalStreamReader<'_>,
+    ) -> Result<Vec<runtime::globals::WorldState>> {
+        // Stage records exist both with the 20-byte XZ event (444 bytes)
+        // and without it (424 bytes), independently of the object layout.
+        let with_orbit = rd.fixed_record_size()? == Some(444);
+        let mut index = 0;
+        rd.fixed_items(|rd| {
+            let world = Self::read_cpp_world(rd, index, with_orbit)?;
+            index += 1;
+            Ok(world)
+        })
     }
 
     fn read_cpp_world(
         rd: &mut crate::original_save::OriginalStreamReader<'_>,
         world_no: i32,
+        with_orbit: bool,
     ) -> Result<runtime::globals::WorldState> {
+        match rd.layout {
+            NativeLocalLayout::ShortElements => return Self::read_short_world(rd, world_no),
+            NativeLocalLayout::Early | NativeLocalLayout::Indexed => {
+                return Self::read_early_world(rd, world_no);
+            }
+            NativeLocalLayout::Legacy | NativeLocalLayout::Current => {}
+        }
         let mut world = runtime::globals::WorldState::new(world_no);
         world.mode = rd.i32()?;
         world.camera_eye_x = Self::read_cpp_int_event_raw(rd)?;
@@ -10418,17 +10482,13 @@ impl<'a> SceneVm<'a> {
         world.camera_up_z = Self::read_cpp_int_event_raw(rd)?;
         world.camera_view_angle = rd.i32()?;
         world.mono = rd.i32()?;
-        if !rd.legacy_object_layout {
-            let orbit = &mut world.camera_eye_xz_eve;
-            orbit.cur_time = rd.i32()?;
-            orbit.end_time = rd.i32()?;
-            orbit.delay_time = rd.i32()?;
-            orbit.loop_type = rd.i32()?;
-            orbit.speed_type = rd.i32()?;
+        if with_orbit {
+            let mut orbit = Self::read_world_orbit(rd)?;
             orbit.start_x = world.camera_eye_x.start_value;
             orbit.start_z = world.camera_eye_z.start_value;
             orbit.end_x = world.camera_eye_x.end_value;
             orbit.end_z = world.camera_eye_z.end_value;
+            world.camera_eye_xz_eve = orbit;
         }
         world.order = rd.i32()?;
         world.layer = rd.i32()?;
@@ -10832,11 +10892,7 @@ impl<'a> SceneVm<'a> {
 
     fn write_cpp_stage(&self, w: &mut crate::original_save::OriginalStreamWriter, stage_idx: i64) {
         let _perf = crate::perf_trace::Span::new("save.stage");
-        let form_id = if self.ctx.ids.form_global_stage != 0 {
-            self.ctx.ids.form_global_stage
-        } else {
-            runtime::forms::codes::FORM_GLOBAL_STAGE
-        };
+        let form_id = crate::runtime::forms::stage::normal_stage_form_id(&self.ctx);
         let st = self.ctx.globals.stage_forms.get(&form_id);
         let empty_groups: Vec<runtime::globals::GroupState> = Vec::new();
         let empty_objects: Vec<runtime::globals::ObjectState> = Vec::new();
@@ -10863,7 +10919,9 @@ impl<'a> SceneVm<'a> {
             .and_then(|s| s.quake_lists.get(&stage_idx))
             .unwrap_or(&empty_quakes);
         w.push_fixed_items(groups, |w, g| self.write_cpp_group(w, g));
-        w.push_fixed_items(objects, |w, obj| self.write_cpp_object(w, obj));
+        w.push_fixed_items(objects, |w, obj| {
+            self.write_cpp_object_in_stage(w, obj, stage_idx)
+        });
         w.push_fixed_items(mwnds, |w, m| self.write_cpp_mwnd(w, m));
         let btn_select = if stage_idx == 1 {
             Some(&self.ctx.globals.selbtn)
@@ -10871,7 +10929,14 @@ impl<'a> SceneVm<'a> {
             st.and_then(|stage| stage.btn_select_states.get(&stage_idx))
         };
         self.write_cpp_btn_select(w, btn_select);
-        w.push_fixed_items(worlds, |w, world| self.write_cpp_world(w, world));
+        // Keep existing saves byte-compatible when there is no orbit to resume.
+        // All records in one fixed array must have the same stride.
+        let with_orbit = worlds
+            .iter()
+            .any(|world| world.camera_eye_xz_eve.is_active());
+        w.push_fixed_items(worlds, |w, world| {
+            self.write_cpp_world(w, world, with_orbit)
+        });
         w.push_fixed_items(effects, |w, e| self.write_cpp_effect(w, e));
         w.push_fixed_items(quakes, |w, q| self.write_cpp_quake(w, q));
     }
@@ -10888,7 +10953,7 @@ impl<'a> SceneVm<'a> {
         // reader and commit the cursor after a complete, exactly-sized parse.
         let mut candidate = rd.clone();
         candidate.legacy_object_layout = false;
-        match Self::read_cpp_stage_layout(&mut candidate, stage_idx) {
+        match self.read_cpp_stage_layout(&mut candidate, stage_idx) {
             Ok(stage) => {
                 *rd = candidate;
                 Ok(stage)
@@ -10896,8 +10961,9 @@ impl<'a> SceneVm<'a> {
             Err(native_error) => {
                 let mut candidate = rd.clone();
                 candidate.legacy_object_layout = true;
-                let stage =
-                    Self::read_cpp_stage_layout(&mut candidate, stage_idx).with_context(|| {
+                let stage = self
+                    .read_cpp_stage_layout(&mut candidate, stage_idx)
+                    .with_context(|| {
                         format!(
                             "native stage parse failed: {native_error:#}; legacy parse also failed"
                         )
@@ -10909,6 +10975,7 @@ impl<'a> SceneVm<'a> {
     }
 
     fn read_cpp_stage_layout(
+        &self,
         rd: &mut crate::original_save::OriginalStreamReader<'_>,
         stage_idx: i64,
     ) -> Result<(
@@ -10919,11 +10986,22 @@ impl<'a> SceneVm<'a> {
         st.initialized_from_gameexe = true;
         st.group_lists
             .insert(stage_idx, rd.fixed_items(|rd| Self::read_cpp_group(rd))?);
-        st.object_lists.insert(
-            stage_idx,
+        let objects = if rd.layout == NativeLocalLayout::Legacy {
+            let mut slot = 0;
+            rd.fixed_items(|rd| {
+                let saved = self.native_object_slot_saved(slot);
+                slot += 1;
+                if saved {
+                    Self::read_cpp_object(rd)
+                } else {
+                    Ok(Default::default())
+                }
+            })
+        } else {
             rd.fixed_items_exact(|rd| Self::read_cpp_object(rd))
-                .with_context(|| format!("stage {stage_idx} object array"))?,
-        );
+        }
+        .with_context(|| format!("stage {stage_idx} object array"))?;
+        st.object_lists.insert(stage_idx, objects);
         st.mwnd_lists.insert(
             stage_idx,
             rd.fixed_items_exact(|rd| Self::read_cpp_mwnd(rd))
@@ -10931,19 +11009,28 @@ impl<'a> SceneVm<'a> {
         );
         let btn_select = Self::read_cpp_btn_select(rd)?;
         st.btn_select_states.insert(stage_idx, btn_select.clone());
-        let mut world_no = 0i32;
-        let worlds = rd.fixed_items_exact(|rd| {
-            let w = Self::read_cpp_world(rd, world_no);
-            world_no += 1;
-            w
-        })
-        .with_context(|| format!("stage {stage_idx} world array"))?;
+        let worlds = Self::read_world_list(rd)?;
         st.world_lists.insert(stage_idx, worlds);
         st.effect_lists
             .insert(stage_idx, rd.fixed_items(|rd| Self::read_cpp_effect(rd))?);
         st.quake_lists
             .insert(stage_idx, rd.fixed_items(|rd| Self::read_cpp_quake(rd))?);
         Ok((st, btn_select))
+    }
+
+    fn read_saved_stage(
+        &mut self,
+        rd: &mut crate::original_save::OriginalStreamReader<'_>,
+        stage_idx: i64,
+    ) -> Result<(
+        runtime::globals::StageFormState,
+        runtime::globals::BtnSelectRuntimeState,
+    )> {
+        let result = match rd.layout {
+            NativeLocalLayout::ShortElements => self.read_short_stage(rd, stage_idx),
+            _ => self.read_cpp_stage(rd, stage_idx),
+        };
+        result.with_context(|| format!("restore stage {stage_idx}"))
     }
 
     fn write_cpp_screen(&self, w: &mut crate::original_save::OriginalStreamWriter) {
@@ -10954,7 +11041,7 @@ impl<'a> SceneVm<'a> {
             .screen_forms
             .get(&form_id)
             .cloned()
-            .unwrap_or_default();
+            .unwrap_or_else(|| runtime::forms::screen::initial_state(&self.ctx));
         w.push_fixed_items(&screen.effect_list, |w, e| self.write_cpp_effect(w, e));
         w.push_i32(screen.shake.shake_no);
         w.push_i32(screen.shake.cur_time);
@@ -11273,6 +11360,12 @@ impl<'a> SceneVm<'a> {
     fn read_cpp_msg_back(
         rd: &mut crate::original_save::OriginalStreamReader<'_>,
     ) -> Result<runtime::globals::MsgBackState> {
+        if rd.layout == NativeLocalLayout::ShortElements {
+            return Self::read_short_msg_back(rd);
+        }
+        if rd.layout.uses_early_records() {
+            return Self::read_early_msg_back(rd);
+        }
         // Newer builds append `save_id_check_flag` to every backlog entry. The
         // flag is a single byte, so a wrong guess desynchronizes the entry list
         // and the reader runs past the end of the stream. Probe the newest
@@ -11283,6 +11376,44 @@ impl<'a> SceneVm<'a> {
             return Ok(state);
         }
         Self::read_cpp_msg_back_entries(rd, false)
+    }
+
+    fn read_cpp_msg_back_with_snapshot_tail(
+        rd: &mut crate::original_save::OriginalStreamReader<'_>,
+    ) -> Result<runtime::globals::MsgBackState> {
+        if rd.layout == NativeLocalLayout::Legacy {
+            // The per-entry save-ID check byte was introduced independently
+            // of the local font fields. Validate the following snapshot tail
+            // instead of assuming all font-less saves omit this byte.
+            for check_flag in [true, false] {
+                let mut probe = rd.clone();
+                if let Ok(state) = Self::read_cpp_msg_back_entries(&mut probe, check_flag)
+                    && Self::probe_local_snapshot_tail(&probe).is_ok()
+                {
+                    *rd = probe;
+                    return Ok(state);
+                }
+            }
+            bail!("unsupported or truncated legacy backlog/snapshot layout");
+        }
+        Self::read_cpp_msg_back(rd)
+    }
+
+    fn probe_local_snapshot_tail(
+        rd: &crate::original_save::OriginalStreamReader<'_>,
+    ) -> Result<()> {
+        let mut probe = rd.clone();
+        let stock_len = probe.count(1)?;
+        probe.skip(stock_len)?;
+        let inner_count = probe.count(4)?;
+        for _ in 0..inner_count {
+            let len = probe.count(1)?;
+            probe.skip(len)?;
+        }
+        let id_count = probe.count(14)?;
+        probe.skip(id_count * 14)?;
+        anyhow::ensure!(probe.remaining().is_empty(), "trailing local snapshot data");
+        Ok(())
     }
 
     fn read_cpp_msg_back_entries(
@@ -11415,9 +11546,15 @@ impl<'a> SceneVm<'a> {
         }
 
         let mut st = runtime::globals::StageFormState::default();
-        let (back, back_btn_select) = self.read_cpp_stage(rd, 0)?;
+        // Early engines saved one global world list before both stages.
+        if rd.layout.uses_early_records() {
+            let worlds = Self::read_world_list(rd)?;
+            st.world_lists.insert(0, worlds.clone());
+            st.world_lists.insert(1, worlds);
+        }
+        let (back, back_btn_select) = self.read_saved_stage(rd, 0)?;
         tail_mark!("stage_back");
-        let (front, front_btn_select) = self.read_cpp_stage(rd, 1)?;
+        let (front, front_btn_select) = self.read_saved_stage(rd, 1)?;
         tail_mark!("stage_front");
         st.initialized_from_gameexe = true;
         st.group_lists.extend(back.group_lists);
@@ -11506,7 +11643,7 @@ impl<'a> SceneVm<'a> {
             call_stack.push(self.scene_base_call());
         }
 
-        let msg_back = Self::read_cpp_msg_back(rd)?;
+        let msg_back = Self::read_cpp_msg_back_with_snapshot_tail(rd)?;
         tail_mark!("msg_back");
         self.ctx
             .globals
@@ -12253,18 +12390,16 @@ impl<'a> SceneVm<'a> {
             .ctx
             .globals
             .counter_lists
-            .values()
-            .next()
-            .cloned()
+            .get(&codes::FORM_GLOBAL_COUNTER)
+            .map(Vec::as_slice)
             .unwrap_or_default();
-        w.push_fixed_items(&counter_list, |w, c| self.write_cpp_counter_param(w, c));
+        w.push_fixed_items(counter_list, |w, c| self.write_cpp_counter_param(w, c));
 
         let frame_action = self
             .ctx
             .globals
             .frame_actions
-            .values()
-            .next()
+            .get(&self.ctx.ids.form_global_frame_action)
             .cloned()
             .unwrap_or_default();
         self.write_cpp_frame_action(&mut w, &frame_action);
@@ -12273,11 +12408,10 @@ impl<'a> SceneVm<'a> {
             .ctx
             .globals
             .frame_action_lists
-            .values()
-            .next()
-            .cloned()
+            .get(&self.ctx.ids.form_global_frame_action_ch)
+            .map(Vec::as_slice)
             .unwrap_or_default();
-        w.push_fixed_items(&frame_action_ch, |w, fa| self.write_cpp_frame_action(w, fa));
+        w.push_fixed_items(frame_action_ch, |w, fa| self.write_cpp_frame_action(w, fa));
 
         // Original C_elm_g00_buf::save writes the file name for each slot.
         w.push_fixed_items(&self.ctx.globals.g00buf_names, |w, name| {
@@ -14161,7 +14295,7 @@ mod user_prop_command_tests {
         out
     }
 
-    fn test_vm() -> SceneVm<'static> {
+    pub(super) fn test_vm() -> SceneVm<'static> {
         let chunk = Box::leak(empty_scene_chunk().into_boxed_slice());
         let stream = SceneStream::new(chunk).expect("empty scene stream");
         SceneVm::new(stream, CommandContext::new(PathBuf::from(".")))
@@ -14486,6 +14620,326 @@ mod user_prop_command_tests {
         assert!(vm.poll_native_proc(&records[2], true).unwrap());
         assert_eq!(vm.pop_int().unwrap(), 0);
     }
+
+    #[test]
+    fn indexed_local_groups_and_objects_keep_record_boundaries() {
+        let mut bytes = vec![0; 152 + 2108];
+        bytes[0..4].copy_from_slice(&7i32.to_le_bytes());
+        bytes[20] = 1; // Group started flag follows five integers.
+        bytes.extend_from_slice(&12345i32.to_le_bytes());
+        let mut rd = crate::original_save::OriginalStreamReader::new(&bytes);
+        rd.layout = NativeLocalLayout::Indexed;
+        let group = SceneVm::read_cpp_group(&mut rd).unwrap();
+        assert_eq!(group.order, 7);
+        assert!(group.started);
+        assert_eq!(rd.remaining().len(), 2108 + 4);
+        let object = SceneVm::read_early_object(&mut rd).unwrap();
+        assert!(!object.used);
+        assert_eq!(rd.i32().unwrap(), 12345);
+        assert!(rd.remaining().is_empty());
+    }
+
+    #[test]
+    fn short_native_weather_and_selection_preserve_record_boundaries() {
+        use crate::original_save::{OriginalStreamReader, OriginalStreamWriter};
+        let mut object = vec![0u8; 1768];
+        object[..4].copy_from_slice(&4i32.to_le_bytes());
+        let mut w = OriginalStreamWriter::new();
+        for (index, value) in [
+            2i32, 7, 0, 3, 4, 5, 600, 700, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let offset = 88 + index * 4;
+            object[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        object[160..164].copy_from_slice(&42i32.to_le_bytes());
+        w.push_raw(&object);
+        w.push_i32(3);
+        for i in 0..26 {
+            w.push_i32(100 + i);
+        }
+        w.push_raw(&[1, 1, 0]);
+        w.push_i32(2);
+        for (kind, text) in [(0, "disabled"), (1, "choose")] {
+            w.push_i32(3);
+            w.push_str("base");
+            w.push_str("filter");
+            w.push_str(text);
+            for value in [kind, 255, 17, 33, 0] {
+                w.push_i32(value);
+            }
+        }
+        w.push_i32(901);
+        let bytes = w.into_inner();
+        let mut rd = OriginalStreamReader::new(&bytes);
+        rd.layout = NativeLocalLayout::ShortElements;
+        let mut obj = SceneVm::read_short_object(&mut rd).unwrap();
+        assert_eq!(obj.thumb_save_no, 42);
+        assert_eq!(obj.weather_param.move_time, 600);
+        assert_eq!(obj.weather_param.zoom_max, 17);
+        obj.restruct_weather_work(1280, 720);
+        assert_eq!(obj.weather_work.sub.len(), 7);
+        let selection = SceneVm::read_short_btn_select(&mut rd).unwrap();
+        assert!(selection.started && selection.appear_flag);
+        assert_eq!(selection.cursor, 1);
+        assert_eq!(selection.choices[1].text, "choose");
+        assert_eq!(selection.choices[1].pos, (117, 134));
+        let param = selection.saved_cur_param.unwrap();
+        assert_eq!((param[19], param[20], param[27]), (-1, 119, 0));
+        assert_eq!(rd.i32().unwrap(), 901);
+        assert!(rd.remaining().is_empty());
+        let mut truncated = OriginalStreamReader::new(&bytes[1768..bytes.len() - 5]);
+        truncated.layout = NativeLocalLayout::ShortElements;
+        assert!(SceneVm::read_short_btn_select(&mut truncated).is_err());
+    }
+
+    #[test]
+    fn short_native_nested_returns_keep_the_saved_result_types() {
+        let mut vm = test_vm();
+        let mut root = vm.scene_base_call();
+        root.return_scene_name = Some("caller".into());
+        root.return_line_no = 51;
+        let mut gosub = vm.scene_base_call();
+        gosub.ret_form = vm.cfg.fm_int;
+        gosub.return_scene_name = Some("caller".into());
+        gosub.return_line_no = 237;
+        let mut farcall = vm.scene_base_call();
+        farcall.ret_form = vm.cfg.fm_str;
+        let mut frames = vec![root, gosub, farcall];
+        vm.normalize_short_call_returns(&mut frames);
+        assert_eq!(frames[0].return_line_no, 51);
+        assert_eq!(frames[1].return_line_no, 237);
+        let saved_calls = frames[..2].to_vec();
+        vm.call_stack = frames;
+        vm.scene_stack.push(SceneExecFrame {
+            stream: vm.stream.clone(),
+            user_cmd_names: vm.user_cmd_names.clone(),
+            call_cmd_names: vm.call_cmd_names.clone(),
+            int_stack: Vec::new(),
+            str_stack: Vec::new(),
+            element_points: Vec::new(),
+            call_stack: saved_calls,
+            gosub_return_stack: Vec::new(),
+            user_props: BTreeMap::new(),
+            current_scene_no: None,
+            current_scene_name: Some("caller".into()),
+            current_line_no: 237,
+            ret_form: vm.cfg.fm_str,
+            excall_proc: false,
+            frame_hook_proc: false,
+        });
+        assert!(
+            vm.return_from_scene(vec![Value::Str("result".into())])
+                .unwrap()
+        );
+        assert_eq!(vm.pop_str().unwrap(), "result");
+        vm.exec_return(Vec::new()).unwrap();
+        // The next POP after the outer GOSUB needs its default integer result.
+        assert_eq!(vm.pop_int().unwrap(), 0);
+        assert_eq!(vm.call_stack.len(), 1);
+        assert!(vm.int_stack.is_empty() && vm.str_stack.is_empty());
+    }
+
+    #[test]
+    fn short_native_backlog_has_one_speaker_name() {
+        use crate::original_save::{OriginalStreamReader, OriginalStreamWriter};
+        let mut w = OriginalStreamWriter::new();
+        w.push_i32(1);
+        w.push_bool(false);
+        w.push_str("saved dialogue");
+        w.push_str("speaker");
+        w.push_i32(12);
+        w.push_i32(34);
+        w.push_extend_i32_list(&[123]);
+        w.push_extend_i32_list(&[4]);
+        w.push_i32(0);
+        w.push_str("debug dialogue");
+        w.push_i32(30);
+        w.push_i32(3301);
+        for value in [0, 0, 1] {
+            w.push_i32(value);
+        }
+        w.push_bool(true);
+        let bytes = w.into_inner();
+        let mut rd = OriginalStreamReader::new(&bytes);
+        rd.layout = NativeLocalLayout::ShortElements;
+        let backlog = SceneVm::read_cpp_msg_back(&mut rd).unwrap();
+        let entry = &backlog.history[0];
+        assert_eq!(entry.msg_str, "saved dialogue");
+        assert_eq!(entry.original_name, "speaker");
+        assert_eq!(entry.disp_name, "speaker");
+        assert_eq!((entry.pct_pos_x, entry.pct_pos_y), (12, 34));
+        assert_eq!(entry.koe_no_list, vec![123]);
+        assert_eq!(entry.debug_msg, "debug dialogue");
+        assert_eq!((entry.scn_no, entry.line_no), (30, 3301));
+        assert!(backlog.new_msg_flag);
+        assert_eq!(backlog.history_insert_pos, 1);
+        assert!(rd.remaining().is_empty());
+        let mut truncated = OriginalStreamReader::new(&bytes[..bytes.len() - 1]);
+        truncated.layout = NativeLocalLayout::ShortElements;
+        assert!(SceneVm::read_cpp_msg_back(&mut truncated).is_err());
+    }
+
+    #[test]
+    fn short_native_probe_and_settings_have_their_own_layout() {
+        use crate::original_save::{OriginalStreamReader, OriginalStreamWriter};
+        let mut vm = test_vm();
+        let buttons = vm.mwnd_waku_btn_count();
+        let mut w = OriginalStreamWriter::new();
+        for value in [0, 20, 30] {
+            w.push_i32(value);
+        }
+        w.push_padding(82); // Empty proc: 64-byte element and two bools.
+        w.push_i32(0); // Proc stack.
+        w.push_padding(3 * 64);
+        let settings_offset = w.position();
+        for value in [123, 4, 0, 77] {
+            w.push_i32(value);
+        }
+        w.push_str("test title");
+        w.push_padding(283 + buttons);
+        let settings_end = w.position();
+        w.push_padding(12 + 12 + 76); // Stacks, clocks, and syscom.
+        for _ in 0..6 {
+            w.push_fixed_i32_list(&[1, 2], 2);
+        }
+        let mut bytes = w.into_inner();
+        assert_eq!(
+            vm.detect_indexed_local_layout(&bytes),
+            Some(NativeLocalLayout::ShortElements)
+        );
+        let mut rd = OriginalStreamReader::new(&bytes);
+        rd.layout = NativeLocalLayout::ShortElements;
+        rd.skip(settings_offset).unwrap();
+        vm.read_short_local_settings(&mut rd).unwrap();
+        assert_eq!(rd.remaining().len(), bytes.len() - settings_end);
+        assert_eq!(vm.ctx.globals.script.cur_koe_no, 123);
+        assert_eq!(vm.ctx.globals.script.cur_chr_no, 4);
+        assert_eq!(vm.ctx.globals.syscom.current_save_scene_title, "test title");
+        assert_eq!(vm.ctx.globals.script.auto_mode_min_wait, -1);
+        bytes.pop();
+        assert_eq!(vm.detect_indexed_local_layout(&bytes), None);
+    }
+
+    #[test]
+    fn native_object_save_flags_follow_ini_order_and_ranges() {
+        let mut vm = test_vm();
+        vm.ctx.tables.gameexe = Some(siglus_assets::gameexe::GameexeConfig::from_text(
+            "#OBJECT.000-255.SAVE = 1\n#OBJECT.250-255.SAVE = 0\n#OBJECT.252.SAVE = 1\n#OBJECT.252.USE = 0\n#OBJECT.254.SAVE = 1\n",
+        ));
+        assert!(vm.native_object_slot_saved(249));
+        assert!(!vm.native_object_slot_saved(250));
+        assert!(!vm.native_object_slot_saved(252));
+        assert!(vm.native_object_slot_saved(254));
+        assert!(!vm.native_object_slot_saved(255));
+    }
+
+    #[test]
+    fn legacy_object_slots_follow_ini_filters_while_current_saves_keep_all_slots() {
+        use crate::original_save::{OriginalStreamReader, OriginalStreamWriter};
+        let mut vm = test_vm();
+        vm.ctx.tables.gameexe = Some(siglus_assets::gameexe::GameexeConfig::from_text(
+            "#OBJECT.001.USE = 0\n#OBJECT.002.SAVE = 0\n",
+        ));
+        for legacy in [true, false] {
+            let mut w = OriginalStreamWriter::new();
+            w.push_empty_fixed_array(); // groups
+            w.push_fixed_items(&[0, 1, 2, 3], |w, &slot| {
+                if legacy && !vm.native_object_slot_saved(slot) {
+                    return;
+                }
+                let obj = runtime::globals::ObjectState {
+                    object_type: 1,
+                    file_name: Some(format!("slot-{slot}")),
+                    ..Default::default()
+                };
+                let mut object_writer = OriginalStreamWriter::new();
+                vm.write_cpp_object(&mut object_writer, &obj);
+                // aetherkiri-overlay's GanState::write_save already emits the
+                // 19-byte GAN work block on every save object.
+                w.push_raw(&object_writer.into_inner());
+            });
+            w.push_empty_fixed_array(); // message windows
+            vm.write_cpp_btn_select(&mut w, None);
+            for _ in 0..3 {
+                w.push_empty_fixed_array();
+            } // worlds, effects, quakes
+            w.push_i32(0x12345678);
+            let bytes = w.into_inner();
+            let mut rd = OriginalStreamReader::new(&bytes);
+            rd.layout = if legacy {
+                NativeLocalLayout::Legacy
+            } else {
+                NativeLocalLayout::Current
+            };
+            let (stage, _) = vm.read_cpp_stage(&mut rd, 0).unwrap();
+            let slots = &stage.object_lists[&0];
+            assert_eq!(slots.len(), 4);
+            for (slot, obj) in slots.iter().enumerate() {
+                if legacy && (slot == 1 || slot == 2) {
+                    assert!(obj.file_name.is_none());
+                } else {
+                    assert_eq!(
+                        obj.file_name.as_deref(),
+                        Some(format!("slot-{slot}").as_str())
+                    );
+                }
+            }
+            assert_eq!(rd.i32().unwrap(), 0x12345678);
+            assert!(rd.remaining().is_empty());
+        }
+    }
+
+    #[test]
+    fn legacy_backlog_detects_save_id_check_bytes_independently_of_font_fields() {
+        use crate::original_save::{OriginalStreamReader, OriginalStreamWriter};
+        for check_flag in [true, false] {
+            let mut w = OriginalStreamWriter::new();
+            w.push_i32(2);
+            for index in 0..2 {
+                w.push_bool(false);
+                w.push_str("saved message");
+                w.push_str("speaker");
+                w.push_str("display name");
+                w.push_i32(0);
+                w.push_i32(0);
+                w.push_extend_i32_list(&[10 + index]);
+                w.push_extend_i32_list(&[2]);
+                w.push_i32(-1);
+                w.push_str("debug text");
+                w.push_i32(4);
+                w.push_i32(100 + index as i32);
+                w.push_tid_zero();
+                if check_flag {
+                    w.push_bool(true);
+                }
+            }
+            for value in [0, 1, 1, 0] {
+                w.push_i32(value);
+            }
+            let expected_remaining_start = w.position();
+            w.push_len_bytes(&[1, 2, 3]);
+            w.push_i32(1);
+            w.push_len_bytes(&[4, 5]);
+            w.push_i32(1);
+            w.push_tid_zero();
+            let bytes = w.into_inner();
+            let mut rd = OriginalStreamReader::new(&bytes);
+            rd.layout = NativeLocalLayout::Legacy;
+            let state = SceneVm::read_cpp_msg_back_with_snapshot_tail(&mut rd).unwrap();
+            assert_eq!(state.history_cnt, 2);
+            assert_eq!(state.history[1].line_no, 101);
+            assert_eq!(state.history[1].save_id_check_flag, check_flag);
+            assert_eq!(rd.remaining(), &bytes[expected_remaining_start..]);
+            let mut truncated = OriginalStreamReader::new(&bytes[..bytes.len() - 1]);
+            truncated.layout = NativeLocalLayout::Legacy;
+            assert!(SceneVm::read_cpp_msg_back_with_snapshot_tail(&mut truncated).is_err());
+        }
+    }
+
+
 
     #[test]
     fn native_time_wait_requires_down_up_and_returns_cancel_without_consuming_other_values() {
@@ -14942,11 +15396,11 @@ mod user_prop_command_tests {
         world.camera_eye_xz_eve.speed_type = 1;
         world.order = 99;
         let mut w = OriginalStreamWriter::new();
-        vm.write_cpp_world(&mut w, &world);
+        vm.write_cpp_world(&mut w, &world, true);
         let data = w.into_inner();
         assert_eq!(data.len(), 444);
         let mut rd = OriginalStreamReader::new(&data);
-        let restored = SceneVm::read_cpp_world(&mut rd, 2).unwrap();
+        let restored = SceneVm::read_cpp_world(&mut rd, 2, true).unwrap();
         let orbit = restored.camera_eye_xz_eve;
         assert_eq!(
             (
@@ -14978,7 +15432,7 @@ mod user_prop_command_tests {
         // 24 parameter ints precede the weather POD (21 ints + bool).
         object.drain(24 * 4 + 85..24 * 4 + 88);
         let mut world_writer = OriginalStreamWriter::new();
-        vm.write_cpp_world(&mut world_writer, &runtime::globals::WorldState::new(0));
+        vm.write_cpp_world(&mut world_writer, &runtime::globals::WorldState::new(0), true);
         let mut world = world_writer.into_inner();
         world.drain(408..428);
         let mut w = OriginalStreamWriter::new();
@@ -15551,6 +16005,81 @@ mod call_frame_save_metadata_tests {
             vec![(42, 10)]
         );
         assert!(canonical_farcall_return_pcs(&code, 10, 20, 5, |_| false).is_empty());
+    }
+
+    #[test]
+    fn cpp_object_round_trip_preserves_button_group_no() {
+        use crate::original_save::{OriginalStreamReader, OriginalStreamWriter};
+        let chunk = Box::leak(scene_chunk(&[]).into_boxed_slice());
+        let stream = SceneStream::new(chunk).expect("empty scene stream");
+        let vm = SceneVm::new(stream, CommandContext::new(PathBuf::from(".")));
+
+        let mut obj = runtime::globals::ObjectState::default();
+        obj.used = true;
+        obj.object_type = 2;
+        obj.file_name = Some("__sys_map_cbtn02".to_string());
+        obj.button.enabled = true;
+        obj.button.button_no = 2;
+        obj.button.group_no = 0;
+        obj.button.action_no = 1;
+
+        let mut writer = OriginalStreamWriter::new();
+        vm.write_cpp_object_in_stage(&mut writer, &obj, 1);
+        let bytes = writer.into_inner();
+        let mut reader = OriginalStreamReader::new(&bytes);
+        let restored = SceneVm::read_cpp_object(&mut reader).expect("restored object");
+        assert!(restored.button.enabled);
+        assert_eq!(restored.button.button_no, 2);
+        assert_eq!(restored.button.group_no, 0);
+        assert_eq!(restored.button.group_idx(), Some(0));
+
+        use runtime::forms::codes::{ELM_ARRAY, ELM_UP, FORM_GLOBAL_STAGE, STAGE_ELM_OBJBTNGROUP};
+        for group_element in [
+            vec![
+                FORM_GLOBAL_STAGE as i32,
+                ELM_ARRAY,
+                0,
+                STAGE_ELM_OBJBTNGROUP,
+                ELM_ARRAY,
+                3,
+            ],
+            vec![ELM_UP, ELM_UP, STAGE_ELM_OBJBTNGROUP, ELM_ARRAY, 3],
+        ] {
+            obj.button.set_group_element(group_element.clone());
+            let mut writer = OriginalStreamWriter::new();
+            vm.write_cpp_object_in_stage(&mut writer, &obj, 1);
+            let bytes = writer.into_inner();
+            let restored = SceneVm::read_cpp_object(&mut OriginalStreamReader::new(&bytes))
+                .expect("restored object");
+            assert_eq!(restored.button.group_idx(), Some(3));
+            assert_eq!(restored.button.group_element, group_element);
+        }
+    }
+
+    #[test]
+    fn closed_mwnd_does_not_reopen_after_save_load_round_trip() {
+        use crate::original_save::{OriginalStreamReader, OriginalStreamWriter};
+        let chunk = Box::leak(scene_chunk(&[]).into_boxed_slice());
+        let stream = SceneStream::new(chunk).expect("empty scene stream");
+        let vm = SceneVm::new(stream, CommandContext::new(PathBuf::from(".")));
+
+        let mut mwnd = runtime::globals::MwndState::default();
+        // Simulate a window that was previously loaded as open (window_appear=true)
+        // and later closed (open=false).
+        mwnd.window_appear = true;
+        mwnd.open = false;
+        mwnd.name_text = "Hidden speaker".to_string();
+        mwnd.name_appear = false;
+
+        let mut writer = OriginalStreamWriter::new();
+        vm.write_cpp_mwnd(&mut writer, &mwnd);
+        let bytes = writer.into_inner();
+        let mut reader = OriginalStreamReader::new(&bytes);
+        let restored = SceneVm::read_cpp_mwnd(&mut reader).expect("restored mwnd");
+        assert!(!restored.open);
+        assert!(!restored.window_appear);
+        assert_eq!(restored.name_text, "Hidden speaker");
+        assert!(!restored.name_appear);
     }
 }
 

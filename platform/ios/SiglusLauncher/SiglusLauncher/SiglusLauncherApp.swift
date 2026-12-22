@@ -4,6 +4,11 @@ import SwiftUI
 struct SiglusLauncherApp: App {
     @StateObject private var library = GameLibrary()
 
+    init() {
+        AchievementNotifications.install()
+        registerSystemFontsForGames()
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()

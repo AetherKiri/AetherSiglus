@@ -26,6 +26,7 @@ aether-audio = ["dep:aether_pcm"]
 desktop-player = ["dep:bytemuck", "dep:clap", "dep:pollster", "dep:wgpu", "dep:winit"]
 
 [target.'cfg(not(target_os = "horizon"))'.dependencies]
+cpal = "0.15"
 kira.workspace = true
 bytemuck = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }

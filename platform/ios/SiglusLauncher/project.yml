@@ -31,6 +31,7 @@ targets:
 
     sources:
       - path: SiglusLauncher
+      - path: ../../apple/AchievementNotifications.swift
       - path: Headers
 
     resources:
@@ -43,6 +44,7 @@ targets:
         # Expose Documents to the Files app.
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        UILaunchStoryboardName: LaunchScreen
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
