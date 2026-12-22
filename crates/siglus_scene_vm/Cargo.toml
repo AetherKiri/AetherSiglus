@@ -10,6 +10,8 @@ license.workspace = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
+default = ["gamepad"]
+gamepad = ["dep:gilrs"]
 nfs = ["dep:game-network", "game-network/nfs", "siglus_assets/nfs"]
 smb = ["dep:game-network", "game-network/smb", "siglus_assets/smb"]
 
@@ -58,7 +60,7 @@ path = "src/bin/mesh_asset_tool.rs"
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 serde_json = "1"
-gilrs = "0.11.2"
+gilrs = { version = "0.11.2", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [

@@ -1,4 +1,6 @@
 //! Desktop event source. A blocking reader wakes even a sleeping winit loop.
+#[cfg(feature = "gamepad")]
+mod imp {
 use gilrs::{Axis, Button, EventType};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
@@ -158,4 +160,31 @@ mod tests {
             [(0, false)]
         );
     }
+}
+}
+
+#[cfg(feature = "gamepad")]
+pub(crate) use imp::PollingPads;
+#[cfg(feature = "gamepad")]
+pub use imp::listen;
+
+#[cfg(not(feature = "gamepad"))]
+#[derive(Default)]
+pub(crate) struct PollingPads;
+
+#[cfg(not(feature = "gamepad"))]
+impl PollingPads {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
+    pub(crate) fn poll(&mut self, _host: &mut crate::host::SiglusHost, _active: bool) {}
+}
+
+#[cfg(not(feature = "gamepad"))]
+pub fn listen(
+    _proxy: winit::event_loop::EventLoopProxy<()>,
+) -> std::sync::mpsc::Receiver<(usize, bool)> {
+    let (_tx, rx) = std::sync::mpsc::channel();
+    rx
 }
