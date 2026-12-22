@@ -19,14 +19,16 @@ image.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 chrono = { workspace = true, features = ["wasmbind"] }
-cpal = { version = "0.15", features = ["wasm-bindgen"] }
+cpal = { version = "0.15", features = ["wasm-bindgen"], optional = true }
 
 [features]
+default = ["cpal-output"]
+cpal-output = ["dep:cpal"]
 aether-audio = ["dep:aether_pcm"]
-desktop-player = ["dep:bytemuck", "dep:clap", "dep:pollster", "dep:wgpu", "dep:winit"]
+desktop-player = ["cpal-output", "dep:bytemuck", "dep:clap", "dep:pollster", "dep:wgpu", "dep:winit"]
 
 [target.'cfg(not(target_os = "horizon"))'.dependencies]
-cpal = "0.15"
+cpal = { version = "0.15", optional = true }
 kira.workspace = true
 bytemuck = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }

@@ -381,7 +381,7 @@ pub struct CommandContext {
     #[cfg(target_os = "windows")]
     pub(crate) achievement_icon: achievement::Icon,
     #[cfg(target_os = "windows")]
-    pub desktop_window: Option<&'static dyn winit::window::Window>,
+    pub desktop_window: Option<&'static winit::window::Window>,
 
     /// Runtime numeric constants (form/element/op codes).
     pub ids: constants::RuntimeConstants,

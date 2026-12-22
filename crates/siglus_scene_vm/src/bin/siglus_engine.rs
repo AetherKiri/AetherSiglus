@@ -1797,6 +1797,13 @@ impl App {
                     Ok(true)
                 }
             }
+            SyscomPendingProcKind::OpenConfigDialog => {
+                let Some(vm) = self.vm.as_mut() else {
+                    return Ok(false);
+                };
+                syscom::open_fallback_dialog(&mut vm.ctx, proc.kind);
+                Ok(true)
+            }
             SyscomPendingProcKind::OpenConfig => {
                 let opened = {
                     let Some(vm) = self.vm.as_mut() else {
@@ -3516,7 +3523,9 @@ impl ApplicationHandler for App {
                 {
                     let pos =
                         Self::game_point_to_surface(point, window.inner_size(), self.game_size);
-                    if let Err(err) = window.set_cursor_position(pos.into()) {
+                    if let Err(err) =
+                        window.set_cursor_position(winit::dpi::Position::Physical(pos))
+                    {
                         log::debug!("Host cursor positioning unavailable: {err}");
                     }
                 }

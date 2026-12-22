@@ -165,7 +165,7 @@ mod win {
     }
 
     impl Icon {
-        pub(super) fn show(&mut self, window: &dyn winit::window::Window, title: &str, body: &str) {
+        pub(super) fn show(&mut self, window: &winit::window::Window, title: &str, body: &str) {
             let Ok(handle) = window.window_handle() else {
                 return;
             };
