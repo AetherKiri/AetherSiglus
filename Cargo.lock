@@ -5216,6 +5216,7 @@ dependencies = [
  "siglus_assets",
  "siglus_key_recovery",
  "siglus_omv_decoder",
+ "symphonia",
  "ttf-parser",
  "unicode-normalization",
  "unicode-segmentation",

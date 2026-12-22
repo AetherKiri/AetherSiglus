@@ -1564,6 +1564,9 @@ impl SiglusHost {
             }
             break;
         }
+        self.vm.ctx.globals.syscom.msg_back_input_suspended =
+            self.vm.ctx.globals.syscom.msg_back_open
+                && self.flow.top().is_some_and(|p| p.ty != ProcType::MsgBack);
         Ok(())
     }
 

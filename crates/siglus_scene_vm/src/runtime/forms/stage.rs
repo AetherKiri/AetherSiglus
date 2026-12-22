@@ -10377,6 +10377,9 @@ fn dispatch_object_op(
     let real_query =
         ctx.ids.obj_get_button_real_state != 0 && op == ctx.ids.obj_get_button_real_state;
     if hit_query || real_query {
+        if real_query {
+            ctx.refresh_syscom_button_availability();
+        }
         let state = if obj.button.action_no as usize >= ctx.tables.button_action_templates.len() {
             TNM_BTN_STATE_NORMAL
         } else if hit_query {
@@ -14330,6 +14333,7 @@ fn clear_mwnd_message_block_now(ctx: &mut CommandContext, stage_idx: i64, m: &mu
     m.key_icon_pos = None;
     ctx.ui.clear_message();
     ctx.ui.clear_name();
+    ctx.globals.syscom.current_save_full_message.clear();
     m.multi_msg = false;
     ctx.globals.script.multi_msg_mode = false;
     m.text_dirty = false;
@@ -14419,14 +14423,20 @@ mod message_block_savepoint_tests {
     #[test]
     fn enabled_auto_savepoint_replaces_the_previous_snapshot() {
         let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.globals.syscom.current_save_full_message = "previous line".into();
         ctx.local_save_snapshot = Some(LocalSaveSnapshot {
             local_stream: vec![1, 2, 3],
+            save_full_msg: "previous line".into(),
             ..LocalSaveSnapshot::default()
         });
-        let mut mwnd = MwndState::default();
+        let mut mwnd = MwndState {
+            clear_ready: true,
+            ..Default::default()
+        };
 
         start_mwnd_msg_block_if_needed(&mut ctx, 0, &mut mwnd);
 
+        assert!(ctx.globals.syscom.current_save_full_message.is_empty());
         assert!(ctx.local_save_snapshot.is_none());
         assert!(ctx.pending_auto_savepoint);
     }

@@ -247,6 +247,238 @@ struct BgmPlayerSlot {
     ready_only: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod looping_ogg_decoder {
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    use kira::Frame;
+    use kira::sound::FromFileError;
+    use kira::sound::streaming::Decoder as KiraDecoder;
+    use symphonia::core::audio::{AudioBufferRef, Signal};
+    use symphonia::core::codecs::{
+        CODEC_TYPE_NULL, Decoder as SymphoniaCodecDecoder, DecoderOptions,
+    };
+    use symphonia::core::errors::Error as SymphoniaError;
+    use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    // Kira 0.9.6's built-in SymphoniaDecoder does not reset the codec on seek,
+    // and DecodeScheduler assumes every decoded packet advances the stream by
+    // exactly `frames.len()`. Vorbis priming packets return 0 frames after a
+    // seek, leaving DecodeScheduler behind the true timestamp so EOF arrives
+    // before `end_sample` and triggers UnexpectedEof instead of looping.
+    pub(super) struct LoopingOggDecoder {
+        format_reader: Box<dyn FormatReader>,
+        decoder: Box<dyn SymphoniaCodecDecoder>,
+        track_id: u32,
+        sample_rate: u32,
+        num_frames: usize,
+        next_ts: u64,
+        pending: Option<Vec<Frame>>,
+        eof: bool,
+    }
+
+    impl LoopingOggDecoder {
+        pub(super) fn new(source: Arc<[u8]>, num_frames_hint: u64) -> Result<Self, FromFileError> {
+            let mss = MediaSourceStream::new(Box::new(Cursor::new(source)), Default::default());
+            let mut hint = Hint::new();
+            hint.with_extension("ogg");
+            let format_reader = symphonia::default::get_probe()
+                .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())?
+                .format;
+            let track = format_reader
+                .tracks()
+                .iter()
+                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+                .ok_or(FromFileError::NoDefaultTrack)?;
+            let sample_rate = track
+                .codec_params
+                .sample_rate
+                .ok_or(FromFileError::UnknownSampleRate)?;
+            let num_frames = track
+                .codec_params
+                .n_frames
+                .unwrap_or(num_frames_hint)
+                .max(num_frames_hint) as usize;
+            let track_id = track.id;
+            let decoder = symphonia::default::get_codecs()
+                .make(&track.codec_params, &DecoderOptions::default())?;
+            Ok(Self {
+                format_reader,
+                decoder,
+                track_id,
+                sample_rate,
+                num_frames,
+                next_ts: 0,
+                pending: None,
+                eof: false,
+            })
+        }
+
+        fn push_silence_frames(&self, count: usize) -> Vec<Frame> {
+            vec![Frame::ZERO; count]
+        }
+
+        fn decode_buffer_to_frames(buffer: &AudioBufferRef<'_>) -> Vec<Frame> {
+            let frames = buffer.frames();
+            let channels = buffer.spec().channels.count();
+            let mut out = Vec::with_capacity(frames);
+            match buffer {
+                AudioBufferRef::F32(buf) => {
+                    let left = buf.chan(0);
+                    let right = if channels >= 2 { buf.chan(1) } else { left };
+                    for i in 0..frames {
+                        out.push(Frame::new(left[i], right[i]));
+                    }
+                }
+                AudioBufferRef::S16(buf) => {
+                    let left = buf.chan(0);
+                    let right = if channels >= 2 { buf.chan(1) } else { left };
+                    for i in 0..frames {
+                        out.push(Frame::new(left[i] as f32 / 32768.0, right[i] as f32 / 32768.0));
+                    }
+                }
+                AudioBufferRef::S32(buf) => {
+                    let left = buf.chan(0);
+                    let right = if channels >= 2 { buf.chan(1) } else { left };
+                    for i in 0..frames {
+                        out.push(Frame::new(
+                            left[i] as f32 / 2147483648.0,
+                            right[i] as f32 / 2147483648.0,
+                        ));
+                    }
+                }
+                other => {
+                    let mut converted = symphonia::core::audio::AudioBuffer::<f32>::new(
+                        frames as u64,
+                        *other.spec(),
+                    );
+                    other.convert(&mut converted);
+                    let left = converted.chan(0);
+                    let right = if channels >= 2 { converted.chan(1) } else { left };
+                    for i in 0..frames {
+                        out.push(Frame::new(left[i], right[i]));
+                    }
+                }
+            }
+            out
+        }
+
+        fn is_eof(err: &SymphoniaError) -> bool {
+            matches!(err, SymphoniaError::IoError(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+        }
+    }
+
+    impl KiraDecoder for LoopingOggDecoder {
+        type Error = FromFileError;
+
+        fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+
+        fn num_frames(&self) -> usize {
+            self.num_frames
+        }
+
+        fn decode(&mut self) -> Result<Vec<Frame>, Self::Error> {
+            if let Some(frames) = self.pending.take() {
+                self.next_ts = self.next_ts.saturating_add(frames.len() as u64);
+                return Ok(frames);
+            }
+            if self.eof {
+                let remaining = (self.num_frames as u64).saturating_sub(self.next_ts);
+                let chunk = remaining.clamp(1, 1024) as usize;
+                self.next_ts = self.next_ts.saturating_add(chunk as u64);
+                return Ok(self.push_silence_frames(chunk));
+            }
+            loop {
+                let packet = match self.format_reader.next_packet() {
+                    Ok(pkt) => pkt,
+                    Err(err) if Self::is_eof(&err) => {
+                        self.eof = true;
+                        let remaining = (self.num_frames as u64).saturating_sub(self.next_ts);
+                        let chunk = remaining.clamp(1, 1024) as usize;
+                        self.next_ts = self.next_ts.saturating_add(chunk as u64);
+                        return Ok(self.push_silence_frames(chunk));
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                if packet.track_id() != self.track_id {
+                    continue;
+                }
+                let pkt_ts = packet.ts();
+                let buffer = self.decoder.decode(&packet)?;
+                let mut frames = Self::decode_buffer_to_frames(&buffer);
+                if frames.is_empty() {
+                    continue;
+                }
+                if pkt_ts > self.next_ts {
+                    let gap = (pkt_ts - self.next_ts).min(48_000) as usize;
+                    let mut padded = Vec::with_capacity(gap + frames.len());
+                    padded.resize(gap, Frame::ZERO);
+                    padded.append(&mut frames);
+                    frames = padded;
+                }
+                self.next_ts = self.next_ts.saturating_add(frames.len() as u64);
+                return Ok(frames);
+            }
+        }
+
+        fn seek(&mut self, index: usize) -> Result<usize, Self::Error> {
+            let target = index as u64;
+            // Seek slightly before `target` when possible so Vorbis primes its
+            // overlap-add window before reaching the requested sample.
+            let prime_target = target.saturating_sub(4096);
+            self.decoder.reset();
+            self.pending = None;
+            self.eof = false;
+            self.format_reader.seek(
+                SeekMode::Accurate,
+                SeekTo::TimeStamp {
+                    ts: prime_target,
+                    track_id: self.track_id,
+                },
+            )?;
+            loop {
+                let packet = match self.format_reader.next_packet() {
+                    Ok(pkt) => pkt,
+                    Err(err) if Self::is_eof(&err) => {
+                        self.eof = true;
+                        self.next_ts = target;
+                        return Ok(index);
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                if packet.track_id() != self.track_id {
+                    continue;
+                }
+                let pkt_ts = packet.ts();
+                let buffer = self.decoder.decode(&packet)?;
+                let frames = Self::decode_buffer_to_frames(&buffer);
+                if frames.is_empty() {
+                    continue;
+                }
+                let pkt_end = pkt_ts.saturating_add(frames.len() as u64);
+                if pkt_end <= target {
+                    continue;
+                }
+                if pkt_ts <= target {
+                    let skip = (target - pkt_ts) as usize;
+                    self.pending = Some(frames[skip..].to_vec());
+                    self.next_ts = target;
+                    return Ok(index);
+                }
+                self.pending = Some(frames);
+                self.next_ts = pkt_ts;
+                return Ok(pkt_ts as usize);
+            }
+        }
+    }
+}
+
 impl BgmPlayerSlot {
     fn reset_all(&mut self) {
         if let Some(mut h) = self.handle.take() {
@@ -327,8 +559,22 @@ impl BgmPlayerSlot {
         // loader instead decodes the entire track on the VM thread. Keep the
         // encoded payload shared and let Kira's streaming worker decode it.
         // The browser backend retains its static fallback.
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut data = if self.source_format == Some(BgmPlaybackFormat::Ogg) {
+            let decoder = looping_ogg_decoder::LoopingOggDecoder::new(
+                Arc::clone(source),
+                self.total_samples.max(self.end_sample),
+            )
+            .context("kira: prepare looping Ogg BGM decoder")?;
+            BgmSoundData::from_decoder(decoder)
+        } else {
+            BgmSoundData::from_cursor(Cursor::new(Arc::clone(source)))
+                .context("kira: prepare BGM playback stream")?
+        };
+        #[cfg(target_arch = "wasm32")]
         let mut data = BgmSoundData::from_cursor(Cursor::new(Arc::clone(source)))
-            .context("kira: prepare BGM playback stream")?
+            .context("kira: prepare BGM playback stream")?;
+        data = data
             .start_position(PlaybackPosition::Samples(effective_start as usize))
             .slice(Region {
                 start: PlaybackPosition::Samples(0),

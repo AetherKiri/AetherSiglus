@@ -2230,6 +2230,7 @@ pub(crate) fn sync_save_slots_from_disk(ctx: &mut CommandContext, quick: bool) {
             &mut ctx.globals.syscom.quick_save_slots,
             quick_cnt,
         );
+        ctx.globals.syscom.quick_save_slots_synced = true;
     } else {
         sync_slots_from_disk_with_counts(
             &mut ctx.save_headers,
@@ -3118,6 +3119,9 @@ fn persist_save_slot(ctx: &mut CommandContext, kind: SaveKind, idx: usize) {
 }
 
 fn invalidate_save_slot(ctx: &mut CommandContext, kind: SaveKind, idx: usize) {
+    if kind == SaveKind::Quick {
+        ctx.globals.syscom.quick_save_slots_synced = false;
+    }
     if let Some(slot) = save_slots_mut(ctx, kind).get_mut(idx) {
         slot.header_cache_valid = false;
     }
@@ -6751,13 +6755,18 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.push(Value::Int(v));
             return Ok(true);
         }
-        SET_SKIP_UNREAD_MESSAGE_ONOFF => cfg_set_int(
-            &mut ctx.globals.syscom,
-            GET_SKIP_UNREAD_MESSAGE_ONOFF,
-            if p_bool(params, 0) { 1 } else { 0 },
-        ),
+        SET_SKIP_UNREAD_MESSAGE_ONOFF => {
+            let value = p_bool(params, 0);
+            ctx.globals.syscom.original_config.skip_unread_message_flag = value;
+            cfg_set_int(
+                &mut ctx.globals.syscom,
+                GET_SKIP_UNREAD_MESSAGE_ONOFF,
+                if value { 1 } else { 0 },
+            );
+        }
         SET_SKIP_UNREAD_MESSAGE_ONOFF_DEFAULT => {
             let value = gameexe_bool_or(ctx, "CONFIG.SKIP_UNREAD_MESSAGE.ONOFF", false);
+            ctx.globals.syscom.original_config.skip_unread_message_flag = value;
             cfg_set_int(
                 &mut ctx.globals.syscom,
                 GET_SKIP_UNREAD_MESSAGE_ONOFF,
