@@ -136,6 +136,7 @@ impl HostFlowSnapshot {
                 OpenConfig => 12,
                 InnerLoad => 13,
                 EndSave => 14,
+                OpenConfigDialog => 15,
             });
             for flag in [p.warning, p.se_play, p.fade_out, p.leave_msgbk] {
                 w.push_bool(flag);
@@ -233,6 +234,7 @@ impl HostFlowSnapshot {
                 12 => OpenConfig,
                 13 => InnerLoad,
                 14 => EndSave,
+                15 => OpenConfigDialog,
                 value => bail!("unknown pending host proc {value}"),
             };
             let warning = probe.bool()?;

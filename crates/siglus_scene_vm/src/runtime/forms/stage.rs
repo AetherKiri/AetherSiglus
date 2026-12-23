@@ -2,6 +2,7 @@
 //!
 //! This module uses explicit selector and operation dispatch only.
 
+use crate::runtime::wait::CounterOwner;
 use anyhow::Result;
 use crate::runtime::forms::codes;
 
@@ -107,7 +108,7 @@ pub(crate) fn is_stage_form_id(ctx: &CommandContext, form_id: i32) -> bool {
         || form_id == crate::runtime::constants::global_form::STAGE_ALIAS_38 as i32
 }
 
-fn normal_stage_form_id(ctx: &CommandContext) -> u32 {
+pub(crate) fn normal_stage_form_id(ctx: &CommandContext) -> u32 {
     if ctx.ids.form_global_stage != 0 {
         ctx.ids.form_global_stage
     } else {
@@ -360,9 +361,14 @@ enum StageTarget {
 }
 
 fn load_thumb_image_id(ctx: &mut CommandContext, idx: i64) -> Option<ImageId> {
-    let dir = ctx.project_dir.join("savedata");
+    let dir = crate::original_save::save_dir(&ctx.project_dir);
     for path in super::syscom::thumb_candidate_paths(&dir, idx) {
         if let Some(path) = crate::resource::resolve_game_file(&path).ok().flatten() {
+            // Save thumbnails are mutable on-disk files (overwritten, copied,
+            // swapped, or deleted while front-stage objects still hold the
+            // previous ImageHandle). Always invalidate the path cache entry so
+            // back-stage rebuilds pick up the updated thumbnail immediately.
+            ctx.images.invalidate_file(&path);
             if let Ok(img_id) = ctx.images.load_file(&path, 0) {
                 return Some(img_id);
             }
@@ -422,13 +428,15 @@ fn parse_mwnd_selection_args(
     choices
 }
 
-/// `[BACK|FRONT|NEXT, OBJECT, get_size]` names the object list of a concrete
-/// stage (BACK=0, FRONT=1, NEXT=2) without an explicit stage index.
-fn parse_alias_object_list_size(chain: &[i32], object: i32) -> Option<StageTarget> {
+/// Stage aliases address a concrete list without an explicit stage index.
+fn parse_alias_list_size(chain: &[i32], object: i32) -> Option<StageTarget> {
     let [alias, child, op] = *chain else {
         return None;
     };
-    if child != object || op != constants::OBJECTLIST_GET_SIZE {
+    let is_object_size = child == object && op == constants::OBJECTLIST_GET_SIZE;
+    let is_effect_size =
+        child == super::codes::STAGE_ELM_EFFECT && op == constants::EFFECTLIST_GET_SIZE;
+    if !is_object_size && !is_effect_size {
         return None;
     }
     Some(StageTarget::ChildListOp {
@@ -577,6 +585,9 @@ mod alias_object_list_tests {
 }
 
 fn parse_target(ctx: &CommandContext, chain: &[i32]) -> Option<StageTarget> {
+    if let Some((_stage_form_id, translated)) = super::excall::translate_stage_element(ctx, chain) {
+        return parse_target(ctx, &translated);
+    }
     if chain.is_empty() || !is_stage_form_id(ctx, chain[0]) {
         return None;
     }
@@ -595,7 +606,7 @@ fn parse_target(ctx: &CommandContext, chain: &[i32]) -> Option<StageTarget> {
     };
     let objectlist_get_size = constants::OBJECTLIST_GET_SIZE;
     let objectlist_resize = constants::OBJECTLIST_RESIZE;
-    if let Some(target) = parse_alias_object_list_size(chain, stage_object) {
+    if let Some(target) = parse_alias_list_size(chain, stage_object) {
         return Some(target);
     }
     if chain.len() < 4 || chain[1] != elm_array {
@@ -1223,6 +1234,9 @@ fn dispatch_stage_effect_op(
             }
             if let Some(action) = dispatch_int_event_subop(ev, tail[0], script_args, al_id) {
                 match action {
+                    IntEventDispatchAction::Done if tail[0] == int_event_op::CHECK => {
+                        ctx.push(Value::Int(i64::from(ev.check_event())));
+                    }
                     IntEventDispatchAction::Done => {
                         ctx.stack.push(default_for_ret_form(ret_form.unwrap_or(0)))
                     }
@@ -1245,7 +1259,7 @@ fn dispatch_stage_effect_op(
 
     if let Some(ev) = stage_effect_event_mut(&ids, effect, op) {
         match al_id {
-            Some(0) => ctx.stack.push(Value::Int(ev.get_total_value() as i64)),
+            Some(0) => ctx.stack.push(Value::Int(ev.get_value() as i64)),
             Some(1) => {
                 let value = crate::runtime::globals::normalize_screen_effect_scalar(
                     &ids,
@@ -1324,13 +1338,10 @@ fn dispatch_stage_effect_item_op(
     al_id: Option<i64>,
     ret_form: Option<i64>,
 ) -> bool {
-    st.ensure_effect_list(stage_idx, idx + 1);
+    extend_stage_effect_list_at_least(st, stage_idx, idx + 1);
     let list = st.effect_lists.get_mut(&stage_idx).unwrap();
     let effect = &mut list[idx];
-    if op == 0 && tail.is_empty() {
-        push_ok(ctx, ret_form);
-        return true;
-    }
+    // Bare item references use ChildItemRef. Opcode zero here is EFFECT.X.
     dispatch_stage_effect_op(
         ctx,
         effect,
@@ -1376,7 +1387,7 @@ fn dispatch_stage_quake_item_op(
     script_args: &[Value],
     ret_form: Option<i64>,
 ) -> bool {
-    st.ensure_quake_list(stage_idx, idx + 1);
+    extend_stage_quake_list_at_least(st, stage_idx, idx + 1);
     let list = st.quake_lists.get_mut(&stage_idx).unwrap();
     let quake: &mut ScreenQuakeState = &mut list[idx];
 
@@ -1513,17 +1524,6 @@ enum IntEventDispatchAction {
     Wait { key_skip: bool },
 }
 
-fn apply_named_event_start(ev: &mut IntEvent, script_args: &[Value]) {
-    for arg in script_args {
-        if let Value::NamedArg { id: 0, value } = arg {
-            if let Some(v) = value.as_i64() {
-                let v = v as i32;
-                ev.set_value(v);
-                ev.cur_value = v;
-            }
-        }
-    }
-}
 
 fn is_element_array_marker(ctx: &CommandContext, code: i32) -> bool {
     code == ctx.ids.elm_array || code == super::codes::ELM_ARRAY || code == -1
@@ -1629,7 +1629,7 @@ fn dispatch_int_event_subop(
 ) -> Option<IntEventDispatchAction> {
     match subop {
         int_event_op::SET | int_event_op::SET_REAL => {
-            apply_named_event_start(ev, script_args);
+            super::int_event::apply_named_event_start(ev, script_args);
             if script_args.len() >= 4 {
                 let value = script_args.get(0).and_then(as_i64).unwrap_or(0) as i32;
                 let total_time = script_args.get(1).and_then(as_i64).unwrap_or(0) as i32;
@@ -1822,7 +1822,7 @@ const INIDEF_BTN_GROUP_CNT: usize = 4;
 const INIMAX_BTN_GROUP_CNT: usize = 256;
 const INIDEF_WORLD_CNT: usize = 1;
 const INIMAX_WORLD_CNT: usize = 256;
-const INIDEF_EFFECT_CNT: usize = 4;
+pub(super) const INIDEF_EFFECT_CNT: usize = 4;
 const INIMAX_EFFECT_CNT: usize = 256;
 const INIDEF_QUAKE_CNT: usize = 16;
 const INIMAX_QUAKE_CNT: usize = 256;
@@ -3335,6 +3335,146 @@ fn ensure_group(
     }
 }
 
+#[cfg(test)]
+mod mwnd_color_tests {
+    use super::*;
+    use crate::runtime::tables::MwndTemplate;
+
+    #[test]
+    fn message_glyphs_inherit_global_colors_when_window_colors_are_unset() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.tables.mwnd_templates = vec![MwndTemplate::default()];
+        // Summer Pockets RB leaves MWND.000 colors unset and sets black
+        // edges globally. Use a nonzero body color to check its inheritance too.
+        ctx.tables.mwnd_render.moji_color = 2;
+        ctx.tables.mwnd_render.shadow_color = 1;
+        ctx.tables.mwnd_render.fuchi_color = 1;
+        let mut stage = StageFormState::default();
+        ensure_mwnd(&mut ctx, &mut stage, 0, 0);
+        let m = &mut stage.mwnd_lists.get_mut(&0).unwrap()[0];
+        assert!(mwnd_append_styled_text(&ctx, m, "夏").is_empty());
+        let glyph = &m.glyphs[0];
+        assert_eq!(glyph.moji_color_no, 2);
+        assert_eq!(glyph.shadow_color_no, 1);
+        assert_eq!(glyph.fuchi_color_no, 1);
+    }
+
+    #[test]
+    fn clearing_message_block_clears_name_glyphs_for_subsequent_narration() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.tables.mwnd_templates = vec![MwndTemplate {
+            name_waku_no: 0,
+            ..Default::default()
+        }];
+        let mut stage = StageFormState::default();
+        ensure_mwnd(&mut ctx, &mut stage, 1, 0);
+        {
+            let m = &mut stage.mwnd_lists.get_mut(&1).unwrap()[0];
+            m.name_text = "稲荷".to_string();
+            m.name_appear = true;
+            mwnd_rebuild_name_glyphs(&ctx, m, 0, "稲荷");
+            assert!(!m.name_glyphs.is_empty());
+
+            clear_mwnd_message_block_now(&mut ctx, 1, m);
+            assert!(m.name_text.is_empty());
+            assert!(m.name_glyphs.is_empty());
+            assert!(!m.name_appear);
+        }
+    }
+
+    #[test]
+    fn name_waku_template_and_set_waku_populate_the_name_window_frame() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.tables.mwnd_templates = vec![MwndTemplate {
+            name_waku_no: 0,
+            ..Default::default()
+        }];
+        ctx.tables.waku_templates = vec![
+            crate::runtime::tables::WakuTemplate {
+                waku_file: "msg_frame".to_string(),
+                filter_file: "msg_filter".to_string(),
+                ..Default::default()
+            },
+            crate::runtime::tables::WakuTemplate {
+                waku_file: "name_frame".to_string(),
+                filter_file: "name_filter".to_string(),
+                filter_margin: (1, 2, 3, 4),
+                filter_color: (10, 20, 30, 40),
+                filter_config_color: false,
+                filter_config_tr: true,
+                ..Default::default()
+            },
+        ];
+
+        let mut stage = StageFormState::default();
+        ensure_mwnd(&mut ctx, &mut stage, 0, 0);
+        let m = &stage.mwnd_lists[&0][0];
+        assert_eq!(m.msg_waku_no, Some(0));
+        assert_eq!(m.waku_file, "msg_frame");
+        assert_eq!(m.name_waku_no, Some(0));
+        assert_eq!(m.name_waku_file, "msg_frame");
+        assert_eq!(m.name_filter_file, "msg_filter");
+
+        // set_waku(msg, name) switches both frames independently.
+        apply_mwnd_waku_from_gameexe(&mut ctx, &mut stage, 0, 0, Some(0));
+        apply_mwnd_name_waku_from_gameexe(&ctx, &mut stage, 0, 0, Some(1));
+        let m = &stage.mwnd_lists[&0][0];
+        assert_eq!(m.msg_waku_no, Some(0));
+        assert_eq!(m.name_waku_no, Some(1));
+        assert_eq!(m.name_waku_file, "name_frame");
+        assert_eq!(m.name_filter_file, "name_filter");
+        assert_eq!(m.name_filter_margin, Some((1, 2, 3, 4)));
+        assert_eq!(m.name_filter_color, Some((10, 20, 30, 40)));
+        assert!(!m.name_filter_config_color);
+        assert!(m.name_filter_config_tr);
+
+        // -1 explicitly removes the name frame (the manual's "no frame").
+        apply_mwnd_name_waku_from_gameexe(&ctx, &mut stage, 0, 0, Some(-1));
+        let m = &stage.mwnd_lists[&0][0];
+        assert_eq!(m.name_waku_no, None);
+        assert!(m.name_waku_file.is_empty());
+    }
+
+    #[test]
+    fn name_waku_without_a_template_clears_the_frame() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.tables.mwnd_templates = vec![MwndTemplate::default()];
+        let mut stage = StageFormState::default();
+        ensure_mwnd(&mut ctx, &mut stage, 0, 0);
+        assert_eq!(stage.mwnd_lists[&0][0].name_waku_no, None);
+
+        apply_mwnd_name_waku_from_gameexe(&ctx, &mut stage, 0, 0, Some(7));
+        let m = &stage.mwnd_lists[&0][0];
+        assert_eq!(m.name_waku_no, None);
+        assert!(m.name_waku_file.is_empty());
+    }
+
+    #[test]
+    fn message_colors_preserve_window_and_inline_overrides() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.tables.mwnd_templates = vec![MwndTemplate {
+            moji_color: 0,
+            shadow_color: 3,
+            fuchi_color: -1,
+            ..Default::default()
+        }];
+        ctx.tables.mwnd_render.moji_color = 2;
+        ctx.tables.mwnd_render.shadow_color = 1;
+        ctx.tables.mwnd_render.fuchi_color = 4;
+        let mut stage = StageFormState::default();
+        ensure_mwnd(&mut ctx, &mut stage, 0, 0);
+        let m = &mut stage.mwnd_lists.get_mut(&0).unwrap()[0];
+        assert_eq!(mwnd_resolved_color_nos(&ctx, m), (0, 3, 4));
+        m.moji_color = Some(5);
+        m.shadow_color = Some(6);
+        m.fuchi_color = Some(0);
+        assert!(mwnd_append_styled_text(&ctx, m, "夏").is_empty());
+        let glyph = &m.glyphs[0];
+        assert_eq!(glyph.moji_color_no, 5);
+        assert_eq!(glyph.shadow_color_no, 6);
+        assert_eq!(glyph.fuchi_color_no, 0);
+    }
+}
 fn ensure_mwnd(ctx: &mut CommandContext, st: &mut StageFormState, stage_idx: i64, mwnd_idx: usize) {
     {
         let entry = st.mwnd_lists.entry(stage_idx).or_default();
@@ -3725,7 +3865,7 @@ fn create_mwnd_template_button_object(
     obj.base.layer = ctx.tables.mwnd_render.moji_layer_rep;
     obj.button.enabled = true;
     obj.button.button_no = btn_idx as i64;
-    obj.button.group_no = -1;
+    obj.button.set_group_no(-1);
     obj.button.cut_no = button.cut_no;
     obj.button.action_no = button.action_no;
     obj.button.se_no = button.se_no;
@@ -7828,15 +7968,21 @@ fn clone_object_from_element_common(
 ) -> Option<ObjectState> {
     // EXCALL forwarding translates the destination command chain. A stage
     // object passed as a script argument still carries its original chain.
-    let forwarded = super::excall::stage_reference_chain(ctx, element);
-    let element = forwarded.as_deref().unwrap_or(element);
-    let target = parse_target(ctx, element)?;
-    let source_form = stage_storage_form_id(ctx, element[0]);
-    let (st, current_stage, current_obj) = if source_form == current_stage_form_id(ctx) {
+    let translated_excall = super::excall::translate_stage_element(ctx, element);
+    let (src_form_id, normalized): (u32, &[i32]) =
+        if let Some((form_id, ref translated)) = translated_excall {
+            (form_id, translated.as_slice())
+        } else if !element.is_empty() && is_stage_form_id(ctx, element[0]) {
+            (stage_storage_form_id(ctx, element[0]), element)
+        } else {
+            return None;
+        };
+    let (st, current_stage, current_obj) = if src_form_id == current_stage_form_id(ctx) {
         (st, current_stage, current_obj)
     } else {
-        (ctx.globals.stage_forms.get(&source_form)?, None, None)
+        (ctx.globals.stage_forms.get(&src_form_id)?, None, None)
     };
+    let target = parse_target(ctx, normalized)?;
     let stage_object = if ctx.ids.stage_elm_object != 0 {
         ctx.ids.stage_elm_object
     } else {
@@ -7875,7 +8021,8 @@ fn clone_object_from_element_common(
             op,
             tail,
         } => {
-            let list = embedded_object_list_for_selector(ctx, st, stage, child, idx, op as i32)?;
+            let list =
+                embedded_object_list_for_selector(ctx, st, stage, child, idx, op as i32)?;
             object_list_tail_to_clone(ctx, list, &tail)
         }
         _ => None,
@@ -8392,126 +8539,6 @@ fn dispatch_object_op(
         fa.args = script_args.iter().skip(2).cloned().collect();
     }
 
-    fn counter_arg(script_args: &[Value], idx: usize) -> i64 {
-        script_args.get(idx).and_then(as_i64).unwrap_or(0)
-    }
-
-    fn dispatch_frame_action_counter(
-        ctx: &mut CommandContext,
-        fa: &mut ObjectFrameActionState,
-        tail: &[i32],
-        script_args: &[Value],
-        rhs: Option<&Value>,
-        al_id: Option<i64>,
-        ret_form: Option<i64>,
-    ) -> bool {
-        if tail.is_empty() {
-            let set_v = rhs.and_then(as_i64).or_else(|| {
-                if al_id == Some(1) && script_args.len() == 1 {
-                    script_args.first().and_then(as_i64)
-                } else {
-                    None
-                }
-            });
-            if let Some(v) = set_v {
-                fa.counter.set_count(v);
-                push_ok(ctx, ret_form);
-            } else {
-                ctx.stack.push(Value::Int(fa.counter.get_count()));
-            }
-            return true;
-        }
-
-        match tail[0] {
-            crate::runtime::constants::COUNTER_SET => {
-                fa.counter.set_count(counter_arg(script_args, 0));
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_GET => {
-                ctx.stack.push(Value::Int(fa.counter.get_count()));
-                true
-            }
-            crate::runtime::constants::COUNTER_RESET => {
-                fa.counter.reset();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_START => {
-                fa.counter.start();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_START_REAL => {
-                fa.counter.start_real();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_START_FRAME => {
-                fa.counter.start_frame(
-                    counter_arg(script_args, 0),
-                    counter_arg(script_args, 1),
-                    counter_arg(script_args, 2),
-                );
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_START_FRAME_REAL => {
-                fa.counter.start_frame_real(
-                    counter_arg(script_args, 0),
-                    counter_arg(script_args, 1),
-                    counter_arg(script_args, 2),
-                );
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_START_FRAME_LOOP => {
-                fa.counter.start_frame_loop(
-                    counter_arg(script_args, 0),
-                    counter_arg(script_args, 1),
-                    counter_arg(script_args, 2),
-                );
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_START_FRAME_LOOP_REAL => {
-                fa.counter.start_frame_loop_real(
-                    counter_arg(script_args, 0),
-                    counter_arg(script_args, 1),
-                    counter_arg(script_args, 2),
-                );
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_STOP => {
-                fa.counter.stop();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_RESUME => {
-                fa.counter.resume();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_CHECK_VALUE => {
-                let target = counter_arg(script_args, 0);
-                let ok = fa.counter.get_count() - target >= 0;
-                ctx.stack.push(Value::Int(if ok { 1 } else { 0 }));
-                true
-            }
-            crate::runtime::constants::COUNTER_CHECK_ACTIVE => {
-                ctx.stack
-                    .push(Value::Int(if fa.counter.is_running() { 1 } else { 0 }));
-                true
-            }
-            // Direct waits on object-owned frame-action counters need a direct-counter
-            // wait handle; the existing wait queue is list-index based.  Do not fake it.
-            crate::runtime::constants::COUNTER_WAIT
-            | crate::runtime::constants::COUNTER_WAIT_KEY => false,
-            _ => false,
-        }
-    }
-
     fn dispatch_object_frame_action(
         ctx: &mut CommandContext,
         fa: &mut ObjectFrameActionState,
@@ -8520,7 +8547,7 @@ fn dispatch_object_op(
         tail: &[i32],
         script_args: &[Value],
         rhs: Option<&Value>,
-        al_id: Option<i64>,
+        owner: CounterOwner,
         ret_form: Option<i64>,
     ) -> bool {
         if tail.is_empty() {
@@ -8529,14 +8556,14 @@ fn dispatch_object_op(
         }
 
         match tail[0] {
-            crate::runtime::constants::FRAMEACTION_COUNTER => dispatch_frame_action_counter(
-                ctx,
-                fa,
+            crate::runtime::constants::FRAMEACTION_COUNTER => super::counter::dispatch_one(
+                &mut fa.counter,
+                owner,
                 &tail[1..],
                 script_args,
-                rhs,
-                al_id,
-                ret_form,
+                rhs.and_then(as_i64),
+                &mut ctx.wait,
+                &mut ctx.stack,
             ),
             crate::runtime::constants::FRAMEACTION_START => {
                 queue_finish(
@@ -8614,7 +8641,12 @@ fn dispatch_object_op(
             tail,
             script_args,
             rhs,
-            al_id,
+            CounterOwner::Object {
+                stage_form_id: current_stage_form_id(ctx),
+                stage_idx,
+                runtime_slot: obj_runtime_slot,
+                channel: None,
+            },
             ret_form,
         ) {
             return true;
@@ -8637,7 +8669,12 @@ fn dispatch_object_op(
                 &tail[2..],
                 script_args,
                 rhs,
-                al_id,
+                CounterOwner::Object {
+                    stage_form_id: current_stage_form_id(ctx),
+                    stage_idx,
+                    runtime_slot: obj_runtime_slot,
+                    channel: Some(idx),
+                },
                 ret_form,
             ) {
                 return true;
@@ -10206,7 +10243,7 @@ fn dispatch_object_op(
         // Original C++ accepts either a numeric group number or a GROUP element.
         // A GROUP element is a STAGE.OBJBTNGROUP[...] item/reference, not OBJECT.CHILD.
         if al_id == Some(1) {
-            if let Some(Value::Element(e)) = script_args.get(0) {
+            if let Some(Value::Element(e)) = script_args.first() {
                 match parse_target(ctx, e) {
                     Some(StageTarget::ChildItemOp { child, idx, .. })
                         if child == crate::runtime::forms::codes::STAGE_ELM_OBJBTNGROUP =>
@@ -10222,14 +10259,12 @@ fn dispatch_object_op(
                         obj.button.group_idx_override = Some(idx.max(0) as usize);
                         obj.button.group_element = e.clone();
                     }
-                    _ => {}
+                    _ => obj.button.set_group_element(e.clone()),
                 }
             }
         } else {
-            let g = script_args.get(0).and_then(|v| v.as_i64()).unwrap_or(0);
-            obj.button.group_no = g;
-            obj.button.group_idx_override = None;
-            obj.button.group_element.clear();
+            let g = script_args.first().and_then(|v| v.as_i64()).unwrap_or(0);
+            obj.button.set_group_no(g);
         }
         if let Some(gidx) = obj.button.group_idx() {
             ensure_group(ctx, st, stage_idx, gidx);
@@ -10342,6 +10377,9 @@ fn dispatch_object_op(
     let real_query =
         ctx.ids.obj_get_button_real_state != 0 && op == ctx.ids.obj_get_button_real_state;
     if hit_query || real_query {
+        if real_query {
+            ctx.refresh_syscom_button_availability();
+        }
         let state = if obj.button.action_no as usize >= ctx.tables.button_action_templates.len() {
             TNM_BTN_STATE_NORMAL
         } else if hit_query {
@@ -12312,16 +12350,6 @@ fn dispatch_object_op(
     }
 }
 
-fn ensure_world_list(st: &mut StageFormState, stage_idx: i64, cnt: usize) {
-    let list = st.world_lists.entry(stage_idx).or_insert_with(Vec::new);
-    if list.len() < cnt {
-        for i in list.len()..cnt {
-            list.push(WorldState::new(i as i32));
-        }
-    } else if list.len() > cnt {
-        list.truncate(cnt);
-    }
-}
 
 fn dispatch_world_list_op(
     ctx: &mut CommandContext,
@@ -12376,7 +12404,7 @@ fn dispatch_world_item_op(
     al_id: Option<i64>,
     ret_form: Option<i64>,
 ) -> bool {
-    ensure_world_list(st, stage_idx, idx + 1);
+    extend_stage_world_list_at_least(st, stage_idx, idx + 1);
     let list = st.world_lists.get_mut(&stage_idx).unwrap();
     let w = &mut list[idx];
     let ids = ctx.ids.clone();
@@ -12390,10 +12418,6 @@ fn dispatch_world_item_op(
     });
 
     let is_event_tail = !tail.is_empty() && (0..=4).contains(&tail[0]);
-
-    let mut handle_event = |ev: &mut IntEvent| {
-        world_handle_event(ctx, ev, set_v, is_event_tail, script_args, ret_form)
-    };
 
     if ids.world_init != 0 && op == ids.world_init {
         w.reinit();
@@ -12414,35 +12438,48 @@ fn dispatch_world_item_op(
         return true;
     }
 
-    if ids.world_camera_eye_x_eve != 0 && op == ids.world_camera_eye_x_eve {
-        return handle_event(&mut w.camera_eye_x);
-    }
-    if ids.world_camera_eye_y_eve != 0 && op == ids.world_camera_eye_y_eve {
-        return handle_event(&mut w.camera_eye_y);
-    }
-    if ids.world_camera_eye_z_eve != 0 && op == ids.world_camera_eye_z_eve {
-        return handle_event(&mut w.camera_eye_z);
-    }
-    if ids.world_camera_pint_x_eve != 0 && op == ids.world_camera_pint_x_eve {
-        return handle_event(&mut w.camera_pint_x);
-    }
-    if ids.world_camera_pint_y_eve != 0 && op == ids.world_camera_pint_y_eve {
-        return handle_event(&mut w.camera_pint_y);
-    }
-    if ids.world_camera_pint_z_eve != 0 && op == ids.world_camera_pint_z_eve {
-        return handle_event(&mut w.camera_pint_z);
-    }
-    if ids.world_camera_up_x_eve != 0 && op == ids.world_camera_up_x_eve {
-        return handle_event(&mut w.camera_up_x);
-    }
-    if ids.world_camera_up_y_eve != 0 && op == ids.world_camera_up_y_eve {
-        return handle_event(&mut w.camera_up_y);
-    }
-    if ids.world_camera_up_z_eve != 0 && op == ids.world_camera_up_z_eve {
-        return handle_event(&mut w.camera_up_z);
+    if let Some(ev) = w.camera_event_mut(&ids, op) {
+        if dispatch_int_event_arg_slot(ctx, ev, tail, script_args, rhs, al_id, ret_form).is_some() {
+            return true;
+        }
+        match tail
+            .first()
+            .and_then(|&subop| dispatch_int_event_subop(ev, subop, script_args, al_id))
+        {
+            Some(IntEventDispatchAction::Done) if tail[0] == int_event_op::CHECK => {
+                ctx.push(Value::Int(i64::from(ev.check_event())));
+            }
+            Some(IntEventDispatchAction::Done) => push_ok(ctx, ret_form),
+            Some(IntEventDispatchAction::Wait { key_skip }) => {
+                ctx.wait.wait_world_camera(
+                    current_stage_form_id(ctx),
+                    stage_idx,
+                    idx,
+                    op,
+                    key_skip,
+                );
+            }
+            // Preserve scalar access for bare events and extension opcodes
+            // outside the shared command set.
+            None => {
+                if let Some(value) = set_v {
+                    ev.set_value(value as i32);
+                    push_ok(ctx, ret_form);
+                } else {
+                    ctx.push(Value::Int(ev.get_value() as i64));
+                }
+            }
+        }
+        return true;
     }
 
-    if ids.world_camera_eye_x != 0 && op == ids.world_camera_eye_x {
+    // ELM_WORLD_CAMERA_EYE_X is canonically opcode zero. Zero is a valid
+    // element id here, not the "unavailable" sentinel used by optional forms.
+    if constants::matches_element_id(
+        op,
+        ids.world_camera_eye_x,
+        constants::elm_value::WORLD_CAMERA_EYE_X,
+    ) {
         if let Some(v) = set_v {
             w.camera_eye_x.set_value(v as i32);
             ctx.stack.push(Value::Int(0));
@@ -12714,31 +12751,6 @@ fn dispatch_world_item_op(
     }
 
     push_ok(ctx, ret_form);
-    true
-}
-
-fn world_handle_event(
-    ctx: &mut CommandContext,
-    ev: &mut IntEvent,
-    set_v: Option<i64>,
-    is_event_tail: bool,
-    script_args: &[Value],
-    ret_form: Option<i64>,
-) -> bool {
-    if is_event_tail {
-        if let Some(v) = dispatch_int_event_like(ev, script_args, ret_form) {
-            ctx.stack.push(v);
-        } else {
-            push_ok(ctx, ret_form);
-        }
-        return true;
-    }
-    if let Some(v) = set_v {
-        ev.set_value(v as i32);
-        ctx.stack.push(Value::Int(0));
-    } else {
-        ctx.stack.push(Value::Int(ev.get_value() as i64));
-    }
     true
 }
 
@@ -13387,29 +13399,6 @@ fn mwnd_resolved_color_nos(ctx: &CommandContext, m: &MwndState) -> (i64, i64, i6
         .or(if use_chara { m.chara_fuchi_color } else { None })
         .unwrap_or(m.default_fuchi_color);
     (moji, shadow, fuchi)
-}
-
-#[cfg(test)]
-mod mwnd_color_tests {
-    use super::*;
-
-    #[test]
-    fn message_window_inherits_global_palette_for_unset_colors() {
-        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
-        ctx.tables
-            .mwnd_templates
-            .resize_with(2, crate::runtime::tables::MwndTemplate::default);
-        ctx.tables.mwnd_render.moji_color = 4;
-        ctx.tables.mwnd_render.shadow_color = 8;
-        ctx.tables.mwnd_render.fuchi_color = 1;
-        ctx.tables.mwnd_templates[1].fuchi_color = 3;
-        let mut stage = StageFormState::default();
-        ensure_mwnd(&mut ctx, &mut stage, 1, 0);
-        ensure_mwnd(&mut ctx, &mut stage, 1, 1);
-        let windows = &stage.mwnd_lists[&1];
-        assert_eq!(mwnd_resolved_color_nos(&ctx, &windows[0]), (4, 8, 1));
-        assert_eq!(mwnd_resolved_color_nos(&ctx, &windows[1]), (4, 8, 3));
-    }
 }
 
 /// Rebuild C_elm_mwnd_name::m_moji_list from the original inline name
@@ -14285,6 +14274,7 @@ fn set_mwnd_key_icon_wait(ctx: &mut CommandContext, m: &mut MwndState, mode: i64
 }
 
 fn start_mwnd_auto_message(ctx: &mut CommandContext, m: &mut MwndState) {
+    m.name_appear = true;
     m.key_icon_appear = false;
     m.key_icon_pos = None;
     m.key_icon_mode = 0;
@@ -14292,6 +14282,7 @@ fn start_mwnd_auto_message(ctx: &mut CommandContext, m: &mut MwndState) {
         let (scene, scene_no, line) = mwnd_state_trace_context(ctx);
         let old_open = m.open;
         m.open = true;
+        m.window_appear = true;
         mwnd_state_trace_event(
             &scene,
             &scene_no,
@@ -14327,6 +14318,7 @@ fn clear_mwnd_face_list(ctx: &mut CommandContext, stage_idx: i64, m: &mut MwndSt
 fn clear_mwnd_name(m: &mut MwndState) {
     m.name_text.clear();
     m.name_glyphs.clear();
+    m.name_appear = false;
     m.chara_color_mod = None;
     m.chara_moji_color = None;
     m.chara_shadow_color = None;
@@ -14341,6 +14333,7 @@ fn clear_mwnd_message_block_now(ctx: &mut CommandContext, stage_idx: i64, m: &mu
     m.key_icon_pos = None;
     ctx.ui.clear_message();
     ctx.ui.clear_name();
+    ctx.globals.syscom.current_save_full_message.clear();
     m.multi_msg = false;
     ctx.globals.script.multi_msg_mode = false;
     m.text_dirty = false;
@@ -14430,14 +14423,20 @@ mod message_block_savepoint_tests {
     #[test]
     fn enabled_auto_savepoint_replaces_the_previous_snapshot() {
         let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.globals.syscom.current_save_full_message = "previous line".into();
         ctx.local_save_snapshot = Some(LocalSaveSnapshot {
             local_stream: vec![1, 2, 3],
+            save_full_msg: "previous line".into(),
             ..LocalSaveSnapshot::default()
         });
-        let mut mwnd = MwndState::default();
+        let mut mwnd = MwndState {
+            clear_ready: true,
+            ..Default::default()
+        };
 
         start_mwnd_msg_block_if_needed(&mut ctx, 0, &mut mwnd);
 
+        assert!(ctx.globals.syscom.current_save_full_message.is_empty());
         assert!(ctx.local_save_snapshot.is_none());
         assert!(ctx.pending_auto_savepoint);
     }
@@ -14624,6 +14623,7 @@ pub fn cd_name_current_mwnd(ctx: &mut CommandContext, name: &str) -> bool {
             m.chara_shadow_color = resolved_name.shadow_color_no;
             m.chara_fuchi_color = resolved_name.fuchi_color_no;
             m.name_text = display_name.clone();
+            m.name_appear = !display_name.is_empty();
             mwnd_rebuild_name_glyphs(ctx, m, mwnd_idx, &display_name);
             ctx.ui.set_name(display_name.clone());
             if !display_name.is_empty() {
@@ -14844,6 +14844,7 @@ fn dispatch_mwnd_item_op(
         MwndOpKind::OpenWait | MwndOpKind::OpenNowait => {
             let old_open = m.open;
             m.open = true;
+            m.window_appear = true;
             mwnd_state_trace_event(
                 &scene,
                 &scene_no,
@@ -14881,6 +14882,7 @@ fn dispatch_mwnd_item_op(
             mwnd_commit_read_flags(ctx, m);
             let old_open = m.open;
             m.open = false;
+            m.window_appear = false;
             mwnd_state_trace_event(
                 &scene,
                 &scene_no,
@@ -15102,6 +15104,7 @@ fn dispatch_mwnd_item_op(
             m.chara_shadow_color = resolved_name.shadow_color_no;
             m.chara_fuchi_color = resolved_name.fuchi_color_no;
             m.name_text = display_name.clone();
+            m.name_appear = !display_name.is_empty();
             mwnd_rebuild_name_glyphs(ctx, m, mwnd_idx, &display_name);
             ctx.ui.set_name(display_name.clone());
             if !display_name.is_empty() {
@@ -15141,6 +15144,7 @@ fn dispatch_mwnd_item_op(
 
             let old_open = m.open;
             m.open = true;
+            m.window_appear = true;
             mwnd_state_trace_event(
                 &scene,
                 &scene_no,
@@ -15429,6 +15433,7 @@ fn dispatch_mwnd_item_op(
         }
         MwndOpKind::ClearName => {
             clear_mwnd_name(m);
+            ctx.ui.clear_name();
             push_ok(ctx, ret_form);
             true
         }

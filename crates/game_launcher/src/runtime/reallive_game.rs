@@ -75,6 +75,7 @@ impl FramebufferGame for RealLiveGame {
         let surface = self.engine.render();
         self.size = (surface.width.max(1) as u32, surface.height.max(1) as u32);
         self.frame = surface.rgba;
+        self.engine.yield_after_frame();
         true
     }
 
@@ -120,7 +121,7 @@ impl FramebufferGame for RealLiveGame {
     }
 
     fn cursor_visible(&self) -> bool {
-        self.engine.machine.sys.cursor_visible
+        self.engine.cursor_visible()
     }
 
     fn text_input_active(&self) -> bool {

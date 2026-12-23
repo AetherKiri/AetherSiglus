@@ -586,12 +586,57 @@ impl OriginalStreamWriter {
     }
 }
 
+/// Mutually exclusive native local-stream generations. File header sizes alone
+/// do not identify these layouts; the VM probes record and array boundaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NativeLocalLayout {
+    #[default]
+    Current,
+    Legacy,
+    Early,
+    Indexed,
+    ShortElements,
+}
+
+impl NativeLocalLayout {
+    pub(crate) fn is_indexed(self) -> bool {
+        matches!(self, Self::Indexed | Self::ShortElements)
+    }
+
+    pub(crate) fn uses_early_records(self) -> bool {
+        matches!(self, Self::Early | Self::Indexed | Self::ShortElements)
+    }
+
+    pub(crate) fn proc_trailer_bytes(self) -> usize {
+        match self {
+            Self::ShortElements => 6,
+            _ => 7,
+        }
+    }
+
+    pub(crate) fn indexed_settings_bytes(self) -> usize {
+        match self {
+            Self::ShortElements => 283,
+            Self::Indexed => 303,
+            _ => unreachable!("indexed settings require a split-file layout"),
+        }
+    }
+
+    pub(crate) fn element_capacity(self) -> usize {
+        match self {
+            Self::ShortElements => 15,
+            _ => 31,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct OriginalStreamReader<'a> {
     rd: Reader<'a>,
     /// Early Rust saves omitted GAN/orbit state and weather POD padding.
     /// Selected transactionally while reading a stage, never by file name.
     pub(crate) legacy_object_layout: bool,
+    pub(crate) layout: NativeLocalLayout,
     inline_fixed_array_jumps: bool,
 }
 
@@ -600,6 +645,7 @@ impl<'a> OriginalStreamReader<'a> {
         Self {
             rd: Reader::new(data),
             legacy_object_layout: false,
+            layout: NativeLocalLayout::Current,
             inline_fixed_array_jumps: false,
         }
     }
@@ -629,16 +675,17 @@ impl<'a> OriginalStreamReader<'a> {
     }
 
     pub fn element(&mut self) -> Result<Vec<i32>> {
+        let cap = self.layout.element_capacity();
         let mut codes = [0i32; 31];
-        for dst in &mut codes {
+        for dst in &mut codes[..cap] {
             *dst = self.rd.i32()?;
         }
-        let cnt = self.rd.i32()?.clamp(0, 31) as usize;
+        let cnt = self.rd.i32()?.clamp(0, cap as i32) as usize;
         Ok(codes[..cnt].to_vec())
     }
 
     pub fn skip_element(&mut self) -> Result<()> {
-        self.skip(31 * 4 + 4)
+        self.skip((self.layout.element_capacity() + 1) * 4)
     }
 
     pub fn skip_empty_proc(&mut self) -> Result<()> {
@@ -696,6 +743,58 @@ impl<'a> OriginalStreamReader<'a> {
 
     pub fn u8(&mut self) -> Result<u8> {
         self.rd.u8()
+    }
+
+    pub(crate) fn check_local_layout(&self, legacy: bool, pod_size: usize) -> Result<()> {
+        let mut probe = self.clone();
+        if !legacy {
+            probe.string()?;
+        }
+        probe.skip(pod_size)?;
+        for string_stack in [false, true, false] {
+            let count = probe.i32()?;
+            if count < 0 || count as usize > probe.remaining().len() / 4 {
+                bail!("invalid local stack count {count}");
+            }
+            if string_stack {
+                for _ in 0..count {
+                    probe.string()?;
+                }
+            } else {
+                probe.skip(count as usize * 4)?;
+            }
+        }
+        probe.skip(12 + 76)?;
+        if probe.layout != NativeLocalLayout::ShortElements {
+            probe.string()?;
+            probe.skip(44 + 8)?;
+        }
+        for _ in 0..if probe.layout == NativeLocalLayout::ShortElements {
+            6
+        } else {
+            7
+        } {
+            let jump = probe.i32()?;
+            let count = probe.i32()?;
+            if count < 0 || count as usize > probe.remaining().len() / 4 {
+                bail!("invalid local flag count {count}");
+            }
+            probe.skip(count as usize * 4)?;
+            if jump < 0 || jump as usize != probe.rd.pos {
+                bail!("invalid local flag boundary {jump}");
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn count(&mut self, min_record_bytes: usize) -> Result<usize> {
+        let pos = self.rd.pos;
+        let count = self.i32()?;
+        anyhow::ensure!(
+            count >= 0 && count as usize <= self.remaining().len() / min_record_bytes,
+            "invalid record count {count} at byte {pos}"
+        );
+        Ok(count as usize)
     }
 
     pub fn string(&mut self) -> Result<String> {
@@ -764,6 +863,19 @@ impl<'a> OriginalStreamReader<'a> {
             out.push(self.rd.i32()? as i64);
         }
         Ok(out)
+    }
+
+    /// Probe a fixed-width array without consuming its absolute end offset.
+    pub(crate) fn fixed_record_size(&self) -> Result<Option<usize>> {
+        let mut probe = self.clone();
+        let jump = probe.i32()?;
+        let count = probe.count(1)?;
+        let start = probe.rd.pos;
+        probe.finish_fixed_array(jump)?;
+        let bytes = probe.rd.pos - start;
+        Ok(bytes
+            .checked_div(count)
+            .filter(|size| size * count == bytes))
     }
 
     pub fn fixed_items<T, F>(&mut self, mut read_one: F) -> Result<Vec<T>>

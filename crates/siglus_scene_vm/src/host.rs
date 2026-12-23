@@ -544,14 +544,22 @@ impl SiglusHost {
         self.script_needs_pump = true;
     }
 
-    #[cfg(target_os = "horizon")]
-    pub(crate) fn controller_key_down(&mut self, key: VmKey) -> bool {
-        if self.native_messagebox_pending() {
-            return true;
+    pub fn controller_button(&mut self, raw: usize, down: bool, pointer: bool) {
+        if self.native_messagebox_pending() && down {
+            return;
         }
-        let consumed = self.vm.ctx.on_compatibility_key_down(key);
+        self.vm.ctx.controller_button(raw, down, pointer);
         self.script_needs_pump = true;
-        consumed
+    }
+
+    #[cfg(target_os = "horizon")]
+    pub(crate) fn controller_pointer_down(&self) -> bool {
+        self.vm.ctx.controller_pointer_down()
+    }
+
+    #[cfg(target_os = "horizon")]
+    pub(crate) fn cancel_controller_pointer(&mut self) {
+        self.vm.ctx.cancel_controller_pointer();
     }
 
     #[cfg(target_os = "horizon")]
@@ -647,6 +655,36 @@ impl SiglusHost {
     pub fn renderer_mut(&mut self) -> RefMut<'_, Renderer> {
         self.renderer.borrow_mut()
     }
+
+    fn native_messagebox_pending(&self) -> bool {
+        self.vm
+            .ctx
+            .globals
+            .system
+            .messagebox_modal
+            .as_ref()
+            .map(|modal| modal.native_pending)
+            .unwrap_or(false)
+    }
+
+    /// Persist the original END_SAVE snapshot and global save before host teardown
+    /// (for example when leaving the game via Android's double-back exit).
+    pub fn save_before_exit(&mut self) {
+        if let Err(error) = self.vm.save_before_exit() {
+            log::error!("host save_before_exit failed: {error:#}");
+        }
+    }
+
+    /// Writes the global save if what it keeps has changed since `last`
+    /// (see `global_save_fingerprint`); returns the current fingerprint.
+    pub fn persist_global_if_changed(&mut self, last: Option<u64>) -> u64 {
+        let now = crate::runtime::forms::syscom::global_save_fingerprint(&self.vm.ctx);
+        if last.is_some_and(|last| last != now) {
+            crate::runtime::forms::syscom::write_global_save(&self.vm.ctx);
+        }
+        now
+    }
+
 
     pub fn vm_mut(&mut self) -> &mut SceneVm<'static> {
         &mut self.vm
@@ -1016,16 +1054,17 @@ impl SiglusHost {
                     Ok(true)
                 }
             }
+            SyscomPendingProcKind::OpenConfigDialog => {
+                syscom_form::open_fallback_dialog(&mut self.vm.ctx, proc.kind);
+                Ok(true)
+            }
             SyscomPendingProcKind::OpenConfig => {
                 if self.vm.call_syscom_configured_scene("CONFIG_SCENE")? {
                     self.ensure_requested_script_proc();
                     self.suspend_wait_for_syscom_excall("CONFIG_SCENE");
                     Ok(true)
                 } else {
-                    syscom_form::open_fallback_dialog(
-                        &mut self.vm.ctx,
-                        SyscomPendingProcKind::OpenConfig,
-                    );
+                    syscom_form::open_fallback_dialog(&mut self.vm.ctx, proc.kind);
                     Ok(true)
                 }
             }
@@ -1525,6 +1564,9 @@ impl SiglusHost {
             }
             break;
         }
+        self.vm.ctx.globals.syscom.msg_back_input_suspended =
+            self.vm.ctx.globals.syscom.msg_back_open
+                && self.flow.top().is_some_and(|p| p.ty != ProcType::MsgBack);
         Ok(())
     }
 

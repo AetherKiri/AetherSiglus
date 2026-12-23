@@ -231,6 +231,7 @@ struct SiglusLauncherMain {
     static func main() {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
+        AchievementNotifications.install()
 
         redirectStdoutStderrToLogFile()
         // Do NOT call `finishLaunching()` here.

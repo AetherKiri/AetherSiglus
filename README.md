@@ -1,6 +1,6 @@
 # siglus_rs
 
-<img src="./icon/Icon.png" alt="icon" align="left" width="100" style="margin-right: 10px;" />
+<img src="./crates/siglus_scene_vm/assets/Icon.png" alt="icon" align="left" width="100" style="margin-right: 10px;" />
 
 **siglus_rs** is an unofficial Rust implementation and multi-platform port of SiglusEngine.
 
@@ -8,26 +8,6 @@ This project is non-commercial and intended for research purposes.
 
 Architectural decisions are recorded in [docs/adr](docs/adr/README.md).
 Accepted decisions describe the intended design, not necessarily implemented features.
-
-Siglus applies an **unofficial Unicode cell-spacing extension** automatically.
-It requires no configuration file or activation step on any host.
-
-The extension uses Unicode widths rather than a language whitelist. It handles
-accented alphabetic text, font-measured Greek and Cyrillic, wide CJK, East Asian
-ambiguous punctuation such as Japanese ellipses and dashes, and canonical
-composition of decomposed characters in display runs. Newly handled alphabetic
-characters use their resolved font advances, including fallback fonts, so wide
-glyphs are not forced into overlapping half cells. Messages, names, ruby,
-text objects, choices, backlog, reconstructed choices, and editbox geometry
-share the policy. Editbox movement and deletion use grapheme boundaries.
-Script strings and native UTF-16/width commands retain their original semantics.
-Existing positioned save glyphs retain their coordinates.
-
-This is the cell-spacing stage of [ADR 0001](docs/adr/0001-unicode-text-layout.md),
-not complete Unicode typography. Contextual shaping, bidi, Unicode word/line
-breaking, complex mark attachment, joined emoji, cluster-aware font fallback,
-and lossless save reconstruction for future shaped layouts are still pending.
-Font availability still determines glyph coverage.
 
 <br clear="left"/>
 

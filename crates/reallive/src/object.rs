@@ -137,6 +137,11 @@ pub struct ObjectParams {
     pub z_depth: i32,
     pub quarter_view: i32,
     pub wipe_copy: bool,
+    pub save_children: bool,
+    pub quake: bool,
+    pub mmx: bool,
+    /// None preserves the existing automatic filter on old saves.
+    pub filter: Option<bool>,
     pub text: TextParams,
     pub digits: DigitParams,
     pub drift: DriftParams,
@@ -178,6 +183,10 @@ impl Default for ObjectParams {
             z_depth: 0,
             quarter_view: 0,
             wipe_copy: false,
+            save_children: true,
+            quake: true,
+            mmx: true,
+            filter: None,
             text: TextParams::default(),
             digits: DigitParams::default(),
             drift: DriftParams::default(),
@@ -598,6 +607,8 @@ pub struct Object {
     pub params: ObjectParams,
     pub data: Option<ObjectData>,
     pub animation: Option<Animation>,
+    pub(crate) animation_pause: Option<u64>,
+    pub(crate) kept: Option<(Option<Animation>, i32)>,
     pub mutators: Vec<Mutator>,
     /// Rendered text (key: text parameters) for text objects.
     text_cache: RefCell<Option<(TextParams, Rc<Surface>)>>,
@@ -631,6 +642,8 @@ impl Object {
             params: ObjectParams::default(),
             data: Some(data),
             animation: None,
+            animation_pause: None,
+            kept: None,
             mutators: Vec::new(),
             text_cache: RefCell::new(None),
         }
@@ -641,6 +654,8 @@ impl Object {
             params: ObjectParams::default(),
             data: None,
             animation: None,
+            animation_pause: None,
+            kept: None,
             mutators: Vec::new(),
             text_cache: RefCell::new(None),
         }
@@ -666,16 +681,61 @@ impl Object {
         }
     }
 
+    // 49C900 stores one set of animation parameters and the pattern,
+    // 49CA50 reissues the saved command and clears the saved slot.
+    pub(crate) fn animation_control(&mut self, op: u16, now: u64) {
+        match op {
+            0 => {
+                self.animation = None;
+                self.animation_pause = None;
+            }
+            1 if self.animation.is_some() => {
+                self.animation_pause.get_or_insert(now);
+            }
+            2 => {
+                if let Some(paused) = self.animation_pause.take()
+                    && let Some(anim) = &mut self.animation
+                {
+                    anim.start = anim.start.saturating_add(now.saturating_sub(paused));
+                }
+            }
+            5 if self.kept.is_none()
+                && matches!(
+                    self.data,
+                    Some(ObjectData::Gan { .. } | ObjectData::File { .. })
+                ) =>
+            {
+                self.kept = Some((self.animation.clone(), self.params.pattern));
+            }
+            6 => {
+                if let Some((mut saved, pattern)) = self.kept.take() {
+                    if let Some(anim) = &mut saved {
+                        anim.start = now;
+                        anim.finished = false;
+                    }
+                    self.animation = saved;
+                    self.params.pattern = pattern;
+                    self.animation_pause = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Advances animations and mutators. Returns true if anything changed.
     pub fn update(&mut self, now: u64) -> bool {
-        let mut changed = false;
+        // Weather is clock driven even when no GAN or property animation
+        // is active. Keep it out of is_animating(): object waits must end.
+        let mut changed = self.params.visible
+            && self.params.drift.count > 0
+            && matches!(self.data, Some(ObjectData::Drift { .. }));
         if !self.mutators.is_empty() {
             let params = &mut self.params;
             self.mutators.retain(|mutator| !mutator.apply(params, now));
             changed = true;
         }
         if let Some(animation) = &mut self.animation {
-            if !animation.finished {
+            if self.animation_pause.is_none() && !animation.finished {
                 changed = true;
                 let frames = match self.data.as_ref() {
                     Some(ObjectData::Gan { gan, .. }) => gan
@@ -761,6 +821,7 @@ impl Object {
 
     /// The pattern and GAN offset shown at `now`.
     pub fn current_frame(&self, now: u64) -> (i32, (i32, i32), i32) {
+        let now = self.animation_pause.unwrap_or(now);
         let pattern = self.params.pattern;
         let Some(animation) = &self.animation else {
             return (pattern, (0, 0), 255);
@@ -880,6 +941,49 @@ impl Object {
         Rect::new(x.round() as i32, y.round() as i32, w, h)
     }
 
+    pub(crate) fn child_button_bounds(
+        &self,
+        ctx: &mut RenderContext,
+        parent: &ObjectParams,
+    ) -> Rect {
+        let (ax, ay) = parent.adjust_sum();
+        let (px, py) = (parent.x + ax, parent.y + ay);
+        let clip = self
+            .render_clip(ctx.screen, Some(parent), (px, py))
+            .intersect(&ctx.screen);
+        let (region, offset) = match self.data.as_ref() {
+            Some(ObjectData::File { image, .. } | ObjectData::Gan { image, .. }) => {
+                let (pattern, offset, _) = self.current_frame(ctx.now);
+                if pattern < 0 {
+                    return Rect::new(0, 0, 0, 0);
+                }
+                // Use the normal pattern so hover and press art cannot move the hit area.
+                (image.region(pattern), offset)
+            }
+            Some(ObjectData::Text) => {
+                let surface = self.text_surface(ctx.fonts, ctx.colours);
+                (Region::full(surface.width, surface.height), (0, 0))
+            }
+            _ => {
+                return self
+                    .bounds(ctx.now, ctx.fonts, ctx.colours, (px, py))
+                    .intersect(&clip);
+            }
+        };
+        let p = &self.params;
+        let (ax, ay) = p.adjust_sum();
+        let position = (px + p.x + ax + offset.0, py + p.y + ay + offset.1);
+        self.region_geometry(
+            region,
+            position,
+            (region.origin_x, region.origin_y),
+            parent.scale(),
+        )
+        .map_or(Rect::new(0, 0, 0, 0), |(source, transform)| {
+            transform.bounds(source).intersect(&clip)
+        })
+    }
+
     fn text_surface(&self, fonts: &mut FontSet, colours: &[[u8; 3]]) -> Rc<Surface> {
         let key = self.params.text.clone();
         if let Some((cached_key, surface)) = self.text_cache.borrow().as_ref() {
@@ -898,6 +1002,17 @@ impl Object {
         dst: &mut Surface,
         ctx: &mut RenderContext,
         parent: Option<&ObjectParams>,
+    ) {
+        self.render_offset(dst, ctx, parent, (0, 0), true);
+    }
+
+    pub(crate) fn render_offset(
+        &self,
+        dst: &mut Surface,
+        ctx: &mut RenderContext,
+        parent: Option<&ObjectParams>,
+        shake: (i32, i32),
+        mmx: bool,
     ) {
         let p = &self.params;
         if !p.visible {
@@ -918,13 +1033,14 @@ impl Object {
             }
             None => (0, 0, 255, (1.0, 1.0)),
         };
+        let shift = if p.quake { shake } else { (0, 0) };
+        let (px, py) = if matches!(data, ObjectData::Parent(_)) {
+            (px, py)
+        } else {
+            (px + shift.0, py + shift.1)
+        };
         let mut alpha = p.computed_alpha() * parent_alpha / 255;
-        let mut clip = p.clip.unwrap_or(ctx.screen);
-        if let Some(parent) = parent {
-            if let Some(own) = parent.own_clip {
-                clip = clip.intersect(&Rect::new(px + own.x, py + own.y, own.w, own.h));
-            }
-        }
+        let clip = self.render_clip(ctx.screen, parent, (px, py));
         match data {
             ObjectData::Rect(area) => {
                 // A filter: shade what lies beneath.
@@ -945,7 +1061,7 @@ impl Object {
                 combined.alpha = alpha;
                 combined.adjust_alpha = [255; 8];
                 for child in children.iter().flatten() {
-                    child.render(dst, ctx, Some(&combined));
+                    child.render_offset(dst, ctx, Some(&combined), shift, mmx);
                 }
             }
             ObjectData::Digits { image, .. } => {
@@ -964,6 +1080,7 @@ impl Object {
                             alpha,
                             clip,
                             parent_scale,
+                            mmx,
                         );
                     }
                     x += if p.digits.space > 0 {
@@ -990,6 +1107,7 @@ impl Object {
                     alpha,
                     clip,
                     parent_scale,
+                    mmx,
                 );
             }
             ObjectData::File { image, .. } | ObjectData::Gan { image, .. } => {
@@ -1010,27 +1128,35 @@ impl Object {
                     alpha,
                     clip,
                     parent_scale,
+                    mmx,
                 );
             }
         }
     }
 
-    /// Draws one pattern with the object's transform and colour effects.
-    #[allow(clippy::too_many_arguments)]
-    fn blit_region(
+    fn render_clip(
         &self,
-        dst: &mut Surface,
-        image: &Image,
+        screen: Rect,
+        parent: Option<&ObjectParams>,
+        (px, py): (i32, i32),
+    ) -> Rect {
+        let clip = self.params.clip.unwrap_or(screen);
+        match parent.and_then(|parent| parent.own_clip) {
+            Some(own) => clip.intersect(&Rect::new(px + own.x, py + own.y, own.w, own.h)),
+            None => clip,
+        }
+    }
+
+    fn region_geometry(
+        &self,
         mut region: Region,
         position: (i32, i32),
         pattern_origin: (i32, i32),
-        alpha: i32,
-        clip: Rect,
         parent_scale: (f64, f64),
-    ) {
+    ) -> Option<(Rect, Transform)> {
         let p = &self.params;
-        if alpha <= 0 || region.width() <= 0 || region.height() <= 0 {
-            return;
+        if region.width() <= 0 || region.height() <= 0 {
+            return None;
         }
         if let Some(own) = p.own_clip {
             // Own clipping is expressed relative to the pattern.
@@ -1055,28 +1181,55 @@ impl Object {
             f64::from(position.1 + pivot.1 - anchor.1),
         );
         let transform = Transform::new(origin, dest, f64::from(p.rotation) / 10.0, scale);
+        let source = Rect::from_corners(region.x1, region.y1, region.x2, region.y2);
+        Some((source, transform))
+    }
+
+    /// Draws one pattern with the object's transform and colour effects.
+    #[allow(clippy::too_many_arguments)]
+    fn blit_region(
+        &self,
+        dst: &mut Surface,
+        image: &Image,
+        region: Region,
+        position: (i32, i32),
+        pattern_origin: (i32, i32),
+        alpha: i32,
+        clip: Rect,
+        parent_scale: (f64, f64),
+        mmx: bool,
+    ) {
+        if alpha <= 0 {
+            return;
+        }
+        let Some((src_rect, transform)) =
+            self.region_geometry(region, position, pattern_origin, parent_scale)
+        else {
+            return;
+        };
+        let p = &self.params;
         let bitmap = &image.surface;
         let blend = match p.composite {
             1 => Blend::MaskAdd,
             2 => Blend::MaskSub,
             _ => Blend::Mask,
         };
-        let src_rect = Rect::from_corners(region.x1, region.y1, region.x2, region.y2);
-        if p.has_effects() {
-            let params = p.clone();
-            let shade = move |px: [u8; 4]| params.shade(px);
-            dst.draw_transformed(
-                bitmap,
-                src_rect,
-                &transform,
-                clip,
-                alpha as u8,
-                blend,
-                Some(&shade),
-            );
-        } else {
-            dst.draw_transformed(bitmap, src_rect, &transform, clip, alpha as u8, blend, None);
-        }
+        let shade = |pixel| p.shade(pixel);
+        let tint = p
+            .has_effects()
+            .then_some(&shade as &dyn Fn([u8; 4]) -> [u8; 4]);
+        dst.draw_sampled(
+            bitmap,
+            src_rect,
+            &transform,
+            clip,
+            alpha as u8,
+            blend,
+            tint,
+            // Max 4183B0: the four gates enable filtered scaling and rotation.
+            mmx && p.mmx && p.filter.unwrap_or(true),
+            mmx && p.mmx,
+        );
     }
 
     fn render_drift(
@@ -1106,11 +1259,21 @@ impl Object {
             let cycle = (now + phase) / fall_time;
             let x0 = area.x + (rand(2 + cycle) % area.w.max(1) as u64) as i32;
             let y = area.y + (t as i64 * i64::from(area.h) / fall_time as i64) as i32;
-            let sway = if d.use_drift != 0 && d.amplitude != 0 && d.period > 0 {
+            let sway = if d.amplitude != 0 && d.period > 0 {
                 let angle = (now + phase) as f64 / f64::from(d.period) * std::f64::consts::TAU;
                 (angle.sin() * f64::from(d.amplitude)) as i32
             } else {
                 0
+            };
+            let x = if d.use_drift != 0 && d.drift_speed != 0 && area.w > 0 {
+                let period = u64::from(d.drift_speed.unsigned_abs());
+                let delta = ((now % period) * area.w as u64 / period) as i64;
+                area.x
+                    + (i64::from(x0 - area.x) + i64::from(sway)
+                        - delta * i64::from(d.drift_speed.signum()))
+                    .rem_euclid(i64::from(area.w)) as i32
+            } else {
+                x0 + sway
             };
             let pattern = if d.use_animation != 0 && d.end_pattern >= d.start_pattern {
                 let frames = (d.end_pattern - d.start_pattern + 1) as u64;
@@ -1121,8 +1284,7 @@ impl Object {
             };
             let region = image.region(pattern);
             let src = Rect::from_corners(region.x1, region.y1, region.x2, region.y2);
-            let transform =
-                Transform::translation(f64::from(x0 + sway - src.x), f64::from(y - src.y));
+            let transform = Transform::translation(f64::from(x - src.x), f64::from(y - src.y));
             dst.draw_transformed(
                 bitmap,
                 src,

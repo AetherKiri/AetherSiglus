@@ -4,8 +4,10 @@
 //! commands are script procedures entered by `SceneVm` through Scene.pck.
 
 pub mod capture_flags;
+mod achievement;
 mod button_navigation;
 pub mod constants;
+mod controller;
 use crate::perf_flags;
 pub mod forms;
 pub mod graphics;
@@ -376,6 +378,10 @@ pub struct CommandContext {
     pub se: SeEngine,
 
     pub movie: MovieManager,
+    #[cfg(target_os = "windows")]
+    pub(crate) achievement_icon: achievement::Icon,
+    #[cfg(target_os = "windows")]
+    pub desktop_window: Option<&'static winit::window::Window>,
 
     /// Runtime numeric constants (form/element/op codes).
     pub ids: constants::RuntimeConstants,
@@ -393,6 +399,8 @@ pub struct CommandContext {
     /// Script-visible input state (`Gp_script_input` in the original engine).
     pub script_input: input::InputState,
     pub(crate) save_headers: save_header_cache::SaveHeaderCache,
+    pub pending_cursor_position: Option<(i32, i32)>,
+    controller: controller::Bindings,
 
     /// Current render target size (used for UI layout).
     pub screen_w: u32,
@@ -683,6 +691,25 @@ impl CommandContext {
 
     fn read_skip_enabled(&self) -> bool {
         self.globals.syscom.read_skip.check_enabled() != 0 && self.current_message_skippable()
+    }
+
+    pub(crate) fn refresh_syscom_button_availability(&mut self) {
+        let save_available = self
+            .local_save_snapshot
+            .as_ref()
+            .is_some_and(|s| !s.local_stream.is_empty())
+            || self.pending_auto_savepoint;
+        let return_sel_available = self.last_selection_save().is_some();
+        let read_skip_available = self.current_message_skippable();
+        let koe_replay_available = self.globals.script.cur_koe_no >= 0;
+        if !self.globals.syscom.quick_save_slots_synced {
+            forms::syscom::sync_save_slots_from_disk(self, true);
+        }
+        let syscom = &mut self.globals.syscom;
+        syscom.runtime_save_available = save_available;
+        syscom.runtime_return_sel_available = return_sel_available;
+        syscom.runtime_read_skip_available = read_skip_available;
+        syscom.runtime_koe_replay_available = koe_replay_available;
     }
 
     // eng_etc.cpp checks the flag before PRINT commits it at clear-ready.
@@ -1058,18 +1085,42 @@ impl CommandContext {
         {
             return true;
         }
-        if self.globals.screen_forms.values().any(|screen| {
-            screen.effect_list.iter().any(screen_effect_needs_tick)
-                || screen.quake_list.iter().any(|q| q.is_active())
-                || screen.shake.is_active()
-        }) {
-            return true;
+        if !self.globals.script.time_stop_flag {
+            if self.globals.mask_lists.values().any(|list| {
+                list.masks.iter().any(|mask| {
+                    mask.x_event.check_event()
+                        || mask.y_event.check_event()
+                        || mask.script_events.values().any(|ev| ev.check_event())
+                })
+            }) || self.globals.screen_forms.values().any(|screen| {
+                screen.effect_list.iter().any(screen_effect_needs_tick)
+                    || screen.quake_list.iter().any(|q| q.is_active())
+                    || screen.shake.is_active()
+            }) {
+                return true;
+            }
         }
         let wipe_active = self.globals.wipe.is_some();
         let mwnd_ui_state = self
             .ui
             .current_mwnd_window_render_state(self.screen_w, self.screen_h);
-        self.globals.stage_forms.values().any(|stage| {
+        self.globals.stage_forms.iter().any(|(&form_id, stage)| {
+            let advances = is_excall_stage_form(self, form_id)
+                || (!self.globals.script.time_stop_flag
+                    && !self.globals.script.stage_time_stop_flag);
+            let active = |idx| idx != TNM_STAGE_NEXT_I64 || wipe_active;
+            if advances
+                && (stage.world_lists.iter().any(|(&idx, worlds)| {
+                    active(idx) && worlds.iter().any(globals::WorldState::camera_needs_tick)
+                }) || stage.effect_lists.iter().any(|(&idx, effects)| {
+                    active(idx) && effects.iter().any(screen_effect_needs_tick)
+                }) || stage
+                    .quake_lists
+                    .iter()
+                    .any(|(&idx, quakes)| active(idx) && quakes.iter().any(|q| q.is_active())))
+            {
+                return true;
+            }
             stage.object_lists.iter().any(|(&stage_idx, list)| {
                 if stage_idx == TNM_STAGE_NEXT_I64 && !wipe_active {
                     return false;
@@ -1238,7 +1289,8 @@ impl CommandContext {
         if script.skip_disable {
             return false;
         }
-        self.globals.skip_because_skip_trigger || self.globals.syscom.read_skip.onoff
+        self.globals.skip_because_skip_trigger
+            || (self.globals.syscom.read_skip.onoff && self.current_message_skippable())
     }
 
     pub(crate) fn runtime_is_auto_mode(&self) -> bool {
@@ -1575,6 +1627,10 @@ impl CommandContext {
             pcm: PcmEngine::new(project_dir.clone()),
             se: SeEngine::new(project_dir.clone()),
             movie: MovieManager::new(project_dir.clone()),
+            #[cfg(target_os = "windows")]
+            achievement_icon: Default::default(),
+            #[cfg(target_os = "windows")]
+            desktop_window: None,
             project_dir,
             emote_key,
             solid_white,
@@ -1593,6 +1649,8 @@ impl CommandContext {
             input: input::InputState::default(),
             script_input: input::InputState::default(),
             save_headers: save_header_cache::SaveHeaderCache::default(),
+            pending_cursor_position: None,
+            controller: Default::default(),
             wait: wait::VmWait::default(),
             host_flow_snapshot: None,
             proc_generation: 0,
@@ -2453,6 +2511,7 @@ impl CommandContext {
     }
 
     fn update_object_button_hover(&mut self) {
+        self.refresh_syscom_button_availability();
         if !self.input.has_mouse_position() {
             return;
         }
@@ -3652,6 +3711,9 @@ impl CommandContext {
     }
 
     pub fn on_key_down(&mut self, k: input::VmKey) {
+        if self.controller.keyboard_event(k, true) {
+            return;
+        }
         self.on_key_down_inner(k, false);
     }
 
@@ -3815,6 +3877,9 @@ impl CommandContext {
     }
 
     pub fn on_key_up(&mut self, k: input::VmKey) {
+        if self.controller.keyboard_event(k, false) {
+            return;
+        }
         self.cancel_pending_editbox_composition();
         if self.is_vm_key_disabled(k) {
             return;
@@ -4091,7 +4156,7 @@ impl CommandContext {
         if self.handle_system_messagebox_click(b) {
             return;
         }
-        if self.globals.syscom.msg_back_open {
+        if self.msg_back_input_active() {
             self.input.on_mouse_down(b);
             self.handle_msg_back_mouse_down(b);
             return;
@@ -4316,7 +4381,7 @@ impl CommandContext {
 
     pub fn on_mouse_wheel(&mut self, delta_y: i32) {
         self.input.on_mouse_wheel(delta_y);
-        if self.globals.syscom.msg_back_open {
+        if self.msg_back_input_active() {
             if delta_y > 0 {
                 self.msg_back_target_up();
             } else if delta_y < 0 {
@@ -4701,6 +4766,7 @@ impl CommandContext {
     }
 
     pub fn tick_frame(&mut self) {
+        self.refresh_syscom_button_availability();
         let now = crate::platform_time::Instant::now();
         let last = self.frame_clock_last.replace(now);
         // Keep glyph-atlas synthesis on the face the engine currently draws
@@ -4878,7 +4944,9 @@ impl CommandContext {
             eprintln!("[SG_CTX_TICK] after sync_weather_objects");
         }
         pcmevent_form::tick_all(self, game_delta_ms, real_delta_ms);
-        let _ = self.bgm.tick(&mut self.audio);
+        if let Err(err) = self.bgm.tick(&mut self.audio) {
+            log::warn!("BGM tick failed: {err:#}");
+        }
         self.pcm.tick();
         self.koe.tick(&mut self.audio);
         syscom_form::update_audio_routing(self, real_delta_ms, false);
@@ -6124,8 +6192,13 @@ impl CommandContext {
         self.msg_back_initialize_open_state(&layout);
     }
 
+    fn msg_back_input_active(&self) -> bool {
+        self.globals.syscom.msg_back_open && !self.globals.syscom.msg_back_input_suspended
+    }
+
     fn close_msg_back_proc(&mut self) {
         self.globals.syscom.msg_back_open = false;
+        self.globals.syscom.msg_back_input_suspended = false;
         self.globals.syscom.msg_back_slider_dragging = false;
         self.globals.syscom.msg_back_content_dragging = false;
         self.globals.syscom.msg_back_proc_initialized = false;
@@ -6134,7 +6207,7 @@ impl CommandContext {
     }
 
     fn handle_msg_back_key(&mut self, k: input::VmKey) -> bool {
-        if !self.globals.syscom.msg_back_open {
+        if !self.msg_back_input_active() {
             return false;
         }
         match k {
@@ -6162,8 +6235,50 @@ impl CommandContext {
         true
     }
 
+    fn trigger_msg_back_load(&mut self, tid: [u16; 7]) {
+        self.globals.syscom.msg_back_load_tid = tid;
+        let load_call = self.tables.gameexe.as_ref().and_then(|cfg| {
+            let scn = cfg.get_item_unquoted("MSGBK.LOAD_CALL", 0)?.trim();
+            if scn.is_empty() {
+                return None;
+            }
+            let cmd = cfg
+                .get_item_unquoted("MSGBK.LOAD_CALL", 1)
+                .map(str::trim)
+                .unwrap_or("");
+            Some((scn.to_string(), cmd.to_string()))
+        });
+        if let Some((scn_name, cmd_name)) = load_call {
+            // Keep the backlog open behind the game's custom confirmation
+            // dialog so canceling returns straight to it.
+            self.globals
+                .pending_button_actions
+                .push(globals::PendingButtonAction {
+                    kind: globals::PendingButtonActionKind::UserCall {
+                        scn_name,
+                        cmd_name,
+                        z_no: 0,
+                    },
+                });
+        } else {
+            // C_elm_msg_back::load_call() invokes
+            // tnm_syscom_msgbk_load(tid, true, true, true).
+            self.globals.syscom.pending_proc = Some(globals::SyscomPendingProc {
+                kind: globals::SyscomPendingProcKind::BacklogLoad,
+                warning: forms::syscom::saveload_alert_on(self),
+                se_play: true,
+                fade_out: true,
+                leave_msgbk: false,
+                save_id: 0,
+                save_tid: Some(tid),
+                script_result: false,
+            });
+            self.close_msg_back_proc();
+        }
+    }
+
     fn handle_msg_back_mouse_down(&mut self, b: input::VmMouseButton) -> bool {
-        if !self.globals.syscom.msg_back_open {
+        if !self.msg_back_input_active() {
             return false;
         }
         match b {
@@ -6185,20 +6300,7 @@ impl CommandContext {
                             .filter(|entry| entry.save_id_check_flag && entry.save_id != [0; 7])
                             .map(|entry| entry.save_id);
                         if let Some(tid) = tid {
-                            // C_elm_msg_back::load_call() invokes
-                            // tnm_syscom_msgbk_load(tid, true, true, true).
-                            self.globals.syscom.msg_back_load_tid = tid;
-                            self.globals.syscom.pending_proc = Some(globals::SyscomPendingProc {
-                                kind: globals::SyscomPendingProcKind::BacklogLoad,
-                                warning: forms::syscom::saveload_alert_on(self),
-                                se_play: true,
-                                fade_out: true,
-                                leave_msgbk: false,
-                                save_id: 0,
-                                save_tid: Some(tid),
-                                script_result: false,
-                            });
-                            self.close_msg_back_proc();
+                            self.trigger_msg_back_load(tid);
                         }
                     }
                     Some(ui::MsgBackHitAction::Slider) => {
@@ -6224,7 +6326,7 @@ impl CommandContext {
     }
 
     fn handle_msg_back_mouse_up(&mut self, b: input::VmMouseButton) -> bool {
-        if !self.globals.syscom.msg_back_open {
+        if !self.msg_back_input_active() {
             return false;
         }
         if matches!(b, input::VmMouseButton::Left) {
@@ -6235,7 +6337,7 @@ impl CommandContext {
     }
 
     fn handle_msg_back_mouse_move(&mut self) -> bool {
-        if !self.globals.syscom.msg_back_open {
+        if !self.msg_back_input_active() {
             return false;
         }
         if self.globals.syscom.msg_back_slider_dragging {
@@ -7603,6 +7705,11 @@ impl CommandContext {
                         name_filter_config_color: m.name_filter_config_color,
                         name_filter_config_tr: m.name_filter_config_tr,
                         name_waku_no: m.name_waku_no,
+                        name_waku_extend_type: m
+                            .name_waku_no
+                            .and_then(|no| usize::try_from(no).ok())
+                            .and_then(|no| self.tables.waku_templates.get(no))
+                            .map_or(0, |waku| waku.extend_type),
                         face_file: (!m.face_file.is_empty()).then(|| m.face_file.clone()),
                         face_no: m.face_no,
                         rep_pos: m.rep_pos,
@@ -7651,6 +7758,7 @@ impl CommandContext {
                         slide_time: m.slide_time,
                         vertical_writing: m.vertical_writing,
                         name_text: m.name_text.clone(),
+                        name_appear: m.name_appear,
                         name_extend_type: m.name_extend_type,
                         name_window_align: m.name_window_align,
                         name_window_pos: m.name_window_pos,
@@ -8010,7 +8118,6 @@ impl CommandContext {
             return;
         }
         let file_name = file_name.expect("checked global movie file name");
-
         if let Some(id) = self.globals.mov.audio_id {
             if let Some(position_ms) = self.movie.audio_playback_position_ms(id) {
                 self.globals.mov.timer_ms = position_ms;
@@ -9599,16 +9706,30 @@ fn syscom_feature_enabled_for_button(
 ) -> bool {
     match button.sys_type {
         TNM_SYSCOM_TYPE_NONE => true,
-        TNM_SYSCOM_TYPE_SAVE => syscom.save_feature.check_enabled() != 0,
+        TNM_SYSCOM_TYPE_SAVE => {
+            syscom.save_feature.check_enabled() != 0 && syscom.runtime_save_available
+        }
         TNM_SYSCOM_TYPE_LOAD => syscom.load_feature.check_enabled() != 0,
-        TNM_SYSCOM_TYPE_READ_SKIP => syscom.read_skip.check_enabled() != 0,
+        TNM_SYSCOM_TYPE_READ_SKIP => {
+            syscom.read_skip.check_enabled() != 0 && syscom.runtime_read_skip_available
+        }
         TNM_SYSCOM_TYPE_AUTO_MODE => syscom.auto_mode.check_enabled() != 0,
-        TNM_SYSCOM_TYPE_RETURN_SEL => syscom.return_to_sel.check_enabled() != 0,
+        TNM_SYSCOM_TYPE_RETURN_SEL => {
+            syscom.return_to_sel.check_enabled() != 0 && syscom.runtime_return_sel_available
+        }
         TNM_SYSCOM_TYPE_HIDE_MWND => syscom.hide_mwnd.check_enabled() != 0,
         TNM_SYSCOM_TYPE_MSG_BACK => syscom.msg_back.check_enabled() != 0,
-        TNM_SYSCOM_TYPE_KOE_PLAY => true,
-        TNM_SYSCOM_TYPE_QUICK_SAVE => syscom.save_feature.check_enabled() != 0,
-        TNM_SYSCOM_TYPE_QUICK_LOAD => syscom.load_feature.check_enabled() != 0,
+        TNM_SYSCOM_TYPE_KOE_PLAY => syscom.runtime_koe_replay_available,
+        TNM_SYSCOM_TYPE_QUICK_SAVE => {
+            syscom.save_feature.check_enabled() != 0 && syscom.runtime_save_available
+        }
+        TNM_SYSCOM_TYPE_QUICK_LOAD => {
+            syscom.load_feature.check_enabled() != 0
+                && usize::try_from(button.sys_type_opt)
+                    .ok()
+                    .and_then(|idx| syscom.quick_save_slots.get(idx))
+                    .is_some_and(|slot| slot.exist)
+        }
         TNM_SYSCOM_TYPE_CONFIG => true,
         TNM_SYSCOM_TYPE_LOCAL_EXTRA_SWITCH => syscom.local_extra_switch.check_enabled() != 0,
         TNM_SYSCOM_TYPE_LOCAL_EXTRA_MODE => syscom.local_extra_mode.check_enabled() != 0,
@@ -16674,10 +16795,13 @@ mod selection_tests {
 #[cfg(test)]
 mod skip_message_wait_tests {
     use super::{
-        CommandContext, Value, VmCallMeta,
+        CommandContext, TNM_SYSCOM_TYPE_KOE_PLAY, TNM_SYSCOM_TYPE_QUICK_LOAD,
+        TNM_SYSCOM_TYPE_QUICK_SAVE, TNM_SYSCOM_TYPE_READ_SKIP, TNM_SYSCOM_TYPE_RETURN_SEL,
+        TNM_SYSCOM_TYPE_SAVE, Value, VmCallMeta,
         forms::{codes::*, script, stage, syscom},
         globals,
         input::{VmKey, VmMouseButton},
+        syscom_feature_enabled_for_button,
     };
 
     fn run_script(ctx: &mut CommandContext, op: i32) -> i64 {
@@ -16779,6 +16903,7 @@ mod skip_message_wait_tests {
         assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 0);
         ctx.globals.script.auto_mode_flag = true;
         assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 0);
+        ctx.globals.script.skip_unread_message = true;
         ctx.globals.syscom.read_skip.onoff = true;
         assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 1);
         ctx.globals.syscom.msg_back_open = true;
@@ -16865,6 +16990,7 @@ mod skip_message_wait_tests {
     #[test]
     fn read_skip_reveals_then_consumes_message_wait() {
         let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.globals.script.skip_unread_message = true;
         ctx.globals.syscom.read_skip.onoff = true;
         ctx.globals.script.msg_speed = 20;
         ctx.ui.set_message("skip me".to_string());
@@ -16879,6 +17005,114 @@ mod skip_message_wait_tests {
         assert!(
             !ctx.ui.message_waiting(),
             "second skip frame must unblock VM"
+        );
+    }
+
+    #[test]
+    fn read_skip_and_syscom_toolbar_buttons_respect_runtime_availability() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.update_message_read_flag(1, 1);
+        ctx.globals.syscom.read_skip.onoff = true;
+        assert!(
+            !ctx.runtime_is_skipping(),
+            "unread lines must not skip even if read_skip.onoff remained set"
+        );
+
+        ctx.refresh_syscom_button_availability();
+        for sys_type in [
+            TNM_SYSCOM_TYPE_SAVE,
+            TNM_SYSCOM_TYPE_QUICK_SAVE,
+            TNM_SYSCOM_TYPE_QUICK_LOAD,
+            TNM_SYSCOM_TYPE_RETURN_SEL,
+            TNM_SYSCOM_TYPE_READ_SKIP,
+            TNM_SYSCOM_TYPE_KOE_PLAY,
+        ] {
+            let btn = globals::ObjectButtonState {
+                enabled: true,
+                sys_type,
+                sys_type_opt: 0,
+                ..Default::default()
+            };
+            assert!(
+                !syscom_feature_enabled_for_button(&ctx.globals.syscom, &btn),
+                "button sys_type={sys_type} should be disabled when unavailable"
+            );
+        }
+
+        ctx.globals.set_read_flag(1, 1);
+        ctx.globals.script.cur_koe_no = 42;
+        ctx.pending_auto_savepoint = true;
+        let mut sel = crate::original_save::OriginalLocalSaveEnvelope::empty_from_slot(
+            &globals::SaveSlotState::default(),
+        );
+        sel.save_id = [1; 7];
+        ctx.globals.syscom.sel_save_ids.push(sel.save_id);
+        ctx.selection_saves.push(sel);
+        ctx.globals.syscom.quick_save_slots = vec![globals::SaveSlotState {
+            exist: true,
+            ..Default::default()
+        }];
+        ctx.globals.syscom.quick_save_slots_synced = true;
+        ctx.refresh_syscom_button_availability();
+        assert!(ctx.runtime_is_skipping());
+        for sys_type in [
+            TNM_SYSCOM_TYPE_SAVE,
+            TNM_SYSCOM_TYPE_QUICK_SAVE,
+            TNM_SYSCOM_TYPE_QUICK_LOAD,
+            TNM_SYSCOM_TYPE_RETURN_SEL,
+            TNM_SYSCOM_TYPE_READ_SKIP,
+            TNM_SYSCOM_TYPE_KOE_PLAY,
+        ] {
+            let btn = globals::ObjectButtonState {
+                enabled: true,
+                sys_type,
+                sys_type_opt: 0,
+                ..Default::default()
+            };
+            assert!(
+                syscom_feature_enabled_for_button(&ctx.globals.syscom, &btn),
+                "button sys_type={sys_type} should be enabled when available"
+            );
+        }
+    }
+
+    #[test]
+    fn msg_back_load_prefers_configured_load_call_and_keeps_backlog_open() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.tables.gameexe = Some(siglus_assets::gameexe::GameexeConfig::from_text(
+            "#MSGBK.LOAD_CALL = \"__sys_dialog\", \"$$call_backlog_jump_dialog\"\n",
+        ));
+        ctx.globals.syscom.msg_back_open = true;
+        ctx.globals.syscom.msg_back_input_suspended = true;
+        assert!(!ctx.handle_msg_back_mouse_down(VmMouseButton::Left));
+        assert!(!ctx.handle_msg_back_mouse_up(VmMouseButton::Left));
+        assert!(!ctx.handle_msg_back_mouse_move());
+        assert!(!ctx.handle_msg_back_key(VmKey::Escape));
+        ctx.globals.syscom.msg_back_input_suspended = false;
+        ctx.trigger_msg_back_load([1, 2, 3, 4, 5, 6, 7]);
+        assert!(ctx.globals.syscom.msg_back_open);
+        assert_eq!(ctx.globals.syscom.msg_back_load_tid, [1, 2, 3, 4, 5, 6, 7]);
+        assert!(ctx.globals.syscom.pending_proc.is_none());
+        let action = ctx.globals.pending_button_actions.pop().unwrap();
+        match action.kind {
+            globals::PendingButtonActionKind::UserCall {
+                scn_name,
+                cmd_name,
+                z_no,
+            } => {
+                assert_eq!(scn_name, "__sys_dialog");
+                assert_eq!(cmd_name, "$$call_backlog_jump_dialog");
+                assert_eq!(z_no, 0);
+            }
+            other => panic!("expected UserCall, got {other:?}"),
+        }
+
+        ctx.tables.gameexe = None;
+        ctx.trigger_msg_back_load([7, 6, 5, 4, 3, 2, 1]);
+        assert!(!ctx.globals.syscom.msg_back_open);
+        assert_eq!(
+            ctx.globals.syscom.pending_proc.as_ref().map(|p| p.kind),
+            Some(globals::SyscomPendingProcKind::BacklogLoad)
         );
     }
 
