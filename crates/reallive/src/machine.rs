@@ -117,6 +117,7 @@ pub struct Machine {
     pub mark_savepoints: bool,
     /// Set by opcodes that must end the current frame (e.g. `refresh`).
     pub yield_frame: bool,
+    cursor_poll: Option<(i32, usize, usize)>,
     /// Stop on the first runtime error instead of skipping the instruction.
     pub halt_on_error: bool,
     /// `SetInterrupt(scenario, entrypoint)`: called once per frame.
@@ -178,6 +179,7 @@ impl Machine {
             savepoint_stack: Vec::new(),
             mark_savepoints: true,
             yield_frame: false,
+            cursor_poll: None,
             halt_on_error: false,
             interrupt: None,
             in_interrupt: false,
@@ -492,10 +494,24 @@ impl Machine {
 
     // ---- execution ------------------------------------------------------
 
+    /// Limit tight loops at the same GetCursorPos instruction. Short loops
+    /// and separate poll sites can still complete in a single frame.
+    pub(crate) fn cursor_poll_exhausted(&mut self) -> bool {
+        const POLLS_PER_FRAME: usize = 32;
+        let site = (self.scene_number(), self.frame().ip);
+        let count = match self.cursor_poll {
+            Some((scene, ip, count)) if (scene, ip) == site => count,
+            _ => 0,
+        };
+        self.cursor_poll = Some((site.0, site.1, count + 1));
+        count >= POLLS_PER_FRAME
+    }
+
     /// Runs until a long operation needs another frame, the machine halts,
     /// or the instruction budget is spent.
     pub fn run(&mut self) {
         self.yield_frame = false;
+        self.cursor_poll = None;
         for _ in 0..INSTRUCTION_BUDGET {
             if self.halted || self.yield_frame {
                 return;

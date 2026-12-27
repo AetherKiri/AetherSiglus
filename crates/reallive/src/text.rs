@@ -240,6 +240,16 @@ pub struct WindowState {
     pub koe_markers: Vec<(i32, i32, i32)>,
 }
 
+impl WindowState {
+    fn empty(window: &WindowConfig) -> Self {
+        // Match clear_window when replaying the first line after a load.
+        Self {
+            y: window.luby_size,
+            ..Self::default()
+        }
+    }
+}
+
 /// One screen of text kept for the message backlog.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BacklogPage {
@@ -291,8 +301,8 @@ impl TextSystem {
             .collect();
         let savepoint_positions = windows.iter().map(|w| w.pos).collect();
         Self {
+            states: windows.iter().map(WindowState::empty).collect(),
             windows,
-            states: vec![WindowState::default(); WINDOW_COUNT],
             active: 0,
             fast_text: false,
             speed_override: None,
@@ -359,8 +369,8 @@ impl TextSystem {
     }
 
     pub fn reset(&mut self) {
-        for state in &mut self.states {
-            *state = WindowState::default();
+        for (state, window) in self.states.iter_mut().zip(&self.windows) {
+            *state = WindowState::empty(window);
         }
         self.active = 0;
         self.current_page = BacklogPage::default();

@@ -535,14 +535,19 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         }
         // GetCursorPos(x, y, button1, button2) / GetCursorPos(x, y)
         133 | 202 | 138 => {
+            // Script-drawn menus can spin on GetCursorPos without a wait.
+            // Input is delivered between frames. Leave the next poll at the
+            // current IP so it reads fresh coordinates and button edges.
+            if machine.cursor_poll_exhausted() {
+                machine.yield_frame = true;
+                return Ok(Next::Jumped);
+            }
             let (x, y) = machine.sys.input.mouse;
             // 1 pressed, 2 released (a click) until `FlushClick`.
             let buttons = machine.sys.input.button_state;
-            let mut values = vec![x, y];
-            if op.opcode == 133 {
-                values.extend(buttons);
-            }
-            write_targets(machine, command, 0, &values)?;
+            let values = [x, y, buttons[0], buttons[1]];
+            let count = if op.opcode == 133 { 4 } else { 2 };
+            write_targets(machine, command, 0, &values[..count])?;
         }
         // SET_WAIP_WINDOWCLOSE_ON / _OFF, SET_GRPCOM_WINDOWCLOSE_ON / _OFF
         210 => machine.sys.wipe_closes_windows = true,
