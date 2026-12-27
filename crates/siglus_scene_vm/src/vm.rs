@@ -354,7 +354,6 @@ pub struct SceneVm<'a> {
     /// Process-local copies of C++ `Gp_backlog_save->map`. These snapshots are
     /// intentionally not written into normal save files; only their S_tid is
     /// attached to message history, exactly like the original engine.
-    backlog_saves: HashMap<[u16; 7], runtime::LocalSaveSnapshot>,
     current_scene_no: Option<usize>,
     current_scene_name: Option<String>,
     current_line_no: i32,
@@ -631,7 +630,6 @@ impl<'a> SceneVm<'a> {
             scene_user_props: BTreeMap::new(),
             scene_stack: Vec::new(),
             suspended_scene_request: None,
-            backlog_saves: HashMap::new(),
             current_scene_no: None,
             current_scene_name: None,
             current_line_no: -1,
@@ -681,7 +679,6 @@ impl<'a> SceneVm<'a> {
             scene_user_props: BTreeMap::new(),
             scene_stack: Vec::new(),
             suspended_scene_request: None,
-            backlog_saves: HashMap::new(),
             current_scene_no: None,
             current_scene_name: None,
             current_line_no: -1,
@@ -3256,11 +3253,57 @@ impl<'a> SceneVm<'a> {
                 Value::Int(1),
                 Value::Int(1),
             ],
-            12 | 14 => vec![
+            12 => vec![
                 Value::Int(sys_type_opt),
                 Value::Int(if mode == 0 { 1 } else { 0 }),
             ],
-            13 | 15 => vec![Value::Int(sys_type_opt), Value::Int(mode + 1)],
+            14 => {
+                let Some(&on) = self
+                    .ctx
+                    .globals
+                    .syscom
+                    .original_config
+                    .global_extra_switch_flag
+                    .get(sys_type_opt as usize)
+                else {
+                    return Ok(());
+                };
+                vec![Value::Int(sys_type_opt), Value::Int(i64::from(!on))]
+            }
+            13 | 15 => {
+                let index = sys_type_opt as usize;
+                let st = &self.ctx.globals.syscom;
+                // C_elm_object::check_button_action increments the current slot,
+                // wrapping at its own Gameexe item count.
+                let (current, prefix, default_count) = if sys_type == 13 {
+                    let Some(slot) = st.local_extra_modes.get(index) else {
+                        return Ok(());
+                    };
+                    (slot.value, "SYSCOMMENU.LOCAL_EXTRA_MODE", 3)
+                } else {
+                    let Some(&value) = st.original_config.global_extra_mode_flag.get(index) else {
+                        return Ok(());
+                    };
+                    (
+                        value,
+                        "CONFIG.GLOBAL_EXTRA_MODE",
+                        if index < 2 { 3 } else { 1 },
+                    )
+                };
+                let count = self
+                    .ctx
+                    .tables
+                    .gameexe
+                    .as_ref()
+                    .and_then(|cfg| cfg.get_indexed_field_unquoted(prefix, index, "ITEM_CNT"))
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(default_count);
+                vec![
+                    Value::Int(sys_type_opt),
+                    Value::Int(current.wrapping_add(1) % count),
+                ]
+            }
             _ => Vec::new(),
         };
         if trace {
@@ -8250,12 +8293,17 @@ impl<'a> SceneVm<'a> {
         out
     }
 
-    /// Raw size of the newest `C_tnm_local_data_pod` layout this reader models.
-    /// Older engine builds serialize a shorter POD; the size is detected per
-    /// save because the following fields are self-describing.
+    /// Prefer the established layouts before probing the 360-byte variant.
+    /// The following stack and menu records must line up at the chosen offset.
     fn detect_local_pod_size(rd: &crate::original_save::OriginalStreamReader<'_>) -> Option<usize> {
         const CANDIDATES: [usize; 7] = [LOCAL_POD_LAYOUT_SIZE, 340, 344, 348, 352, 332, 336];
-        let start = rd.position();
+        // The menu toggles alone can look valid four bytes early. Check all
+        // seven absolute flag boundaries before falling back to inline arrays.
+        if let Some(size) = CANDIDATES.into_iter().chain([360])
+            .find(|&size| rd.check_local_layout(true, size).is_ok())
+        {
+            return Some(size);
+        }
         for size in CANDIDATES {
             let mut probe = rd.clone();
             if probe.skip(size).is_err() {
@@ -8265,7 +8313,6 @@ impl<'a> SceneVm<'a> {
                 return Some(size);
             }
         }
-        let _ = start;
         None
     }
 
@@ -8348,6 +8395,7 @@ impl<'a> SceneVm<'a> {
         // right size, and a wrong size makes the tail reader run off the end.
         let pod_start = rd.position();
         let pod_size = Self::detect_local_pod_size(rd).unwrap_or(LOCAL_POD_LAYOUT_SIZE);
+        rd.extended_native = pod_size == 360;
         let detailed_layout = pod_size >= LOCAL_POD_LAYOUT_SIZE;
         let script = &mut self.ctx.globals.script;
 
@@ -8423,6 +8471,10 @@ impl<'a> SceneVm<'a> {
 
         script.quake_stop_flag = rd.bool()?;
         script.emote_mouth_stop_flag = rd.bool()?;
+        if rd.extended_native {
+            // The 360-byte settings record has a sentinel before the savepoint flags.
+            rd.skip(4)?;
+        }
         self.ctx.globals.cg_table_off = rd.bool()?;
         script.bgmfade_flag = rd.bool()?;
         script.dont_set_save_point = rd.bool()?;
@@ -9255,7 +9307,7 @@ impl<'a> SceneVm<'a> {
             Self::save_i32(obj.rect_param.top),
             Self::save_i32(obj.rect_param.right),
             Self::save_i32(obj.rect_param.bottom),
-            Self::save_i32(obj.rect_param.color_argb),
+            obj.rect_param.color_argb as i32,
         ]);
         // C_elm_object_param_string.
         w.push_i32s(&[
@@ -9461,7 +9513,7 @@ impl<'a> SceneVm<'a> {
         obj.rect_param.top = rd.i32()? as i64;
         obj.rect_param.right = rd.i32()? as i64;
         obj.rect_param.bottom = rd.i32()? as i64;
-        obj.rect_param.color_argb = rd.i32()? as i64;
+        obj.rect_param.color_argb = rd.i32()? as u32;
         obj.string_param.moji_size = rd.i32()? as i64;
         obj.string_param.moji_space_x = rd.i32()? as i64;
         obj.string_param.moji_space_y = rd.i32()? as i64;
@@ -10814,6 +10866,9 @@ impl<'a> SceneVm<'a> {
         for value in &mut param {
             *value = rd.i32()? as i64;
         }
+        if rd.extended_native {
+            rd.skip(8)?;
+        }
         let appear_flag = rd.bool()?;
         let processing_flag_0 = rd.bool()?;
         let processing_flag_1 = rd.bool()?;
@@ -12164,7 +12219,7 @@ impl<'a> SceneVm<'a> {
     fn prune_backlog_saves(&mut self) {
         let (limit, _) = self.backlog_save_settings();
         if limit == 0 {
-            self.backlog_saves.clear();
+            self.ctx.backlog_saves.clear();
             return;
         }
         let mut keep = std::collections::HashSet::new();
@@ -12185,7 +12240,7 @@ impl<'a> SceneVm<'a> {
                 }
             }
         }
-        self.backlog_saves.retain(|tid, _| keep.contains(tid));
+        self.ctx.backlog_saves.retain(|tid, _| keep.contains(tid));
     }
 
     fn materialize_pending_backlog_save(&mut self) {
@@ -12231,7 +12286,7 @@ impl<'a> SceneVm<'a> {
             .filter(|snapshot| !snapshot.local_stream.is_empty());
         if let Some(snapshot) = snapshot {
             let tid = snapshot.save_id;
-            self.backlog_saves.insert(tid, snapshot);
+            self.ctx.backlog_saves.insert(tid, snapshot);
             if let Some(state) = self.ctx.globals.msgbk_forms.get_mut(&form_id) {
                 if let Some(entry) = state.history.get_mut(history_index) {
                     entry.save_id = tid;
@@ -12247,7 +12302,7 @@ impl<'a> SceneVm<'a> {
     }
 
     pub fn restore_backlog_snapshot(&mut self, tid: [u16; 7]) -> Result<bool> {
-        let Some(saved) = self.backlog_saves.get(&tid).cloned() else {
+        let Some(saved) = self.ctx.backlog_saves.get(&tid).cloned() else {
             return Ok(false);
         };
         if saved.local_stream.is_empty() {
@@ -13108,7 +13163,7 @@ impl<'a> SceneVm<'a> {
 
     fn drain_runtime_save_load_requests(&mut self) -> Result<()> {
         if self.ctx.take_pending_backlog_clear() {
-            self.backlog_saves.clear();
+            self.ctx.backlog_saves.clear();
         }
         // Auto SAVEPOINT must fire before any pending save in the same command
         // batch, so a SAVE issued from the script's first frame after a message
@@ -14151,10 +14206,11 @@ impl<'a> SceneVm<'a> {
         match opr {
             OP_PLUS => Value::Str(format!("{l}{r}")),
             OP_EQUAL | OP_NOT_EQUAL | OP_GREATER | OP_GREATER_EQUAL | OP_LESS | OP_LESS_EQUAL => {
-                // The original engine lowercases for comparisons.
-                let ll = l.to_lowercase();
-                let rr = r.to_lowercase();
-                let cmp = ll.cmp(&rr);
+                // Tona3 folds only ASCII capitals, then compares Windows UTF-16 code units.
+                let (mut l, mut r) = (l, r);
+                l.make_ascii_lowercase();
+                r.make_ascii_lowercase();
+                let cmp = l.encode_utf16().cmp(r.encode_utf16());
                 let b = match opr {
                     OP_EQUAL => cmp == std::cmp::Ordering::Equal,
                     OP_NOT_EQUAL => cmp != std::cmp::Ordering::Equal,
@@ -14376,6 +14432,109 @@ mod user_prop_command_tests {
             vm.exec_property(vec![codes::ELM_GLOBAL_M, ELM_ARRAY, 1])
                 .unwrap();
             assert_eq!(vm.pop_str().unwrap(), "saved name");
+        }
+    }
+
+    #[test]
+    fn extra_buttons_use_the_current_slot_and_wrap_at_its_item_count() {
+        let mut vm = test_vm();
+        vm.ctx.tables.gameexe = Some(siglus_assets::gameexe::GameexeConfig::from_text(
+            "#SYSCOMMENU.LOCAL_EXTRA_MODE.001.ITEM_CNT=2\n#CONFIG.GLOBAL_EXTRA_MODE.002.ITEM_CNT=4\n",
+        ));
+        vm.ctx.globals.syscom.local_extra_modes[1].value = 1;
+        vm.ctx.globals.syscom.original_config.global_extra_mode_flag[2] = 2;
+        vm.run_pending_button_syscom_action(13, 1, 1).unwrap();
+        vm.run_pending_button_syscom_action(15, 2, 2).unwrap();
+        assert_eq!(vm.ctx.globals.syscom.local_extra_modes[1].value, 0);
+        assert_eq!(
+            vm.ctx.globals.syscom.original_config.global_extra_mode_flag[2],
+            3
+        );
+        vm.run_pending_button_syscom_action(15, 2, 3).unwrap();
+        assert_eq!(
+            vm.ctx.globals.syscom.original_config.global_extra_mode_flag[2],
+            0
+        );
+        for index in [-1, 4] {
+            vm.dispatch_syscom_button_op(
+                crate::runtime::forms::codes::syscom_op::SET_LOCAL_EXTRA_MODE_VALUE,
+                &[Value::Int(index), Value::Int(7)],
+            )
+            .unwrap();
+        }
+        assert_eq!(vm.ctx.globals.syscom.local_extra_modes[0].value, 0);
+        assert_eq!(vm.ctx.globals.syscom.local_extra_modes[3].value, 0);
+    }
+
+    #[test]
+    fn script_comparison_uses_ascii_folding_and_utf16_order() {
+        let mut vm = test_vm();
+        for (left, right, op, result) in [
+            ("AbC", "aBc", OP_EQUAL, 1),
+            ("\u{ff21}", "\u{ff41}", OP_EQUAL, 0),
+            ("\u{c9}", "\u{e9}", OP_NOT_EQUAL, 1),
+            ("\u{1f600}", "\u{e000}", OP_LESS, 1),
+            ("\u{e000}", "\u{1f600}", OP_GREATER, 1),
+        ] {
+            let value = vm.calc_str_str(left.into(), right.into(), op);
+            assert_eq!(value.as_i64(), Some(result));
+        }
+        let joined = vm.calc_str_str("A".into(), "B".into(), OP_PLUS);
+        assert_eq!(joined.as_str(), Some("AB"));
+    }
+
+    #[test]
+    fn extended_settings_skip_the_word_before_savepoint_flags() {
+        let mut vm = test_vm();
+        for disabled in [false, true] {
+            let mut bytes = vm.build_cpp_local_data_pod();
+            bytes.splice(344..344, [0xff; 4]);
+            bytes[350] = u8::from(disabled);
+            // Three empty stacks, timers, menu toggles, extra slots and empty fog.
+            bytes.extend([0; 24]);
+            bytes.extend([1; 30]);
+            bytes.extend([0; 46]);
+            bytes.extend([0; 4 + 52]);
+            for _ in 0..7 {
+                bytes.extend_from_slice(&((bytes.len() + 8) as i32).to_le_bytes());
+                bytes.extend_from_slice(&0i32.to_le_bytes());
+            }
+            let mut rd = crate::original_save::OriginalStreamReader::new(&bytes);
+            vm.read_cpp_local_data_pod(&mut rd).unwrap();
+            assert_eq!(rd.position(), 360);
+            assert_eq!(vm.ctx.globals.script.dont_set_save_point, disabled);
+            assert!(!vm.ctx.globals.cg_table_off);
+        }
+    }
+
+    #[test]
+    fn native_rect_object_save_round_trip_preserves_high_alpha_argb() {
+        use crate::original_save::{OriginalStreamReader, OriginalStreamWriter};
+        let vm = test_vm();
+        for color_argb in [
+            0xFF00_0000_u32,
+            0xFFFF_FFFF_u32,
+            0xCC12_3456_u32,
+            0x0011_2233_u32,
+        ] {
+            let mut obj = runtime::globals::ObjectState::default();
+            obj.init_param_like();
+            obj.used = true;
+            obj.object_type = 1;
+            obj.rect_param.left = 0;
+            obj.rect_param.top = 0;
+            obj.rect_param.right = 1920;
+            obj.rect_param.bottom = 190;
+            obj.rect_param.color_argb = color_argb;
+
+            let mut w = OriginalStreamWriter::new();
+            vm.write_cpp_object(&mut w, &obj);
+            let bytes = w.into_inner();
+            let mut rd = OriginalStreamReader::new(&bytes);
+            let restored = SceneVm::read_cpp_object(&mut rd).unwrap();
+            assert_eq!(restored.object_type, 1);
+            assert_eq!(restored.rect_param.color_argb, color_argb);
+            assert!(rd.remaining().is_empty());
         }
     }
 
@@ -15009,7 +15168,7 @@ mod user_prop_command_tests {
         assert_eq!(entry.save_id, tid);
         assert!(entry.save_id_check_flag);
         assert_eq!(
-            vm.backlog_saves.get(&tid).unwrap().local_stream,
+            vm.ctx.backlog_saves.get(&tid).unwrap().local_stream,
             vec![1, 2, 3]
         );
         assert_eq!(vm.ctx.globals.script.msg_back_save_cntr, 1);
@@ -15018,7 +15177,7 @@ mod user_prop_command_tests {
         // in-memory save map, just like tnm_remove_backlog_save().
         vm.ctx.request_backlog_clear();
         vm.drain_runtime_save_load_requests().unwrap();
-        assert!(vm.backlog_saves.is_empty());
+        assert!(vm.ctx.backlog_saves.is_empty());
     }
 
     #[test]
@@ -15053,7 +15212,7 @@ mod user_prop_command_tests {
         let entry = &history.history[history.history_insert_pos];
         assert_eq!(entry.msg_str, "first line");
         assert_eq!(entry.save_id, save_id);
-        assert_eq!(vm.backlog_saves[&save_id].local_stream, before_text);
+        assert_eq!(vm.ctx.backlog_saves[&save_id].local_stream, before_text);
     }
 
     #[test]

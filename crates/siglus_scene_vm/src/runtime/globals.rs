@@ -699,6 +699,7 @@ pub struct SyscomRuntimeState {
     pub msg_back_slider_dragging: bool,
     pub msg_back_slider_drag_start_mouse: i32,
     pub msg_back_slider_drag_start_pos: i32,
+    pub msg_back_press_pos: Option<(i32, i32)>,
     pub msg_back_content_dragging: bool,
     pub msg_back_content_drag_start_mouse: i32,
     pub msg_back_content_drag_start_scroll_pos: i32,
@@ -719,6 +720,9 @@ pub struct SyscomRuntimeState {
     pub save_slots: Vec<SaveSlotState>,
     pub quick_save_slots: Vec<SaveSlotState>,
     pub quick_save_slots_synced: bool,
+    pub runtime_msg_back_available: bool,
+    pub runtime_hide_available: bool,
+    pub runtime_quick_slot_count: usize,
     pub runtime_save_available: bool,
     pub runtime_return_sel_available: bool,
     pub runtime_read_skip_available: bool,
@@ -730,8 +734,6 @@ pub struct SyscomRuntimeState {
     pub sel_save_ids: Vec<[u16; 7]>,
     pub end_save_exists: bool,
     pub last_menu_call: i32,
-    pub system_extra_int_value: i64,
-    pub system_extra_str_value: String,
     pub config_int: HashMap<i32, i64>,
     /// Host window requests; transient and separate from original config bytes.
     pub window_config_dirty: u8,
@@ -746,6 +748,22 @@ pub struct SyscomRuntimeState {
     pub msg_back_load_tid: [u16; 7],
     pub fallback_dialog: Option<SyscomFallbackDialogState>,
     pub fallback_origin: Option<SyscomFallbackDialogKind>,
+}
+
+impl SyscomRuntimeState {
+    pub fn auto_mode_moji_wait(&self) -> i64 {
+        self.config_int
+            .get(&super::forms::codes::syscom_op::GET_AUTO_MODE_MOJI_WAIT)
+            .copied()
+            .unwrap_or(self.original_config.auto_mode_moji_wait)
+    }
+
+    pub fn auto_mode_min_wait(&self) -> i64 {
+        self.config_int
+            .get(&super::forms::codes::syscom_op::GET_AUTO_MODE_MIN_WAIT)
+            .copied()
+            .unwrap_or(self.original_config.auto_mode_min_wait)
+    }
 }
 
 impl Default for SyscomRuntimeState {
@@ -823,6 +841,7 @@ impl Default for SyscomRuntimeState {
             msg_back_slider_dragging: false,
             msg_back_slider_drag_start_mouse: 0,
             msg_back_slider_drag_start_pos: 0,
+            msg_back_press_pos: None,
             msg_back_content_dragging: false,
             msg_back_content_drag_start_mouse: 0,
             msg_back_content_drag_start_scroll_pos: 0,
@@ -879,6 +898,9 @@ impl Default for SyscomRuntimeState {
             save_slots: Vec::new(),
             quick_save_slots: Vec::new(),
             quick_save_slots_synced: false,
+            runtime_msg_back_available: false,
+            runtime_hide_available: true,
+            runtime_quick_slot_count: 3,
             runtime_save_available: false,
             runtime_return_sel_available: false,
             runtime_read_skip_available: false,
@@ -889,8 +911,6 @@ impl Default for SyscomRuntimeState {
             sel_save_ids: Vec::new(),
             end_save_exists: false,
             last_menu_call: 0,
-            system_extra_int_value: 0,
-            system_extra_str_value: String::new(),
             config_int: HashMap::new(),
             config_str: HashMap::new(),
             original_config: OriginalConfigRuntimeState::default(),
@@ -3356,6 +3376,10 @@ impl ObjectButtonState {
         Some(self.group_no as usize)
     }
 
+    pub fn is_selected(&self) -> bool {
+        self.enabled && self.state == 3
+    }
+
     pub fn is_disabled(&self) -> bool {
         self.enabled && self.state == 4
     }
@@ -4391,7 +4415,7 @@ pub struct ObjectRectParam {
     pub right: i64,
     pub bottom: i64,
     /// Packed C++ `C_argb` value: 0xAARRGGBB.
-    pub color_argb: i64,
+    pub color_argb: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -6166,7 +6190,7 @@ pub struct MwndMessagePageState {
     pub msgbtn: Option<(i64, i64, i64, i64)>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct MwndSelectionChoice {
     pub text: String,
     pub kind: i64,
@@ -6177,6 +6201,20 @@ pub struct MwndSelectionChoice {
     pub hit_size: (i64, i64),
     /// Original per-character records retained for save/load round trips.
     pub glyphs: Vec<MwndGlyphState>,
+}
+
+impl Default for MwndSelectionChoice {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            kind: 1,
+            color: -1,
+            pos: (0, 0),
+            size: (0, 0),
+            hit_size: (0, 0),
+            glyphs: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -6346,6 +6384,7 @@ pub struct MwndState {
     pub auto_mode_end_moji_cnt: i64,
     pub target_msg_no: i64,
     pub koe_play_flag: bool,
+    pub koe_no_auto_mode_flag: bool,
     pub open_anime_start_time: i64,
     pub close_anime_start_time: i64,
     /// Saved in-flight animation work, distinct from the configured OPEN/CLOSE

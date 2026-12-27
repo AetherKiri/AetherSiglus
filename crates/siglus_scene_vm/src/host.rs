@@ -396,7 +396,7 @@ impl SiglusHost {
             || self
                 .flow
                 .top()
-                .is_some_and(|p| matches!(p.ty, ProcType::Native | ProcType::GameEndWipe))
+                .is_some_and(|p| matches!(p.ty, ProcType::Native | ProcType::GameEndWipe | ProcType::TimeWait))
         {
             self.pump_vm()?;
         }
@@ -946,7 +946,7 @@ impl SiglusHost {
 
         self.vm.ctx.globals.syscom.menu_open = false;
         self.vm.ctx.globals.syscom.menu_kind = None;
-        if proc.kind != SyscomPendingProcKind::MsgBack {
+        if !matches!(proc.kind, SyscomPendingProcKind::MsgBack | SyscomPendingProcKind::BacklogLoad) {
             self.vm.ctx.globals.syscom.msg_back_open = false;
         }
 

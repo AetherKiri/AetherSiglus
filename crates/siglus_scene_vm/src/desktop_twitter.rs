@@ -477,18 +477,30 @@ impl DesktopTwitterWindow {
                 delta,
             );
         }
+        let result = self.present(&paint_jobs, &screen_desc);
+        for id in output.textures_delta.free {
+            self.egui_renderer.free_texture(&id);
+        }
+        result.map(|()| action)
+    }
+
+    fn present(
+        &mut self,
+        paint_jobs: &[egui::ClippedPrimitive],
+        screen_desc: &ScreenDescriptor,
+    ) -> Result<()> {
         let Some(surface) = self.renderer.surface.as_ref() else {
-            return Ok(action);
+            return Ok(());
         };
         let frame = match surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 self.renderer
                     .resize(self.renderer.config.width, self.renderer.config.height);
-                return Ok(action);
+                return Ok(());
             }
             Err(wgpu::SurfaceError::OutOfMemory) => anyhow::bail!("Twitter surface out of memory"),
-            Err(wgpu::SurfaceError::Timeout) => return Ok(action),
+            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
         };
         let view = frame
             .texture
@@ -503,8 +515,8 @@ impl DesktopTwitterWindow {
             &self.renderer.device,
             &self.renderer.queue,
             &mut encoder,
-            &paint_jobs,
-            &screen_desc,
+            paint_jobs,
+            screen_desc,
         );
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -527,14 +539,11 @@ impl DesktopTwitterWindow {
                 occlusion_query_set: None,
             });
             self.egui_renderer
-                .render(&mut pass, &paint_jobs, &screen_desc);
+                .render(&mut pass, paint_jobs, screen_desc);
         }
         self.renderer.queue.submit(Some(encoder.finish()));
         frame.present();
-        for id in output.textures_delta.free {
-            self.egui_renderer.free_texture(&id);
-        }
-        Ok(action)
+        Ok(())
     }
 }
 

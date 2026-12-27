@@ -1662,7 +1662,7 @@ impl App {
             if let Some(p) = proc.as_ref() {
                 vm.ctx.globals.syscom.menu_open = false;
                 vm.ctx.globals.syscom.menu_kind = None;
-                if p.kind != SyscomPendingProcKind::MsgBack {
+                if !matches!(p.kind, SyscomPendingProcKind::MsgBack | SyscomPendingProcKind::BacklogLoad) {
                     vm.ctx.globals.syscom.msg_back_open = false;
                 }
             }
@@ -2473,7 +2473,7 @@ impl App {
         // pump it here before tick_frame(), otherwise the redraw for the same input
         // can show stale pre-script object/event state for one frame.
         if self.script_needs_pump
-            || self.flow.top().is_some_and(|p| matches!(p.ty, ProcType::Native | ProcType::GameEndWipe))
+            || self.flow.top().is_some_and(|p| matches!(p.ty, ProcType::Native | ProcType::GameEndWipe | ProcType::TimeWait))
         {
             self.pump_vm()?;
         }

@@ -15,6 +15,10 @@
 use anyhow::{Result, bail};
 use std::collections::HashMap;
 use std::ffi::OsString;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::ffi::OsStr;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::time::{Duration, Instant, SystemTime};
 #[cfg(any(feature="nfs",feature="smb"))]
 pub(crate) use game_network::fs;
 #[cfg(not(any(feature="nfs",feature="smb")))]
@@ -77,9 +81,423 @@ pub fn read_file_to_string(path: &Path) -> Result<String> {
     Ok(String::from_utf8(read_file_bytes(path)?)?)
 }
 
-fn path_component_eq_windows(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
-    a.to_string_lossy()
-        .eq_ignore_ascii_case(&b.to_string_lossy())
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), unix))]
+type FoldedPathComponent = Vec<u8>;
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), windows))]
+type FoldedPathComponent = Vec<u16>;
+
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    not(any(unix, windows))
+))]
+type FoldedPathComponent = String;
+
+/// Fold only ASCII case while preserving every non-ASCII code unit/byte.
+///
+/// Siglus asset names are overwhelmingly ASCII + Japanese.  This deliberately
+/// avoids locale-sensitive Unicode lower-casing/normalization while matching
+/// the case-insensitive behavior that matters for original Windows game data.
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), unix))]
+fn fold_windows_component(name: &OsStr) -> FoldedPathComponent {
+    use std::os::unix::ffi::OsStrExt;
+
+    name.as_bytes()
+        .iter()
+        .map(|b| b.to_ascii_lowercase())
+        .collect()
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), windows))]
+fn fold_windows_component(name: &OsStr) -> FoldedPathComponent {
+    use std::os::windows::ffi::OsStrExt;
+
+    name.encode_wide()
+        .map(|unit| {
+            if (b'A' as u16..=b'Z' as u16).contains(&unit) {
+                unit + (b'a' - b'A') as u16
+            } else {
+                unit
+            }
+        })
+        .collect()
+}
+
+#[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    not(any(unix, windows))
+))]
+fn fold_windows_component(name: &OsStr) -> FoldedPathComponent {
+    name.to_string_lossy()
+        .chars()
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const DIRECTORY_MTIME_RECHECK_INTERVAL: Duration = Duration::from_millis(200);
+/// Number of consecutive unchanged-mtime misses on the same directory before
+/// deferring repeated `stat(parent)` calls for `DIRECTORY_MTIME_RECHECK_INTERVAL`.
+/// Keeps single/occasional lookups immediately responsive to external file
+/// creation while eliminating >100k redundant `stat()` syscalls during tight
+/// script loops (such as CG gallery `SYSTEM.CHECK_FILE_EXIST` scans).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const DIRECTORY_MTIME_BURST_THRESHOLD: u32 = 16;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Debug, Clone)]
+enum FoldedDirectoryEntry {
+    Unique(OsString),
+    Conflict(Vec<OsString>),
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Debug)]
+struct DirectoryCaseIndex {
+    modified: Option<SystemTime>,
+    mtime_checked_at: Instant,
+    consecutive_unchanged_misses: u32,
+    entries: HashMap<FoldedPathComponent, FoldedDirectoryEntry>,
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), unix))]
+fn lookup_folded_entry<'a>(
+    entries: &'a HashMap<FoldedPathComponent, FoldedDirectoryEntry>,
+    requested: &OsStr,
+) -> Option<&'a FoldedDirectoryEntry> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = requested.as_bytes();
+    if bytes.len() <= 256 {
+        let mut buf = [0u8; 256];
+        for (dst, &src) in buf.iter_mut().zip(bytes.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        entries.get(&buf[..bytes.len()])
+    } else {
+        let folded = fold_windows_component(requested);
+        entries.get(&folded)
+    }
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(unix)))]
+fn lookup_folded_entry<'a>(
+    entries: &'a HashMap<FoldedPathComponent, FoldedDirectoryEntry>,
+    requested: &OsStr,
+) -> Option<&'a FoldedDirectoryEntry> {
+    let folded = fold_windows_component(requested);
+    entries.get(&folded)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Debug, Default)]
+struct NativePathResolverCache {
+    /// Positive full-file resolutions.  We intentionally do not cache misses:
+    /// files such as captures/save thumbnails can be created while the engine
+    /// is running.
+    positive_files: HashMap<PathBuf, PathBuf>,
+    /// Lazy per-directory case-folded entry maps.  A directory is enumerated
+    /// only after exact lookup failed for a component under that directory.
+    directories: HashMap<PathBuf, DirectoryCaseIndex>,
+}
+
+/// Native Windows-compatible path resolver cache.
+///
+/// This is deliberately a directory cache, not a startup-time project-wide
+/// file database.  Keys are absolute directory/request paths, so independent
+/// game roots coexist without sharing lookup state.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+static NATIVE_PATH_RESOLVER_CACHE: std::sync::Mutex<Option<NativePathResolverCache>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn native_cache_key(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn directory_modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn scan_directory_case_index(parent: &Path) -> Result<Option<DirectoryCaseIndex>> {
+    let read_dir = match fs::read_dir(parent) {
+        Ok(v) => v,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    let mut entries: HashMap<FoldedPathComponent, FoldedDirectoryEntry> = HashMap::new();
+    for entry in read_dir {
+        let entry = entry?;
+        let name = entry.file_name();
+        let key = fold_windows_component(&name);
+        use std::collections::hash_map::Entry;
+        match entries.entry(key) {
+            Entry::Vacant(v) => {
+                v.insert(FoldedDirectoryEntry::Unique(name));
+            }
+            Entry::Occupied(mut o) => {
+                let value = o.get_mut();
+                match value {
+                    FoldedDirectoryEntry::Unique(existing) => {
+                        if existing != &name {
+                            let first = existing.clone();
+                            *value = FoldedDirectoryEntry::Conflict(vec![first, name]);
+                        }
+                    }
+                    FoldedDirectoryEntry::Conflict(names) => {
+                        if !names.iter().any(|v| v == &name) {
+                            names.push(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for value in entries.values_mut() {
+        if let FoldedDirectoryEntry::Conflict(names) = value {
+            names.sort();
+            names.dedup();
+        }
+    }
+
+    Ok(Some(DirectoryCaseIndex {
+        modified: directory_modified(parent),
+        mtime_checked_at: Instant::now(),
+        consecutive_unchanged_misses: 0,
+        entries,
+    }))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn resolve_if_directory_cached(
+    parent: &Path,
+    requested: &OsStr,
+    allow_exact_on_conflict: bool,
+) -> Result<Option<Option<PathBuf>>> {
+    enum FastResult {
+        NotIndexed,
+        FreshMiss,
+        Fallback,
+    }
+
+    let fast = {
+        let guard = NATIVE_PATH_RESOLVER_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard
+            .as_ref()
+            .and_then(|cache| cache.directories.get(parent))
+        {
+            None => FastResult::NotIndexed,
+            Some(index) => {
+                if lookup_folded_entry(&index.entries, requested).is_none()
+                    && index.consecutive_unchanged_misses >= DIRECTORY_MTIME_BURST_THRESHOLD
+                    && index.mtime_checked_at.elapsed() < DIRECTORY_MTIME_RECHECK_INTERVAL
+                {
+                    FastResult::FreshMiss
+                } else {
+                    FastResult::Fallback
+                }
+            }
+        }
+    };
+
+    match fast {
+        FastResult::NotIndexed => Ok(None),
+        FastResult::FreshMiss => Ok(Some(None)),
+        FastResult::Fallback => Ok(Some(resolve_cached_directory_entry(
+            parent,
+            requested,
+            allow_exact_on_conflict,
+        )?)),
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn is_directory_cached(parent: &Path) -> bool {
+    let guard = NATIVE_PATH_RESOLVER_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .as_ref()
+        .is_some_and(|cache| cache.directories.contains_key(parent))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn cached_directory_entry(
+    parent: &Path,
+    requested: &OsStr,
+    force_refresh: bool,
+) -> Result<Option<FoldedDirectoryEntry>> {
+    enum LookupOutcome {
+        Hit(FoldedDirectoryEntry),
+        FreshMiss,
+        NeedsMtimeCheck(Option<SystemTime>),
+        NotIndexed,
+    }
+
+    let outcome = if force_refresh {
+        LookupOutcome::NotIndexed
+    } else {
+        let guard = NATIVE_PATH_RESOLVER_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard
+            .as_ref()
+            .and_then(|cache| cache.directories.get(parent))
+        {
+            Some(index) => {
+                if let Some(entry) = lookup_folded_entry(&index.entries, requested) {
+                    LookupOutcome::Hit(entry.clone())
+                } else if index.consecutive_unchanged_misses >= DIRECTORY_MTIME_BURST_THRESHOLD
+                    && index.mtime_checked_at.elapsed() < DIRECTORY_MTIME_RECHECK_INTERVAL
+                {
+                    LookupOutcome::FreshMiss
+                } else {
+                    LookupOutcome::NeedsMtimeCheck(index.modified)
+                }
+            }
+            None => LookupOutcome::NotIndexed,
+        }
+    };
+
+    match outcome {
+        LookupOutcome::Hit(entry) => return Ok(Some(entry)),
+        LookupOutcome::FreshMiss => return Ok(None),
+        LookupOutcome::NeedsMtimeCheck(cached_modified) => {
+            if directory_modified(parent) == cached_modified {
+                let mut guard = NATIVE_PATH_RESOLVER_CACHE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(index) = guard
+                    .as_mut()
+                    .and_then(|cache| cache.directories.get_mut(parent))
+                {
+                    index.mtime_checked_at = Instant::now();
+                    index.consecutive_unchanged_misses =
+                        index.consecutive_unchanged_misses.saturating_add(1);
+                }
+                return Ok(None);
+            }
+        }
+        LookupOutcome::NotIndexed => {}
+    }
+
+    let Some(index) = scan_directory_case_index(parent)? else {
+        let mut guard = NATIVE_PATH_RESOLVER_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cache = guard.get_or_insert_with(NativePathResolverCache::default);
+        cache.directories.remove(parent);
+        return Ok(None);
+    };
+    let result = lookup_folded_entry(&index.entries, requested).cloned();
+
+    let mut guard = NATIVE_PATH_RESOLVER_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cache = guard.get_or_insert_with(NativePathResolverCache::default);
+    cache.directories.insert(native_cache_key(parent), index);
+    Ok(result)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn resolve_cached_directory_entry(
+    parent: &Path,
+    requested: &OsStr,
+    allow_exact_on_conflict: bool,
+) -> Result<Option<PathBuf>> {
+    let mut refreshed = false;
+    loop {
+        let Some(entry) = cached_directory_entry(parent, requested, refreshed)? else {
+            return Ok(None);
+        };
+        match entry {
+            FoldedDirectoryEntry::Unique(actual_name) => {
+                let candidate = parent.join(actual_name);
+                if candidate.exists() {
+                    return Ok(Some(candidate));
+                }
+                if refreshed {
+                    return Ok(None);
+                }
+                // The directory changed after it was indexed.  Rebuild once;
+                // this is also the external-mutation fallback for stale hits.
+                refreshed = true;
+            }
+            FoldedDirectoryEntry::Conflict(names) => {
+                if allow_exact_on_conflict && names.iter().any(|name| name == requested) {
+                    let exact = parent.join(requested);
+                    if exact.exists() {
+                        return Ok(Some(exact));
+                    }
+                }
+                bail!(
+                    "case-insensitive path conflict for {} under {}: {}",
+                    requested.to_string_lossy(),
+                    parent.display(),
+                    names
+                        .iter()
+                        .map(|name| parent.join(name).display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn positive_file_cache_get(path: &Path) -> Option<PathBuf> {
+    let key = native_cache_key(path);
+    let mut guard = NATIVE_PATH_RESOLVER_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cache = guard.get_or_insert_with(NativePathResolverCache::default);
+    cache.positive_files.get(&key).cloned()
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn positive_file_cache_insert(path: &Path, resolved: &Path) {
+    let key = native_cache_key(path);
+    let mut guard = NATIVE_PATH_RESOLVER_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cache = guard.get_or_insert_with(NativePathResolverCache::default);
+    cache.positive_files.insert(key, resolved.to_path_buf());
+}
+
+/// Invalidate resolver state for a file/directory that was created, removed or
+/// renamed by the engine.  External mutations are detected lazily from parent
+/// directory metadata on misses/stale directory hits; engine-owned writes use
+/// this hook so even filesystems with coarse directory mtimes remain correct.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn invalidate_game_path_cache(_path: &Path) {
+    // On case-insensitive volumes the fast path can cache the spelling used
+    // by the caller, including aliases of every parent directory. An engine
+    // write is infrequent and must invalidate all of those aliases together.
+    let mut guard = NATIVE_PATH_RESOLVER_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = None;
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn invalidate_game_path_cache(_path: &Path) {
+    // Browser File objects are registered as an immutable snapshot for one
+    // launch. Runtime-generated browser files are not currently inserted into
+    // that JavaScript index.
 }
 
 pub(crate) fn resolve_windows_case_insensitive_path(path: &Path) -> Result<Option<PathBuf>> {
@@ -94,6 +512,9 @@ pub(crate) fn resolve_windows_case_insensitive_path(path: &Path) -> Result<Optio
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
+        // `siglusFileExists` already uses the browser-side case-insensitive
+        // index built from the selected directory, so no Rust-side directory
+        // walk is necessary here.
         if wasm_path_exists(path) {
             return Ok(Some(path.to_path_buf()));
         }
@@ -101,69 +522,105 @@ pub(crate) fn resolve_windows_case_insensitive_path(path: &Path) -> Result<Optio
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    if path.exists() {
-        return Ok(Some(path.to_path_buf()));
-    }
+    {
+        let has_dot_components = path
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir));
 
-    let mut cur = PathBuf::new();
-    let mut requested = PathBuf::new();
-    for component in path.components() {
-        requested.push(component.as_os_str());
-        match component {
-            Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
-            Component::RootDir => cur.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => cur.push(".."),
-            Component::Normal(name) => {
-                if let Some(resolved) = cached_path_prefix(&requested) {
-                    cur = resolved;
-                    continue;
-                }
-                let exact = cur.join(name);
-                if exact.exists() {
-                    cur = exact;
-                    cache_path_prefix(&requested, &cur);
-                    continue;
-                }
-
-                let parent = if cur.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    cur.as_path()
-                };
-                let Some(names) = cached_directory_names(parent)? else {
-                    return Ok(None);
-                };
-                let mut matches: Vec<_> = names
-                    .get(&name.to_string_lossy().to_ascii_lowercase())
-                    .into_iter()
-                    .flatten()
-                    .map(|entry| parent.join(entry))
-                    .collect();
-
-                match matches.len() {
-                    0 => return Ok(None),
-                    1 => cur = matches.remove(0),
-                    _ => {
-                        matches.sort();
-                        bail!(
-                            "case-insensitive path conflict for {} under {}: {}",
-                            name.to_string_lossy(),
-                            parent.display(),
-                            matches
-                                .iter()
-                                .map(|p| p.display().to_string())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        );
-                    }
-                }
-                cache_path_prefix(&requested, &cur);
+        // Fast path: when the immediate parent directory is already indexed
+        // (e.g. `.../g00` during gallery/CG table scans that call
+        // `SYSTEM.CHECK_FILE_EXIST` tens of thousands of times), resolve
+        // directly from the cached directory index without stat'ing every
+        // ancestor from `/` (which is both slow and can trip iOS sandbox
+        // permission errors on `/var/mobile/Containers/...`).
+        if !has_dot_components
+            && let Some(Component::Normal(file_name)) = path.components().next_back()
+        {
+            let parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            if let Some(resolved) = resolve_if_directory_cached(parent, file_name, true)? {
+                return Ok(resolved);
             }
         }
-    }
 
-    Ok(cur.exists().then_some(cur))
+        if path.exists() {
+            return Ok(Some(path.to_path_buf()));
+        }
+
+        if !has_dot_components {
+            // Walk up from `path` to find the deepest existing (or cached)
+            // ancestor, then resolve only the missing suffix downward. This
+            // avoids redundant stat calls on every system prefix directory
+            // and prevents probing unreadable sandbox ancestor directories on
+            // iOS/iPadOS.
+            let mut trailing: Vec<&OsStr> = Vec::new();
+            let mut ancestor = path;
+            while let Some(Component::Normal(name)) = ancestor.components().next_back() {
+                trailing.push(name);
+                ancestor = ancestor.parent().unwrap_or_else(|| Path::new(""));
+                if ancestor.as_os_str().is_empty() {
+                    break;
+                }
+                if is_directory_cached(ancestor) || ancestor.exists() {
+                    break;
+                }
+            }
+
+            let mut cur = if ancestor.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                ancestor.to_path_buf()
+            };
+            for (idx, name) in trailing.into_iter().rev().enumerate() {
+                // For idx == 0 we already checked `cur.join(name)` did not
+                // exist before stepping up; for deeper components after a
+                // case-corrected parent, try an exact hit first.
+                if idx > 0 {
+                    let exact = cur.join(name);
+                    if exact.exists() {
+                        cur = exact;
+                        continue;
+                    }
+                }
+                let Some(actual) = resolve_cached_directory_entry(&cur, name, false)? else {
+                    return Ok(None);
+                };
+                cur = actual;
+            }
+            return Ok(cur.exists().then_some(cur));
+        }
+
+        let mut cur = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+                Component::RootDir => cur.push(component.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => cur.push(".."),
+                Component::Normal(name) => {
+                    let exact = cur.join(name);
+                    if exact.exists() {
+                        cur = exact;
+                        continue;
+                    }
+
+                    let parent = if cur.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        cur.as_path()
+                    };
+                    let Some(actual) = resolve_cached_directory_entry(parent, name, false)? else {
+                        return Ok(None);
+                    };
+                    cur = actual;
+                }
+            }
+        }
+
+        Ok(cur.exists().then_some(cur))
+    }
 }
 
 pub(crate) fn resolve_windows_case_insensitive_file(path: &Path) -> Result<Option<PathBuf>> {
@@ -178,183 +635,40 @@ pub(crate) fn resolve_windows_case_insensitive_file(path: &Path) -> Result<Optio
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
-        for variant in crate::lang_variant::file_candidates(path) {
-            if wasm_path_is_file(&variant) {
-                crate::lang_variant::note_variant_file_used(path, &variant);
-                return Ok(Some(variant));
-            }
-        }
         return Ok(wasm_path_is_file(path).then_some(path.to_path_buf()));
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    // libnx's fsdev mount accepts `sdmc:` paths through open(2), but this
+    // custom Horizon std target currently reports false from metadata/is_file
+    // for those same paths. Verify the exact shipped filename by opening it;
+    // desktop targets retain the case-insensitive directory resolver below.
+    #[cfg(target_os = "horizon")]
     {
-        if let Some(cached) = resolve_game_file_cached(path) {
-            return Ok(cached);
-        }
-        let resolved = resolve_windows_case_insensitive_file_uncached(path);
-        if let Ok(p) = &resolved {
-            cache_resolved_game_file(path, p.clone());
-        }
-        resolved
+        return Ok(std::fs::File::open(path).ok().map(|_| path.to_path_buf()));
     }
-}
 
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn resolve_windows_case_insensitive_file_uncached(path: &Path) -> Result<Option<PathBuf>> {
-    // Language variant packages (e.g. localized sibling files) win over the
-    // original file when they exist; the result is cached like any other
-    // resolution.
-    for variant in crate::lang_variant::file_candidates(path) {
-        if let Some(resolved) = resolve_windows_case_insensitive_path(&variant)? {
-            if resolved.is_file() {
-                crate::lang_variant::note_variant_file_used(path, &resolved);
-                return Ok(Some(resolved));
-            }
-        }
-    }
-    if path.is_file() {
-        return Ok(Some(path.to_path_buf()));
-    }
-    let Some(resolved) = resolve_windows_case_insensitive_path(path)? else {
-        return Ok(None);
-    };
-    Ok(resolved.is_file().then_some(resolved))
-}
-
-/// Cache of case-insensitive game file resolutions. Resource lookups run on
-/// every frame for animated sprites; re-stat-ing the same path on FUSE-backed
-/// Android storage is extremely slow.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-static GAME_FILE_RESOLVE_CACHE: std::sync::Mutex<Option<GamePathCache>> =
-    std::sync::Mutex::new(None);
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[derive(Default)]
-struct GamePathCache {
-    files: HashMap<PathBuf, Option<PathBuf>>,
-    prefixes: HashMap<PathBuf, PathBuf>,
-    directories: HashMap<PathBuf, Option<std::sync::Arc<DirectoryNames>>>,
-}
-
-type DirectoryNames = HashMap<String, Vec<OsString>>;
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn cached_path_prefix(path: &Path) -> Option<PathBuf> {
-    let guard = GAME_FILE_RESOLVE_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    guard.as_ref()?.prefixes.get(path).cloned()
-}
-
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-fn cached_path_prefix(_path: &Path) -> Option<PathBuf> {
-    None
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn cache_path_prefix(path: &Path, resolved: &Path) {
-    let mut guard = GAME_FILE_RESOLVE_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let cache = guard.get_or_insert_with(GamePathCache::default);
-    if cache.prefixes.len() >= 32768 {
-        cache.prefixes.clear();
-    }
-    cache
-        .prefixes
-        .insert(path.to_path_buf(), resolved.to_path_buf());
-}
-
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-fn cache_path_prefix(_path: &Path, _resolved: &Path) {}
-
-/// A missing resource must not rescan a large asset directory once per
-/// extension, sprite, and frame. Keep one listing for the active game; all
-/// engine-owned filesystem mutations invalidate it along with path aliases.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn cached_directory_names(path: &Path) -> Result<Option<std::sync::Arc<DirectoryNames>>> {
+    #[cfg(all(
+        not(target_os = "horizon"),
+        not(all(target_arch = "wasm32", target_os = "unknown"))
+    ))]
     {
-        let guard = GAME_FILE_RESOLVE_CACHE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = guard.as_ref().and_then(|cache| cache.directories.get(path)) {
-            return Ok(cached.clone());
+        if let Some(cached) = positive_file_cache_get(path) {
+            return Ok(Some(cached));
         }
-    }
-    let names = match fs::read_dir(path) {
-        Ok(entries) => {
-            let mut names = DirectoryNames::new();
-            for entry in entries {
-                let name = entry?.file_name();
-                names
-                    .entry(name.to_string_lossy().to_ascii_lowercase())
-                    .or_default()
-                    .push(name);
-            }
-            Some(std::sync::Arc::new(names))
+        if path.is_file() {
+            positive_file_cache_insert(path, path);
+            return Ok(Some(path.to_path_buf()));
         }
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            None
+        let Some(resolved) = resolve_windows_case_insensitive_path(path)? else {
+            return Ok(None);
+        };
+        if !resolved.is_file() {
+            return Ok(None);
         }
-        Err(error) => return Err(error.into()),
-    };
-    let mut guard = GAME_FILE_RESOLVE_CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let cache = guard.get_or_insert_with(GamePathCache::default);
-    if cache.directories.len() >= 256 {
-        cache.directories.clear();
+        positive_file_cache_insert(path, &resolved);
+        Ok(Some(resolved))
     }
-    cache.directories.insert(path.to_path_buf(), names.clone());
-    Ok(names)
 }
-
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-fn cached_directory_names(_path: &Path) -> Result<Option<std::sync::Arc<DirectoryNames>>> {
-    Ok(None)
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn resolve_game_file_cached(path: &Path) -> Option<Option<PathBuf>> {
-    let mut guard = GAME_FILE_RESOLVE_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let cache = guard.get_or_insert_with(GamePathCache::default);
-    cache.files.get(path).cloned()
-}
-
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn cache_resolved_game_file(path: &Path, resolved: Option<PathBuf>) {
-    let mut guard = GAME_FILE_RESOLVE_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let cache = guard.get_or_insert_with(GamePathCache::default);
-    if cache.files.len() >= 32768 {
-        cache.files.clear();
-    }
-    cache.files.insert(path.to_path_buf(), resolved);
-}
-
-/// Invalidate resolution and directory snapshots after an engine-owned write,
-/// removal, or rename, including case aliases and previously missing names.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) fn invalidate_game_path_cache(_path: &Path) {
-    let mut guard = GAME_FILE_RESOLVE_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // A write can create a previously absent name or change which spelling
-    // wins a case-insensitive lookup, including ancestors and aliases.
-    *guard = None;
-}
-
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub(crate) fn invalidate_game_path_cache(_path: &Path) {}
 
 /// Resolve an existing game path using the Windows case-insensitive semantics
 /// expected by Siglus scripts and resource data. This works for files or
@@ -1558,5 +1872,111 @@ mod path_cache_tests {
             b"new asset"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod path_resolver_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "siglus_resource_test_{}_{}_{}",
+                label,
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            invalidate_game_path_cache(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn parent_cache_resolves_case_insensitive_hits_and_misses_and_invalidation() {
+        let tmp = TempDirGuard::new("parent_cache");
+        let g00 = tmp.0.join("g00");
+        std::fs::create_dir_all(&g00).unwrap();
+        let actual_file = g00.join("CG_SP01_0101.g00");
+        std::fs::write(&actual_file, b"test").unwrap();
+
+        // First miss populates the directory case index for `g00/`.
+        let missing = g00.join("cg_sp01_0000.g00");
+        assert_eq!(resolve_game_path(&missing).unwrap(), None);
+        assert!(is_directory_cached(&g00));
+
+        // Subsequent misses (including burst misses past the threshold) and
+        // case-mismatched hits resolve through the cached parent directory index.
+        for i in 0..32 {
+            assert_eq!(
+                resolve_game_path(&g00.join(format!("cg_sp01_{i:04}_cut_x.g00"))).unwrap(),
+                None
+            );
+        }
+        let lower = g00.join("cg_sp01_0101.g00");
+        let resolved = resolve_game_path(&lower).unwrap().expect("should resolve");
+        assert_eq!(resolved.file_name(), actual_file.file_name());
+
+        // Engine-owned write invalidates the cached directory immediately even
+        // during a burst.
+        let created = g00.join("CG_SP01_0000.g00");
+        std::fs::write(&created, b"new").unwrap();
+        invalidate_game_path_cache(&created);
+        let resolved_new = resolve_game_path(&missing)
+            .unwrap()
+            .expect("should observe newly created file after invalidation");
+        assert!(resolved_new.exists());
+        assert!(
+            resolved_new
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("CG_SP01_0000.g00")
+        );
+    }
+
+    #[test]
+    fn case_mismatched_parent_directory_resolves_bottom_up() {
+        let tmp = TempDirGuard::new("parent_case");
+        let g00 = tmp.0.join("g00");
+        std::fs::create_dir_all(&g00).unwrap();
+        let actual_file = g00.join("CG_AI01_0101.g00");
+        std::fs::write(&actual_file, b"ok").unwrap();
+
+        let query = tmp.0.join("G00").join("cg_ai01_0101.g00");
+        let resolved = resolve_game_path(&query)
+            .unwrap()
+            .expect("should resolve case-mismatched parent and file");
+        assert!(resolved.exists());
+        assert!(
+            resolved
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("CG_AI01_0101.g00")
+        );
+        // Also verify exact on-disk casing resolution through the directory index.
+        let direct = resolve_cached_directory_entry(&g00, OsStr::new("cg_ai01_0101.g00"), false)
+            .unwrap()
+            .expect("directory index should match case-insensitively");
+        assert_eq!(direct.file_name(), actual_file.file_name());
+        assert_eq!(
+            resolve_game_path(&tmp.0.join("G00").join("missing.g00")).unwrap(),
+            None
+        );
     }
 }

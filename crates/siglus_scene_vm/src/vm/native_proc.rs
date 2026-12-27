@@ -320,7 +320,7 @@ impl SceneVm<'_> {
         use crate::original_save::SaveKind;
         use SyscomPendingProcKind::{BacklogLoad, InnerLoad, QuickLoad};
         if proc.kind == BacklogLoad {
-            let Some(tid) = proc.save_tid.filter(|tid| self.backlog_saves.contains_key(tid)) else {
+            let Some(tid) = proc.save_tid.filter(|tid| self.ctx.has_backlog_save(*tid)) else {
                 self.report_unavailable_load("The exact backlog snapshot is unavailable.");
                 return false;
             };

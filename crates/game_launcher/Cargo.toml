@@ -22,7 +22,7 @@ engine-detect = { path = "../engine-detect" }
 game_fs = { path = "../game_fs" }
 avg32 = { path = "../avg32" }
 reallive = { path = "../reallive", default-features = false }
-siglus_scene_vm = { path = "../siglus_scene_vm", default-features = false }
+siglus_scene_vm = { path = "../siglus_scene_vm", default-features = false, features = ["runtime"] }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 uk2 = { path = "../uk2" }

@@ -636,6 +636,7 @@ pub struct OriginalStreamReader<'a> {
     /// Early Rust saves omitted GAN/orbit state and weather POD padding.
     /// Selected transactionally while reading a stage, never by file name.
     pub(crate) legacy_object_layout: bool,
+    pub(crate) extended_native: bool,
     pub(crate) layout: NativeLocalLayout,
     inline_fixed_array_jumps: bool,
 }
@@ -645,6 +646,7 @@ impl<'a> OriginalStreamReader<'a> {
         Self {
             rd: Reader::new(data),
             legacy_object_layout: false,
+            extended_native: false,
             layout: NativeLocalLayout::Current,
             inline_fixed_array_jumps: false,
         }

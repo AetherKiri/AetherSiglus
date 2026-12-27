@@ -209,7 +209,8 @@ impl TargetCollector<'_> {
                 None => focused.is_none() && has_standalone_button_action(object),
             };
         let button = if owns_button {
-            (!button_effective_disabled(self.syscom, object, None)
+            (!object.button.is_selected()
+                && !button_effective_disabled(self.syscom, object, None)
                 && !mwnd_button_touch_disabled(self.syscom, object)).then_some(StageButton {
                 form: self.form,
                 stage,

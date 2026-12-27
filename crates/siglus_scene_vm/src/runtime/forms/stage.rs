@@ -1857,6 +1857,44 @@ fn cfg_usize_or_any(
     default_value.min(max_value)
 }
 
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ObjectDisplay {
+    pub flag: Option<usize>,
+    pub space_hide: bool,
+}
+
+pub(crate) fn object_display_defaults(ctx: &CommandContext) -> Vec<ObjectDisplay> {
+    let Some(config) = ctx.tables.gameexe.as_ref() else {
+        return Vec::new();
+    };
+    let count = cfg_usize_or(ctx, "OBJECT.CNT", INIDEF_OBJECT_CNT, INIMAX_OBJECT_CNT);
+    let mut slots = vec![ObjectDisplay::default(); count];
+    for entry in &config.entries {
+        let [prefix, indices, key] = entry.key_parts.as_slice() else {
+            continue;
+        };
+        if prefix != "OBJECT" || !matches!(key.as_str(), "OBJECT_DISP_NO" | "SPACE_HIDE") {
+            continue;
+        }
+        let (first, last) = indices.split_once('-').unwrap_or((indices, indices));
+        let (Ok(first), Ok(last)) = (first.trim().parse::<usize>(), last.trim().parse::<usize>())
+        else {
+            continue;
+        };
+        let Some(value) = parse_i64_local(&entry.value) else {
+            continue;
+        };
+        for slot in slots.iter_mut().take(last.saturating_add(1)).skip(first) {
+            if key == "SPACE_HIDE" {
+                slot.space_hide = value != 0;
+            } else {
+                slot.flag = usize::try_from(value).ok().filter(|&n| n < count);
+            }
+        }
+    }
+    slots
+}
+
 fn stage_object_use_flags(ctx: &CommandContext, object_cnt: usize) -> Vec<bool> {
     let mut out = vec![true; object_cnt];
     let Some(cfg) = ctx.tables.gameexe.as_ref() else {
@@ -3261,6 +3299,9 @@ fn msgbk_scene_line(ctx: &CommandContext) -> (i64, i64) {
 }
 
 fn msgbk_add_text(ctx: &mut CommandContext, s: &str) {
+    if ctx.globals.script.msg_back_off {
+        return;
+    }
     if s.is_empty() {
         return;
     }
@@ -3273,6 +3314,9 @@ fn msgbk_add_text(ctx: &mut CommandContext, s: &str) {
 }
 
 fn msgbk_add_name(ctx: &mut CommandContext, s: &str) {
+    if ctx.globals.script.msg_back_off {
+        return;
+    }
     let (scn_no, line_no) = msgbk_scene_line(ctx);
     let Some(st) = msgbk_state_mut(ctx) else {
         return;
@@ -3281,6 +3325,9 @@ fn msgbk_add_name(ctx: &mut CommandContext, s: &str) {
 }
 
 fn msgbk_add_koe(ctx: &mut CommandContext, koe_no: i64, chara_no: i64) {
+    if ctx.globals.script.msg_back_off {
+        return;
+    }
     let (scn_no, line_no) = msgbk_scene_line(ctx);
     let Some(st) = msgbk_state_mut(ctx) else {
         return;
@@ -3869,6 +3916,9 @@ fn create_mwnd_template_button_object(
     obj.button.cut_no = button.cut_no;
     obj.button.action_no = button.action_no;
     obj.button.se_no = button.se_no;
+    if button.sys_type == crate::runtime::TNM_SYSCOM_TYPE_QUICK_LOAD {
+        super::syscom::prepare_quick_load_button(ctx, button.sys_type_opt);
+    }
     obj.button.sys_type = button.sys_type;
     obj.button.sys_type_opt = button.sys_type_opt;
     obj.button.mode = button.btn_mode;
@@ -5065,18 +5115,18 @@ fn sample_image_component(
     y: i64,
     channel: usize,
 ) -> i64 {
-    if x < 0 || y < 0 || channel >= 4 {
+    if channel >= 4 {
         return 0;
     }
     let Some(img) = ctx.images.get(image_id) else {
         return 0;
     };
-    let xi = x as u32;
-    let yi = y as u32;
-    if xi >= img.width || yi >= img.height {
+    let xi = x.saturating_add(i64::from(img.center_x));
+    let yi = y.saturating_add(i64::from(img.center_y));
+    if !(0..i64::from(img.width)).contains(&xi) || !(0..i64::from(img.height)).contains(&yi) {
         return 0;
     }
-    let idx = ((yi * img.width + xi) * 4) as usize + channel;
+    let idx = (yi as usize * img.width as usize + xi as usize) * 4 + channel;
     img.rgba.get(idx).copied().unwrap_or(0) as i64
 }
 
@@ -5109,7 +5159,7 @@ fn sample_object_pixel_component(
     cut_no: i64,
     channel: usize,
 ) -> i64 {
-    if x < 0 || y < 0 || cut_no < 0 {
+    if cut_no < 0 {
         return 0;
     }
 
@@ -5129,10 +5179,18 @@ fn sample_object_pixel_component(
         _ => {}
     }
 
-    if !matches!(obj.object_type, 2 | 5 | 8 | 9 | 10 | 11) {
+    if !matches!(obj.object_type, 2 | 5) {
         return 0;
     }
 
+    if let Some(name) = obj.file_name.as_deref().filter(|name| name.contains('|')) {
+        return if cut_no == 0 {
+            ctx.images.load_g00_composed(name)
+                .map_or(0, |id| sample_image_component(ctx, id, x, y, channel))
+        } else {
+            0
+        };
+    }
     let file = obj.file_name.as_deref().map(str::to_string).or_else(|| {
         ctx.gfx
             .object_peek_file(stage_idx, obj.runtime_slot_or(obj_idx) as i64)
@@ -6403,7 +6461,7 @@ fn restore_object_backend_after_load(
                 let rp = obj.rect_param;
                 let width = rp.left.abs_diff(rp.right).clamp(1, 32767) as u32;
                 let height = rp.top.abs_diff(rp.bottom).clamp(1, 32767) as u32;
-                let packed = rp.color_argb as u32;
+            let packed = rp.color_argb;
                 let rgba = (
                     ((packed >> 16) & 0xff) as u8,
                     ((packed >> 8) & 0xff) as u8,
@@ -7706,12 +7764,7 @@ fn apply_object_prop_hot(
             }
             ctx.stack.push(Value::Int(0));
         } else {
-            let v = match obj.backend {
-                ObjectBackend::Rect { .. } => obj.get_int_prop(&ctx.ids, op),
-                ObjectBackend::Gfx => obj.get_int_prop(&ctx.ids, op),
-                _ => obj.get_int_prop(&ctx.ids, op),
-            };
-            ctx.stack.push(Value::Int(v));
+            ctx.stack.push(Value::Int(i64::from(obj.runtime.prop_events.y.get_value())));
         }
         return true;
     }
@@ -7758,12 +7811,7 @@ fn apply_object_prop_hot(
             }
             ctx.stack.push(Value::Int(0));
         } else {
-            let v = match obj.backend {
-                ObjectBackend::Rect { .. } => obj.get_int_prop(&ctx.ids, op),
-                ObjectBackend::Gfx => obj.get_int_prop(&ctx.ids, op),
-                _ => obj.get_int_prop(&ctx.ids, op),
-            };
-            ctx.stack.push(Value::Int(v));
+            ctx.stack.push(Value::Int(i64::from(obj.runtime.prop_events.x.get_value())));
         }
         return true;
     }
@@ -7823,7 +7871,11 @@ fn apply_object_prop_hot(
         } else {
             // C_elm_object::get_pat_no() reads m_op.obp.pat_no.  The Gfx
             // binding is a resource cache, not a second source of object state.
-            ctx.stack.push(Value::Int(obj.get_int_prop(&ctx.ids, op)));
+            let value = obj.int_event_by_op(&ctx.ids, op).map_or_else(
+                    || obj.get_int_prop(&ctx.ids, op),
+                    |event| i64::from(event.get_value()),
+                );
+            ctx.stack.push(Value::Int(value));
         }
         return true;
     }
@@ -9059,7 +9111,7 @@ fn dispatch_object_op(
             obj.set_int_prop(&ctx.ids, op, v);
             ctx.stack.push(Value::Int(0));
         } else {
-            ctx.stack.push(Value::Int(obj.get_int_prop(&ctx.ids, op)));
+            ctx.stack.push(Value::Int(i64::from(obj.runtime.prop_events.z.get_value())));
         }
         return true;
     }
@@ -11309,7 +11361,11 @@ fn dispatch_object_op(
                 }
                 ctx.stack.push(Value::Int(0));
             } else {
-                ctx.stack.push(Value::Int(obj.get_int_prop(&ctx.ids, op)));
+                let value = obj.int_event_by_op(&ctx.ids, op).map_or_else(
+                    || obj.get_int_prop(&ctx.ids, op),
+                    |event| i64::from(event.get_value()),
+                );
+                ctx.stack.push(Value::Int(value));
             }
             return true;
         }
@@ -11317,7 +11373,15 @@ fn dispatch_object_op(
 
     // Query helpers.
     if ctx.ids.obj_get_pat_cnt != 0 && op == ctx.ids.obj_get_pat_cnt {
-        // GET_PAT_CNT returns the available pattern count.
+        if !matches!(obj.object_type, 2 | 5) {
+            ctx.stack.push(Value::Int(0));
+            return true;
+        }
+        if let Some(name) = obj.file_name.as_deref().filter(|name| name.contains('|')) {
+            let count = i64::from(ctx.images.load_g00_composed(name).is_ok());
+            ctx.stack.push(Value::Int(count));
+            return true;
+        }
         let mut cnt = 0i64;
         if let Some(name) = obj.file_name.as_deref() {
             if let Ok((path, pct)) = crate::resource::find_g00_image_with_append_dir(
@@ -11351,66 +11415,46 @@ fn dispatch_object_op(
     {
         // GET_SIZE_X/Y/Z(pat=0 or arg0)
         let pat = if al_id == Some(1) {
-            script_args.get(0).and_then(as_i64).unwrap_or(0).max(0) as usize
+            script_args.first().and_then(as_i64).unwrap_or(0)
         } else {
-            0usize
+            0i64
         };
 
-        let mut sx: i64 = 0;
-        let mut sy: i64 = 0;
-        let mut sz: i64 = 0;
-
-        match obj.backend {
-            ObjectBackend::Rect { width, height, .. } => {
-                sx = width as i64;
-                sy = height as i64;
+        let (sx, sy, sz) = match obj.object_type {
+            2 | 5 => {
+                let image = obj.file_name.as_deref().and_then(|name| {
+                    if name.contains('|') {
+                        (pat == 0).then(|| ctx.images.load_g00_composed(name).ok()).flatten()
+                    } else {
+                        ctx.images.load_g00(name, u32::try_from(pat).ok()?).ok()
+                    }
+                });
+                image.and_then(|id| ctx.images.original_size(id))
+                    .map_or((0, 0, 0), |(w, h)| (i64::from(w), i64::from(h), 0))
             }
-            _ => {
-                if obj.object_type == 6 {
-                    if let Some(name) = obj.file_name.as_deref() {
-                        match load_mesh_asset(
-                            &ctx.project_dir,
-                            ctx.images.current_append_dir(),
-                            name,
-                        ) {
-                            Ok(asset) => {
-                                let size = asset.bounds_size();
-                                sx = size[0] as i64;
-                                sy = size[1] as i64;
-                                sz = size[2] as i64;
-                            }
-                            Err(e) => {
-                                log::error!("object.get_size mesh load failed '{name}': {e}");
-                            }
+            6 => obj
+                .file_name
+                .as_deref()
+                .and_then(|name| {
+                    match load_mesh_asset(&ctx.project_dir, ctx.images.current_append_dir(), name) {
+                        Ok(asset) => Some(asset.bounds_size()),
+                        Err(e) => {
+                            log::error!("object.get_size mesh load failed '{name}': {e}");
+                            None
                         }
                     }
-                } else if let Some(name) =
-                    obj.file_name.as_deref().filter(|name| name.contains('|'))
-                {
-                    // A composite descriptor is not a filesystem path.
-                    // It creates one texture whose size is inherited from
-                    // the base canvas, just like the rendering path.
-                    if pat == 0
-                        && let Ok(id) = ctx.images.load_g00_composed(name)
-                        && let Some((width, height)) = ctx.images.original_size(id)
-                    {
-                        sx = i64::from(width);
-                        sy = i64::from(height);
-                    }
-                } else if let Some(name) = obj.file_name.as_deref()
-                    && let Ok((path, _pct)) = crate::resource::find_g00_image_with_append_dir(
-                        ctx.images.project_dir(),
-                        &ctx.globals.append_dir,
-                        name,
-                    )
-                    && let Ok(id) = ctx.images.load_file(&path, pat)
-                    && let Some((width, height)) = ctx.images.original_size(id)
-                {
-                    sx = width as i64;
-                    sy = height as i64;
+                })
+                .map_or((0, 0, 0), |[x, y, z]| (x as i64, y as i64, z as i64)),
+            8 | 10 | 11 if pat == 0 => match obj.backend {
+                ObjectBackend::Rect { width, height, .. } => {
+                    (i64::from(width), i64::from(height), 0)
                 }
-            }
-        }
+                _ => (0, 0, 0),
+            },
+            9 if pat == 0 => (i64::from(obj.movie.width), i64::from(obj.movie.height), 0),
+            12 => (obj.emote.width, obj.emote.height, 0),
+            _ => (0, 0, 0),
+        };
 
         if compact_size_alias_x || (ctx.ids.obj_get_size_x != 0 && op == ctx.ids.obj_get_size_x) {
             ctx.stack.push(Value::Int(sx));
@@ -11792,7 +11836,7 @@ fn dispatch_object_op(
             obj.rect_param.right = r;
             obj.rect_param.bottom = b;
             obj.rect_param.color_argb =
-                ((aa as i64) << 24) | ((rr as i64) << 16) | ((gg as i64) << 8) | bb as i64;
+                ((aa as u32) << 24) | ((rr as u32) << 16) | ((gg as u32) << 8) | bb as u32;
             obj.set_int_prop(&ctx.ids, ctx.ids.obj_disp, if disp { 1 } else { 0 });
             if ctx.ids.obj_x != 0 {
                 obj.set_int_prop(&ctx.ids, ctx.ids.obj_x, x as i64);
@@ -13167,6 +13211,10 @@ fn dispatch_mwnd_list_op(
 
 fn global_mwnd_op_from_global_op(op: i32) -> Option<i32> {
     match op {
+        constants::GLOBAL_SEL => Some(constants::MWND_SEL),
+        constants::GLOBAL_SEL_CANCEL => Some(constants::MWND_SEL_CANCEL),
+        constants::GLOBAL_SELMSG => Some(constants::MWND_SELMSG),
+        constants::GLOBAL_SELMSG_CANCEL => Some(constants::MWND_SELMSG_CANCEL),
         constants::GLOBAL_OPEN => Some(constants::MWND_OPEN),
         constants::GLOBAL_OPEN_WAIT => Some(constants::MWND_OPEN_WAIT),
         constants::GLOBAL_OPEN_NOWAIT => Some(constants::MWND_OPEN_NOWAIT),
@@ -13252,7 +13300,9 @@ fn current_mwnd_target(ctx: &CommandContext) -> (u32, i64, usize) {
     (
         form_id,
         ctx.globals.current_mwnd_stage_idx,
-        ctx.globals.current_mwnd_no.unwrap_or(0),
+        ctx.globals
+            .current_mwnd_no
+            .unwrap_or(ctx.tables.mwnd_render.default_mwnd_no.max(0) as usize),
     )
 }
 
@@ -14271,6 +14321,13 @@ fn set_mwnd_key_icon_wait(ctx: &mut CommandContext, m: &mut MwndState, mode: i64
     } else {
         ctx.ui.begin_wait_message();
     }
+    let msg = &mut ctx.ui.mwnd.msg;
+    msg.voice_auto_wait = m.koe_play_flag
+        && m.koe.is_some_and(|(no, _)| no >= 0)
+        && (!m.koe_no_auto_mode_flag || ctx.globals.syscom.original_config.koe_mode == 2);
+    let end = msg.wait_message_len;
+    msg.wait_message_len = end.saturating_sub(m.auto_mode_end_moji_cnt.max(0) as usize);
+    m.auto_mode_end_moji_cnt = end as i64;
 }
 
 fn start_mwnd_auto_message(ctx: &mut CommandContext, m: &mut MwndState) {
@@ -14294,7 +14351,10 @@ fn start_mwnd_auto_message(ctx: &mut CommandContext, m: &mut MwndState) {
             m.open,
             m,
         );
-        ctx.ui.begin_mwnd_open(m.open_anime_type, m.open_anime_time);
+        ctx.ui.begin_mwnd_open(
+            m.open_anime_type,
+            ctx.mwnd_animation_time(m.open_anime_time),
+        );
     } else {
         ctx.ui.show_message_bg(true);
     }
@@ -14347,6 +14407,8 @@ fn clear_mwnd_for_novel_one_msg(m: &mut MwndState) {
     m.chara_shadow_color = None;
     m.chara_fuchi_color = None;
     m.koe = None;
+    m.koe_play_flag = false;
+    m.koe_no_auto_mode_flag = false;
 }
 
 fn start_mwnd_msg_block_if_needed(ctx: &mut CommandContext, stage_idx: i64, m: &mut MwndState) {
@@ -14861,7 +14923,7 @@ fn dispatch_mwnd_item_op(
                 m,
             );
             m.text_dirty = false;
-            let anime_time = m.open_anime_time;
+            let anime_time = ctx.mwnd_animation_time(m.open_anime_time);
             ctx.ui.show_message_bg(true);
             ctx.ui.begin_mwnd_open(m.open_anime_type, anime_time);
             if matches!(k, MwndOpKind::OpenWait) && anime_time > 0 {
@@ -15215,7 +15277,8 @@ fn dispatch_mwnd_item_op(
             crate::runtime::forms::global::remember_global_koe(ctx, koe_no, chara_no, is_ex_koe);
             if !is_ex_koe {
                 m.koe = Some((koe_no, chara_no));
-                if matches!(k, MwndOpKind::Koe) && named_i64(script_args, 0).unwrap_or(0) != 0 {
+                m.koe_no_auto_mode_flag = matches!(k, MwndOpKind::Koe) && named_i64(script_args, 0).unwrap_or(0) != 0;
+                if m.koe_no_auto_mode_flag {
                     ctx.ui.mwnd.msg.voice_auto_wait = false;
                 }
             }
@@ -15231,6 +15294,7 @@ fn dispatch_mwnd_item_op(
                 eprintln!("[SG_AUDIO] mwnd.koe failed koe_no={koe_no}: {err:#}");
             }
             if !is_ex_koe {
+                m.koe_play_flag = ctx.koe.is_playing_any();
                 msgbk_add_koe(ctx, koe_no, chara_no);
             }
             let ex_wait = is_ex_koe && named_i64(script_args, 2).unwrap_or(0) != 0;
@@ -16169,12 +16233,16 @@ mod image_size_tests {
     }
 
     fn query(ctx: &mut CommandContext, name: &str, op: i32, pat: Option<i64>) -> i64 {
-        let mut state = StageFormState::default();
         let mut obj = ObjectState::default();
-        obj.object_type = 1;
+        obj.object_type = 2;
         obj.file_name = Some(name.to_string());
+        query_object(ctx, &mut obj, op, pat)
+    }
+
+    fn query_object(ctx: &mut CommandContext, obj: &mut ObjectState, op: i32, pat: Option<i64>) -> i64 {
+        let mut state = StageFormState::default();
         let args = pat.map(Value::Int).into_iter().collect::<Vec<_>>();
-        state.object_lists.insert(0, vec![obj]);
+        state.object_lists.insert(0, vec![obj.clone()]);
         assert!(dispatch_object_op(
             ctx, &mut state, 0, 0, op, &[], &args, Some(10), None,
             Some(i64::from(pat.is_some())),
@@ -16186,6 +16254,32 @@ mod image_size_tests {
     }
 
     #[test]
+    fn size_queries_distinguish_solid_rectangles_captures_and_emote() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        let (x, y) = (ctx.ids.obj_get_size_x, ctx.ids.obj_get_size_y);
+        let mut obj = ObjectState::default();
+        obj.backend = ObjectBackend::Rect {
+            layer_id: 0,
+            sprite_id: 0,
+            width: 64,
+            height: 32,
+        };
+        obj.object_type = 1;
+        assert_eq!(query_object(&mut ctx, &mut obj, x, None), 0);
+        for ty in [8, 10, 11] {
+            obj.object_type = ty;
+            assert_eq!(query_object(&mut ctx, &mut obj, x, None), 64);
+            assert_eq!(query_object(&mut ctx, &mut obj, y, Some(0)), 32);
+            assert_eq!(query_object(&mut ctx, &mut obj, x, Some(1)), 0);
+        }
+        obj.object_type = 12;
+        obj.emote.width = 128;
+        obj.emote.height = 256;
+        assert_eq!(query_object(&mut ctx, &mut obj, x, Some(-1)), 128);
+        assert_eq!(query_object(&mut ctx, &mut obj, y, None), 256);
+    }
+
+    #[test]
     fn composed_object_size_uses_base_canvas_and_preserves_cut_geometry() {
         let fixture = Fixture::new();
         let name = fixture.0.to_str().unwrap();
@@ -16193,6 +16287,7 @@ mod image_size_tests {
         let x = ctx.ids.obj_get_size_x;
         let y = ctx.ids.obj_get_size_y;
         assert_eq!(query(&mut ctx, name, x, None), 800);
+        assert_eq!(query(&mut ctx, name, x, Some(-1)), 0);
         assert_eq!(query(&mut ctx, name, y, Some(1)), 1600);
         let descriptor = format!("{name}(0,0,1)|{name}(0,0,0)");
         assert_eq!(query(&mut ctx, &descriptor, x, None), 1000);
@@ -16204,6 +16299,11 @@ mod image_size_tests {
             (image.width, image.height, image.center_x, image.center_y),
             (3, 1, 1, 0)
         );
+        let count = ctx.ids.obj_get_pat_cnt;
+        assert_eq!(query(&mut ctx, &descriptor, count, None), 1);
+        assert_eq!(sample_image_component(&ctx, id, -1, 0, 3), 255);
+        assert_eq!(sample_image_component(&ctx, id, -2, 0, 3), 0);
+        assert_eq!(sample_image_component(&ctx, id, i64::MAX, 0, 3), 0);
         assert_eq!(query(&mut ctx, &descriptor, y, Some(0)), 1600);
         assert_eq!(query(&mut ctx, &descriptor, y, Some(1)), 0);
         assert_eq!(query(&mut ctx, &format!("(5,7)|{name}(0,0,0)"), y, None), 7);
