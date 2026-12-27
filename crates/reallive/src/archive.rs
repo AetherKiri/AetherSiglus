@@ -42,6 +42,7 @@ pub struct Archive {
     xor2: Option<Xor2Key>,
     pub key_source: KeySource,
     pub nls: Nls,
+    pub(crate) loose_nls: Option<Nls>,
 }
 
 impl Archive {
@@ -90,6 +91,7 @@ impl Archive {
             xor2: None,
             key_source: KeySource::NotNeeded,
             nls,
+            loose_nls: None,
         };
         archive.select_xor2_key(regname);
         Ok(archive)
@@ -166,11 +168,16 @@ impl Archive {
             return Ok(scenario.clone());
         }
         let data = self.raw(number)?;
-        let scenario = Rc::new(Scenario::parse(
+        let patch = match self.entries.get(&number) {
+            Some(Source::Loose(_)) => self.loose_nls,
+            _ => None,
+        };
+        let scenario = Rc::new(Scenario::parse_with_patch_encoding(
             number,
             &data,
             self.xor2.as_ref(),
             self.nls,
+            patch,
         )?);
         self.cache.borrow_mut().insert(number, scenario.clone());
         Ok(scenario)

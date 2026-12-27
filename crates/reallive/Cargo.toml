@@ -12,6 +12,7 @@ anyhow.workspace = true
 chrono.workspace = true
 encoding_rs = "0.8"
 ab_glyph = "0.2"
+ttf-parser = "0.25.1"
 siglus_assets = { path = "../siglus_assets" }
 avg32 = { path = "../avg32" }
 na_mpeg2_decoder = { path = "../na_mpeg2_decoder" }

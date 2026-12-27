@@ -123,7 +123,10 @@ impl Engine {
         let ini = find_case_insensitive(&root, "Gameexe.ini")
             .with_context(|| format!("reallive: no Gameexe.ini in {}", root.display()))?;
         let configured = options.nls.unwrap_or_default();
-        let gameexe = Gameexe::open(&ini, configured)?;
+        let config =
+            game_fs::read(&ini).with_context(|| format!("failed to read {}", ini.display()))?;
+        let parse_ini = |nls| Gameexe::parse(&crate::gameexe::decode_config(&config, nls));
+        let gameexe = parse_ini(configured);
         let seen = find_archive(&root, &gameexe)
             .with_context(|| format!("reallive: no SEEN.TXT under {}", root.display()))?;
         let regname = gameexe.str("REGNAME").unwrap_or("").to_owned();
@@ -132,9 +135,22 @@ impl Engine {
             Some(nls) => nls,
             None => archive.probable_encoding().unwrap_or(configured),
         };
-        let gameexe = if nls != configured {
+        if nls != configured {
             archive = Archive::open(&seen, &regname, nls)?;
-            Gameexe::open(&ini, nls)?
+        }
+        // Some translations replace only loose scripts and Gameexe.ini. Keep
+        // the archive's original encoding for unmodified packed scenarios.
+        archive.loose_nls = options.nls.or_else(|| {
+            (nls == Nls::Sjis
+                && std::str::from_utf8(&config).is_err()
+                && Nls::Sjis.decode_strict(&config).is_none()
+                && Nls::Big5.decode_strict(&config).is_none()
+                && Nls::Gbk.decode_strict(&config).is_some())
+            .then_some(Nls::Gbk)
+        });
+        let nls = archive.loose_nls.unwrap_or(nls);
+        let gameexe = if nls != configured {
+            parse_ini(nls)
         } else {
             gameexe
         };

@@ -281,6 +281,25 @@ impl Surface {
         for row in 0..src_rect.h {
             let sy = src_rect.y + row;
             let ty = dy + row;
+            if opacity == 255 && mask.is_none() && matches!(blend, Blend::Copy | Blend::Mask) {
+                let len = src_rect.w as usize * 4;
+                let from = src.at(src_rect.x, sy);
+                let to = self.at(dx, ty);
+                let source = &src.rgba[from..from + len];
+                let dest = &mut self.rgba[to..to + len];
+                if blend == Blend::Copy {
+                    dest.copy_from_slice(source);
+                } else {
+                    for (s, d) in source.chunks_exact(4).zip(dest.chunks_exact_mut(4)) {
+                        match s[3] {
+                            0 => {}
+                            255 => d.copy_from_slice(s),
+                            a => combine(d, [s[0], s[1], s[2], a], u32::from(a), Blend::Mask, 255),
+                        }
+                    }
+                }
+                continue;
+            }
             for column in 0..src_rect.w {
                 let sx = src_rect.x + column;
                 let tx = dx + column;
@@ -685,6 +704,29 @@ mod tests {
         let mut dst = Surface::new(1, 1);
         dst.blit(&src, Rect::new(0, 0, 1, 1), 0, 0, 128, Blend::Copy, None);
         assert_eq!(dst.pixel(0, 0)[0], 128);
+    }
+
+    #[test]
+    fn clipped_row_blits_match_per_pixel_blending() {
+        let mut src = Surface::new(5, 2);
+        for (i, p) in src.rgba.chunks_exact_mut(4).enumerate() {
+            p.copy_from_slice(&[i as u8, 44, 73, [10, 255, 0, 128, 251][i % 5]]);
+        }
+        for blend in [Blend::Mask, Blend::Copy] {
+            let mut dst = Surface::new(4, 3);
+            dst.fill(dst.rect(), [158, 91, 200, 60], 255);
+            let mut expected = dst.clone();
+            for y in 0..2 {
+                for x in 0..4 {
+                    let s = src.pixel(x + 1, y);
+                    let a = if blend == Blend::Mask { s[3] } else { 255 };
+                    let at = expected.at(x, y + 1);
+                    combine(&mut expected.rgba[at..at + 4], s, u32::from(a), blend, 255);
+                }
+            }
+            dst.blit(&src, src.rect(), -1, 1, 255, blend, None);
+            assert_eq!(dst, expected);
+        }
     }
 
     #[test]

@@ -14,6 +14,10 @@ fn machine() -> Machine {
 }
 
 fn engine(code: &[u8]) -> Engine {
+    engine_with_patch(code, b"#SEEN_START=1\n", None)
+}
+
+fn engine_with_patch(code: &[u8], config: &[u8], patch: Option<&[u8]>) -> Engine {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("rl-scene-{}-{seq}", std::process::id()));
@@ -25,15 +29,100 @@ fn engine(code: &[u8]) -> Engine {
     )
     .unwrap();
     let ini = dir.join("Gameexe.ini");
-    std::fs::write(&ini, b"#SEEN_START=1\n").unwrap();
+    std::fs::write(&ini, config).unwrap();
+    let loose = dir.join("SEEN0002.TXT");
+    if let Some(data) = patch {
+        std::fs::write(&loose, data).unwrap();
+    }
     let mut options = EngineOptions::headless(&dir);
     options.fonts = false;
     options.save_dir = Some(dir.join("qa"));
     let engine = Engine::open(options).unwrap();
+    if patch.is_some() {
+        std::fs::remove_file(loose).unwrap();
+    }
     std::fs::remove_file(ini).unwrap();
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir(&dir).unwrap();
     engine
+}
+
+#[test]
+fn translated_choice_keeps_its_closing_quote_and_packed_script_stays_japanese() {
+    use reallive::{
+        bytecode::{Element, asm},
+        expr::encode,
+    };
+    let mut code = asm::command(Opcode::new(0, 2, 3, 0), 1, &[]);
+    code.push(b'{');
+    code.extend(asm::line(1));
+    code.extend(encode::quoted(&Nls::Gbk.encode("选择")));
+    code.extend(asm::line(2));
+    code.push(b'}');
+    let mut patch = scenario::build(&code, &[], &[]);
+    // Default RLdev metadata still says CP932. The last GBK byte of the
+    // choice is a CP932 lead byte immediately followed by a closing quote.
+    let offset = u32::from_le_bytes(patch[0x20..0x24].try_into().unwrap());
+    let mut meta = [0u8; 23];
+    meta[0] = 23;
+    meta[4] = 5;
+    meta[8..13].copy_from_slice(b"RLdev");
+    patch.splice(offset as usize..offset as usize, meta);
+    patch[0x20..0x24].copy_from_slice(&(offset + 23).to_le_bytes());
+    let config = Nls::Gbk.encode("#SEEN_START=2\n#CAPTION=\"燦爛选择\"\n");
+    let mut m = engine_with_patch(b"test", &config, Some(&patch)).machine;
+    assert_eq!(m.archive.scenario(1).unwrap().nls, Nls::Sjis);
+    assert_eq!(m.gameexe.str("CAPTION"), Some("燦爛选择"));
+    assert_eq!(m.nls(), Nls::Gbk);
+    let scene = m.scenario().clone();
+    let Element::Command(c) = &scene.script.elements[0] else {
+        panic!()
+    };
+    let CommandKind::Select(sel) = &c.kind else {
+        panic!()
+    };
+    let (choices, _) = reallive::select::evaluate(&mut m, sel).unwrap();
+    assert_eq!(choices[0].text, "选择");
+}
+
+#[test]
+fn cursor_loop_yields_before_rereading_the_next_frames_input() {
+    use reallive::{
+        bytecode::asm,
+        expr::encode::int_a,
+        input::{Button, InputEvent},
+        memory::IntRef,
+    };
+    let mut code = asm::command(
+        Opcode::new(1, 4, 133, 0),
+        4,
+        &[int_a(0), int_a(1), int_a(2), int_a(3)],
+    );
+    code.extend(asm::command(Opcode::new(0, 1, 0, 0), 0, &[]));
+    code.extend(0i32.to_le_bytes());
+    let mut e = engine(&code);
+    e.tick(16);
+    assert!(e.machine.yield_frame);
+    assert_eq!(e.machine.frame().ip, 0);
+    e.machine.sys.input.mouse = (47, 19);
+    e.input(InputEvent::Press(Button::Left));
+    e.input(InputEvent::Release(Button::Left));
+    e.tick(16);
+    let read = |i| e.machine.read_int(IntRef::named("A", i).unwrap()).unwrap();
+    assert_eq!([read(0), read(1), read(2), read(3)], [47, 19, 2, 0]);
+    assert!(e.machine.diagnostics.errors.is_empty());
+}
+
+#[test]
+fn load_preserves_space_for_ruby_above_the_first_line() {
+    let mut m = machine();
+    m.sys.text.windows[0].luby_size = 9;
+    reallive::textout::clear_window(&mut m.sys, 0);
+    m.mark_savepoint();
+    save::save_slot(&mut m, 1).unwrap();
+    m.sys.text.states[0].y = 64;
+    save::load_slot(&mut m, 1).unwrap();
+    assert_eq!(m.sys.text.states[0].y, 9);
 }
 
 fn command(m: &mut Machine, ty: u8, module: u8, opcode: u16, ints: &[i32]) {

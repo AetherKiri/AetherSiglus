@@ -136,6 +136,16 @@ pub struct Scenario {
 
 impl Scenario {
     pub fn parse(number: i32, data: &[u8], xor2: Option<&Xor2Key>, nls: Nls) -> Result<Self> {
+        Self::parse_with_patch_encoding(number, data, xor2, nls, None)
+    }
+
+    pub(crate) fn parse_with_patch_encoding(
+        number: i32,
+        data: &[u8],
+        xor2: Option<&Xor2Key>,
+        nls: Nls,
+        patch: Option<Nls>,
+    ) -> Result<Self> {
         let header = Header::parse(data)?;
         let mut code = header.decompress(data)?;
         if header.uses_xor2 {
@@ -146,7 +156,12 @@ impl Scenario {
                 ),
             }
         }
-        let nls = header.rldev_encoding.unwrap_or(nls);
+        // RLdev's default code page can survive a translation that rewrites
+        // the byte strings. Resolve it before scanning quotes and line markers.
+        let nls = match (header.rldev_encoding, patch) {
+            (None | Some(Nls::Sjis), Some(override_nls)) => override_nls,
+            (encoding, _) => encoding.unwrap_or(nls),
+        };
         let script = Script::parse(&code, &header.kidoku_table, nls)
             .map_err(|error| error.context(format!("in SEEN{number:04}")))?;
         Ok(Self {

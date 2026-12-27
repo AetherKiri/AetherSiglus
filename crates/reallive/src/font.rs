@@ -22,8 +22,13 @@ pub struct Glyph {
     pub advance: f32,
 }
 
+struct Face {
+    font: FontVec,
+    baseline: f32,
+}
+
 pub struct FontSet {
-    faces: Vec<FontVec>,
+    faces: Vec<Face>,
     primary: usize,
     cache: HashMap<(char, u32, bool), Option<Rc<Glyph>>>,
 }
@@ -64,16 +69,36 @@ const CANDIDATES: &[&str] = &[
     "romfs:/font.ttf",
 ];
 
-fn load_faces(bytes: Vec<u8>) -> Vec<FontVec> {
-    // Collections: take the first face that has kana, else the first.
-    let faces: Vec<FontVec> = (0..8)
-        .filter_map(|index| FontVec::try_from_vec_and_index(bytes.clone(), index).ok())
-        .collect();
-    let preferred = faces
-        .iter()
-        .position(|face| face.glyph_id('あ').0 != 0)
-        .unwrap_or(0);
-    faces.into_iter().nth(preferred).into_iter().collect()
+fn load_face(bytes: Vec<u8>) -> Option<Face> {
+    // Inspect collection members without copying the whole font per index.
+    let (index, face) = (0..8)
+        .filter_map(|index| Some((index, ttf_parser::Face::parse(&bytes, index).ok()?)))
+        .min_by_key(|(_, face)| face.glyph_index('あ').is_none())?;
+    let baseline = face
+        .typographic_ascender()
+        .map(|a| f32::from(a) / f32::from(face.units_per_em()))
+        .filter(|&ratio| ratio > 0.0 && ratio <= 1.0);
+    let font = FontVec::try_from_vec_and_index(bytes, index).ok()?;
+    let baseline = baseline.unwrap_or_else(|| {
+        (font.ascent_unscaled() / font.height_unscaled().max(1.0)).clamp(0.0, 1.0)
+    });
+    Some(Face { font, baseline })
+}
+
+// RealLive advances by a fixed em cell. PxScale measures the face's whole
+// line box, which can be much taller than one em for CJK fonts.
+fn cell_scale(pixels: f32, height: f32, em: f32, advance: f32, half_width: bool) -> PxScale {
+    if em <= 0.0 || height <= 0.0 {
+        return PxScale::from(pixels);
+    }
+    let y = pixels * height / em;
+    // Keep wide Latin letters inside their half-width slots.
+    let x = if half_width && advance > em * 0.5 {
+        y * (em * 0.5 / advance)
+    } else {
+        y
+    };
+    PxScale { x, y }
 }
 
 impl FontSet {
@@ -87,7 +112,7 @@ impl FontSet {
 
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
-            faces: load_faces(bytes),
+            faces: load_face(bytes).into_iter().collect(),
             primary: 0,
             cache: HashMap::new(),
         }
@@ -98,12 +123,12 @@ impl FontSet {
     pub fn load_system() -> Self {
         let mut faces = Vec::new();
         for bytes in game_fs::host_fonts() {
-            faces.extend(load_faces(bytes.as_ref().clone()));
+            faces.extend(load_face(bytes.as_ref().clone()));
         }
         if let Some(paths) = std::env::var_os("REALLIVE_FONT") {
             for path in std::env::split_paths(&paths) {
                 if let Ok(bytes) = game_fs::read(&path) {
-                    faces.extend(load_faces(bytes));
+                    faces.extend(load_face(bytes));
                 }
             }
         }
@@ -112,7 +137,7 @@ impl FontSet {
                 break;
             }
             if let Ok(bytes) = game_fs::read(path) {
-                faces.extend(load_faces(bytes));
+                faces.extend(load_face(bytes));
             }
         }
         Self {
@@ -140,12 +165,13 @@ impl FontSet {
     }
 
     fn face_for(&self, character: char) -> Option<&FontVec> {
-        let primary = self.faces.get(self.primary)?;
+        let primary = &self.faces.get(self.primary)?.font;
         if primary.glyph_id(character).0 != 0 {
             return Some(primary);
         }
         self.faces
             .iter()
+            .map(|face| &face.font)
             .find(|face| face.glyph_id(character).0 != 0)
             .or(Some(primary))
     }
@@ -166,11 +192,16 @@ impl FontSet {
 
     fn rasterise(&self, character: char, pixels: u32, bold: bool) -> Option<Glyph> {
         let face = self.face_for(character)?;
-        let scale = PxScale::from(pixels.max(1) as f32);
-        let scaled = face.as_scaled(scale);
         let id = face.glyph_id(character);
+        let scale = cell_scale(
+            pixels.max(1) as f32,
+            face.height_unscaled(),
+            face.units_per_em().unwrap_or(0.0),
+            face.h_advance_unscaled(id),
+            crate::nls::cell_width(character) == 1,
+        );
+        let scaled = face.as_scaled(scale);
         let advance = scaled.h_advance(id);
-        // Place the baseline so that the em box spans the cell height.
         let glyph = id.with_scale_and_position(scale, point(0.0, 0.0));
         let Some(outline) = face.outline_glyph(glyph) else {
             return Some(Glyph {
@@ -213,14 +244,37 @@ impl FontSet {
 
     /// Distance from the top of a `pixels`-high cell to the baseline.
     pub fn ascent(&self, pixels: u32) -> f32 {
-        match self.faces.get(self.primary) {
-            Some(face) => {
-                let scaled = face.as_scaled(PxScale::from(pixels.max(1) as f32));
-                let (ascent, descent) = (scaled.ascent(), -scaled.descent());
-                // Fit ascent + descent into the cell.
-                pixels as f32 * ascent / (ascent + descent).max(1.0)
-            }
-            None => pixels as f32 * 0.88,
+        pixels as f32
+            * self
+                .faces
+                .get(self.primary)
+                .map_or(0.88, |face| face.baseline)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_width_advance_matches_the_cell_across_line_heights() {
+        for height in [1000.0, 1448.0] {
+            let scale = cell_scale(28.0, height, 1000.0, 1000.0, false);
+            assert_eq!(scale.x, scale.y);
+            assert!((scale.x / height * 1000.0 - 28.0).abs() < 0.001);
         }
+        assert_eq!(
+            cell_scale(28.0, 1000.0, 0.0, 0.0, false),
+            PxScale::from(28.0)
+        );
+    }
+
+    #[test]
+    fn only_wide_half_width_glyphs_need_horizontal_scaling() {
+        let wide = cell_scale(28.0, 1448.0, 1000.0, 900.0, true);
+        let narrow = cell_scale(28.0, 1448.0, 1000.0, 300.0, true);
+        assert!((wide.x / 1448.0 * 900.0 - 14.0).abs() < 0.001);
+        assert_eq!(wide.y, narrow.y);
+        assert_eq!(narrow.x, narrow.y);
     }
 }
