@@ -2,7 +2,7 @@
 //!
 //! Every file is decoded to 16-bit PCM here (NWA, Ogg/Vorbis, OWP, RIFF
 //! WAVE, and the three voice archive formats: `KOEPAC`, NWK and OVK) and
-//! handed to Kira as an in-memory WAVE. Whether something is still playing
+//! handed to Kira as stereo frames. Whether something is still playing
 //! is derived from the engine clock and the clip's length, so waits such as
 //! `bgmWait` and `koeWait` behave identically with or without an audio
 //! device (and deterministically under the virtual clock).
@@ -84,7 +84,38 @@ impl Pcm {
         let ch = usize::from(self.channels.max(1));
         let to = to.min(self.frames());
         let from = from.min(to);
-        self.samples = self.samples[from * ch..to * ch].to_vec();
+        self.samples.truncate(to * ch);
+        self.samples.drain(..from * ch);
+    }
+
+    // The decoder already produced PCM. Avoid building a second WAVE file
+    // and decoding it on the main thread when a long track starts.
+    #[cfg(not(target_os = "horizon"))]
+    fn sound_data(&self) -> Option<StaticSoundData> {
+        use kira::Frame;
+        let sample = |s: i16| f32::from(s) / 32768.0;
+        if self.rate == 0 || self.frames() == 0 {
+            return None;
+        }
+        let frames = match self.channels {
+            1 => self
+                .samples
+                .iter()
+                .map(|&s| Frame::from_mono(sample(s)))
+                .collect(),
+            2 => self
+                .samples
+                .chunks_exact(2)
+                .map(|p| Frame::new(sample(p[0]), sample(p[1])))
+                .collect(),
+            _ => return None,
+        };
+        Some(StaticSoundData {
+            sample_rate: self.rate,
+            frames,
+            settings: StaticSoundSettings::new(),
+            slice: None,
+        })
     }
 
     pub fn to_wav(&self) -> Vec<u8> {
@@ -715,7 +746,7 @@ impl Sound {
         self.wake_output(now);
         #[cfg(not(target_os = "horizon"))]
         let handle = self.manager.as_mut().and_then(|manager| {
-            let data = StaticSoundData::from_cursor(std::io::Cursor::new(pcm.to_wav())).ok()?;
+            let data = pcm.sound_data()?;
             let mut settings = StaticSoundSettings::new().volume(volume);
             if looped {
                 let start = pcm.loop_start.unwrap_or(0) as f64 / f64::from(pcm.rate.max(1));
@@ -1373,6 +1404,25 @@ mod tests {
         assert_eq!(koe_delta(1), 0xff);
         assert_eq!(koe_delta(2), 0x01);
         assert_eq!(koe_delta(255), 0x80);
+    }
+
+    #[test]
+    #[cfg(not(target_os = "horizon"))]
+    fn direct_pcm_matches_wave_decode_for_mono_and_stereo() {
+        for channels in [1, 2] {
+            let mut pcm = Pcm {
+                rate: 44100,
+                channels,
+                samples: vec![1, 2, i16::MIN, i16::MAX, -1, 0, 300, -300],
+                loop_start: None,
+            };
+            let wav = StaticSoundData::from_cursor(std::io::Cursor::new(pcm.to_wav())).unwrap();
+            let direct = pcm.sound_data().unwrap();
+            assert_eq!(direct.frames, wav.frames);
+            assert_eq!(direct.sample_rate, wav.sample_rate);
+            pcm.trim(1, 3);
+            assert_eq!(&*pcm.sound_data().unwrap().frames, &wav.frames[1..3]);
+        }
     }
 
     #[test]

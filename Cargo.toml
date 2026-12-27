@@ -67,6 +67,10 @@ opt-level = 3
 [profile.dev.package.siglus_scene_vm]
 opt-level = 2
 
+# RealLive interprets scripts and composites RGBA surfaces on the host thread.
+[profile.dev.package.reallive]
+opt-level = 2
+
 [profile.dev.package.siglus_omv_decoder]
 opt-level = 3
 
