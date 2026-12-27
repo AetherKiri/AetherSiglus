@@ -8,7 +8,6 @@ pub const FM_INT: i32 = 10;
 pub const FM_INTLIST: i32 = 11;
 pub const FM_STR: i32 = 20;
 pub const FM_STRLIST: i32 = 21;
-pub const FM_LABEL: i32 = 30;
 pub const FM_LIST: i32 = -1;
 
 pub const CD_NONE: u8 = 0x00;
@@ -4398,6 +4397,30 @@ const BUILTIN_ELEMENTS: &[ElementDef] = &[
         name: "get_button_no",
         kind: "command",
         code: 188,
+    },
+    ElementDef {
+        value: 189,
+        parent: "object",
+        form: "int",
+        name: "get_button_group_no",
+        kind: "command",
+        code: 189,
+    },
+    ElementDef {
+        value: 190,
+        parent: "object",
+        form: "int",
+        name: "get_button_action_no",
+        kind: "command",
+        code: 190,
+    },
+    ElementDef {
+        value: 191,
+        parent: "object",
+        form: "int",
+        name: "get_button_se_no",
+        kind: "command",
+        code: 191,
     },
     ElementDef {
         value: 98,
@@ -10056,6 +10079,22 @@ const BUILTIN_ELEMENTS: &[ElementDef] = &[
         code: 331,
     },
     ElementDef {
+        value: 333,
+        parent: "syscom",
+        form: "int",
+        name: "joypad_mode_active",
+        kind: "command",
+        code: 333,
+    },
+    ElementDef {
+        value: 334,
+        parent: "syscom",
+        form: "void",
+        name: "open_joypad_config",
+        kind: "command",
+        code: 334,
+    },
+    ElementDef {
         value: 0,
         parent: "syscommenu",
         form: "void",
@@ -10598,6 +10637,30 @@ const BUILTIN_ELEMENTS: &[ElementDef] = &[
         name: "get_emote_mouth_stop_flag",
         kind: "command",
         code: 97,
+    },
+    ElementDef {
+        value: 98,
+        parent: "script",
+        form: "void",
+        name: "set_joypad_mode_override",
+        kind: "command",
+        code: 98,
+    },
+    ElementDef {
+        value: 99,
+        parent: "script",
+        form: "void",
+        name: "reset_joypad_mode_override",
+        kind: "command",
+        code: 99,
+    },
+    ElementDef {
+        value: 100,
+        parent: "script",
+        form: "int",
+        name: "get_joypad_mode_override",
+        kind: "command",
+        code: 100,
     },
     ElementDef {
         value: 96,
@@ -11285,7 +11348,7 @@ impl SymbolTables {
         let mut i = 0usize;
         while i < values.len() {
             match &values[i] {
-                ChainAtom::Code(ELM_ARRAY) => {
+                ChainAtom::Code(v) if *v == ELM_ARRAY => {
                     let index = values
                         .get(i + 1)
                         .map(|v| v.render_index(self))
@@ -11332,6 +11395,12 @@ impl SymbolTables {
                     }
 
                     if i == 0 {
+                        if let Some(form) = self.form_by_value.get(v) {
+                            out.push(form.clone());
+                            parent = Some(form.clone());
+                            i += 1;
+                            continue;
+                        }
                         if let Some(def) = self.by_parent_code.get(&("global".to_string(), *v)) {
                             out.push(def.name.to_string());
                             if def.kind == "property" {
@@ -11339,12 +11408,6 @@ impl SymbolTables {
                             } else {
                                 parent = Some(def.parent.to_string());
                             }
-                            i += 1;
-                            continue;
-                        }
-                        if let Some(form) = self.form_by_value.get(v) {
-                            out.push(form.clone());
-                            parent = Some(form.clone());
                             i += 1;
                             continue;
                         }

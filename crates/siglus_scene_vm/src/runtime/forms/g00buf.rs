@@ -31,7 +31,7 @@ fn composite_slot_op_key(idx: i32, op: i32) -> i32 {
 pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Result<bool> {
     let parsed = prop_access::parse_element_chain_ctx(ctx, form_id, args);
     let (chain_pos, chain) = match parsed {
-        Some((pos, ch @ [_, _, ..])) => (Some(pos), Some(ch.to_vec())),
+        Some((pos, ch)) if ch.len() >= 2 => (Some(pos), Some(ch.to_vec())),
         _ => (None, None),
     };
 

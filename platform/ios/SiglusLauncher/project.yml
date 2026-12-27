@@ -16,7 +16,7 @@ settings:
     SDKROOT: iphoneos
     SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
 
-# Games are imported from Files (folder picker) or copied into Documents, then scanned.
+# No ZIP import: games are copied into Files/Documents and scanned.
 
 targets:
   SiglusLauncher:
@@ -99,8 +99,6 @@ targets:
       - sdk: QuartzCore.framework
       - sdk: CoreGraphics.framework
       - sdk: AudioToolbox.framework
-      - sdk: CoreAudio.framework
-      - sdk: CoreText.framework
       - framework: Vendor/Siglus.xcframework
         embed: false
         codeSign: false

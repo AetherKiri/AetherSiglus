@@ -14,22 +14,20 @@
 
 use anyhow::{Result, bail};
 use std::collections::HashMap;
-#[cfg(any(feature="nfs", feature="smb"))]
+use std::ffi::OsString;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::ffi::OsStr;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::time::{Duration, Instant, SystemTime};
+#[cfg(any(feature="nfs",feature="smb"))]
 pub(crate) use game_network::fs;
-#[cfg(not(any(feature="nfs", feature="smb")))]
+#[cfg(not(any(feature="nfs",feature="smb")))]
 pub(crate) use std::fs;
-#[cfg(target_os = "horizon")]
-use std::io::Read;
 use std::path::{Path, PathBuf};
-
-use std::path::Component;
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use crate::wasm_vfs::SiglusVfs;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use std::ffi::{OsStr, OsString};
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use std::time::{Duration, Instant, SystemTime};
+use std::path::Component;
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn path_to_wasm_vfs(path: &Path) -> String {
@@ -64,50 +62,12 @@ pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {
     crate::wasm_vfs::WasmDirectoryVfs::new().read_all(&path_to_wasm_vfs(path))
 }
 
-#[cfg(target_os = "horizon")]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {
     let Some(resolved) = resolve_windows_case_insensitive_file(path)? else {
         bail!("file not found: {}", path.display());
     };
-    // std::fs::read preallocates from metadata().len(). fsdev currently
-    // reports an invalid size through the custom Horizon std target, turning
-    // even a small key.toml into a bogus OOM. Read incrementally instead.
-    let mut file = fs::File::open(&resolved)?;
-    let mut bytes = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut chunk)?;
-        if count == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&chunk[..count]);
-    }
-    Ok(bytes)
-}
-
-#[cfg(all(
-    not(target_os = "horizon"),
-    not(all(target_arch = "wasm32", target_os = "unknown"))
-))]
-pub fn read_file_bytes(path: &Path) -> Result<Vec<u8>> {
-    let Some(resolved) = resolve_windows_case_insensitive_file(path)? else {
-        bail!("file not found: {}", path.display());
-    };
-    match fs::read(&resolved) {
-        Ok(bytes) => Ok(bytes),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            // A positive cache entry can become stale if an external process
-            // replaces/removes a resource while the engine is running. Drop
-            // the affected directory state and resolve once more.
-            invalidate_game_path_cache(path);
-            invalidate_game_path_cache(&resolved);
-            let Some(re_resolved) = resolve_windows_case_insensitive_file(path)? else {
-                bail!("file not found: {}", path.display());
-            };
-            Ok(fs::read(re_resolved)?)
-        }
-        Err(err) => Err(err.into()),
-    }
+    Ok(fs::read(resolved)?)
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -523,29 +483,14 @@ fn positive_file_cache_insert(path: &Path, resolved: &Path) {
 /// directory metadata on misses/stale directory hits; engine-owned writes use
 /// this hook so even filesystems with coarse directory mtimes remain correct.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub(crate) fn invalidate_game_path_cache(path: &Path) {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let parent_key = native_cache_key(parent);
-    let path_key = native_cache_key(path);
-
+pub(crate) fn invalidate_game_path_cache(_path: &Path) {
+    // On case-insensitive volumes the fast path can cache the spelling used
+    // by the caller, including aliases of every parent directory. An engine
+    // write is infrequent and must invalidate all of those aliases together.
     let mut guard = NATIVE_PATH_RESOLVER_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let cache = guard.get_or_insert_with(NativePathResolverCache::default);
-    cache
-        .directories
-        .retain(|dir, _| dir != &parent_key && dir != &path_key && !dir.starts_with(&path_key));
-    cache.positive_files.retain(|requested, resolved| {
-        if requested == &path_key || requested.starts_with(&path_key) {
-            return false;
-        }
-        let resolved_key = native_cache_key(resolved);
-        let requested_parent = requested.parent();
-        let resolved_parent = resolved_key.parent();
-        requested_parent != Some(parent_key.as_path())
-            && resolved_parent != Some(parent_key.as_path())
-            && !resolved_key.starts_with(&path_key)
-    });
+    *guard = None;
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -772,18 +717,7 @@ pub(crate) fn open_game_file(path: &Path) -> Result<fs::File> {
     let Some(resolved) = resolve_windows_case_insensitive_file(path)? else {
         bail!("file not found: {}", path.display());
     };
-    match fs::File::open(&resolved) {
-        Ok(file) => Ok(file),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            invalidate_game_path_cache(path);
-            invalidate_game_path_cache(&resolved);
-            let Some(re_resolved) = resolve_windows_case_insensitive_file(path)? else {
-                bail!("file not found: {}", path.display());
-            };
-            Ok(fs::File::open(re_resolved)?)
-        }
-        Err(err) => Err(err.into()),
-    }
+    Ok(fs::File::open(resolved)?)
 }
 
 /// Return the size of an existing game file while preserving the same
@@ -804,18 +738,7 @@ pub(crate) fn game_file_len(path: &Path) -> Result<u64> {
         let Some(resolved) = resolve_windows_case_insensitive_file(path)? else {
             bail!("file not found: {}", path.display());
         };
-        match fs::metadata(&resolved) {
-            Ok(metadata) => Ok(metadata.len()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                invalidate_game_path_cache(path);
-                invalidate_game_path_cache(&resolved);
-                let Some(re_resolved) = resolve_windows_case_insensitive_file(path)? else {
-                    bail!("file not found: {}", path.display());
-                };
-                Ok(fs::metadata(re_resolved)?.len())
-            }
-            Err(err) => Err(err.into()),
-        }
+        Ok(fs::metadata(resolved)?.len())
     }
 }
 
@@ -871,42 +794,17 @@ fn cached_project_exe_key(project_dir: &Path) -> Option<Option<[u8; 16]>> {
     cache.get(project_dir).copied()
 }
 
-/// Console startup preflight. Inspect only resource headers, without running
-/// the potentially expensive key recovery or loading the scene package.
-#[cfg(any(target_os = "vita", target_os = "horizon"))]
-pub fn project_needs_exe_key(project_dir: &Path) -> Result<bool> {
-    use anyhow::Context;
-    use std::io::Read;
-
-    if siglus_assets::key_toml::load_key16_from_project_dir(project_dir)?.is_some() {
-        return Ok(false);
-    }
-    let scene_path = find_scene_pck_path(project_dir)?;
-    let mut scene_header = [0u8; 88];
-    std::fs::File::open(&scene_path)?
-        .read_exact(&mut scene_header)
-        .with_context(|| format!("read Scene.pck header: {}", scene_path.display()))?;
-    let game_path = find_initial_gameexe_path(project_dir)?;
-    let mut game_header = [0u8; 8];
-    if game_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dat")) {
-        std::fs::File::open(&game_path)?
-            .read_exact(&mut game_header)
-            .with_context(|| format!("read Gameexe.dat header: {}", game_path.display()))?;
-    }
-    siglus_key_recovery::resources_require_exe_key(&game_header, &scene_header)
-        .map_err(anyhow::Error::msg)
-}
-
+/// Resolve the optional per-game Siglus EXE key. Games distributed with an
+/// encrypted `Gameexe.dat`/`Scene.pck` pair may not ship a `key.toml`; in that
+/// case recover the key from the resource headers and cache it for this run.
+/// A recovered key is also persisted as a sidecar so subsequent launches do
+/// not repeat the expensive resource crack.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn resolve_project_exe_key(project_dir: &Path) -> Option<[u8; 16]> {
     if let Some(cached) = cached_project_exe_key(project_dir) {
         return cached;
     }
 
-    // Read only the 16-byte executable key here. An unrelated malformed
-    // optional setting in key.toml must not make a valid key look absent.
-    // Full Gameexe options are built later and have their own non-fatal
-    // fallback path.
     let configured_key = match siglus_assets::key_toml::load_key16_from_project_dir(project_dir) {
         Ok(key) => key,
         Err(err) => {
@@ -919,22 +817,6 @@ fn resolve_project_exe_key(project_dir: &Path) -> Option<[u8; 16]> {
         }
     };
 
-    // Resource-only key recovery retains several large Scene.pck working
-    // buffers. On Horizon it is both unsuitable for the constrained startup
-    // heap and unnecessary for a packaged game that provides key.toml. Trust
-    // that explicit key; without one, let the normal decoder report a concrete
-    // encrypted-resource error rather than attempting a high-memory crack.
-    #[cfg(target_os = "horizon")]
-    {
-        if configured_key.is_none() {
-            log::warn!(
-                "no key.toml EXE key under {}; automatic key recovery is disabled on Horizon",
-                project_dir.display()
-            );
-        }
-        return cache_project_exe_key(project_dir, configured_key);
-    }
-
     let game_path = match find_initial_gameexe_path(project_dir) {
         Ok(path) => path,
         Err(err) => {
@@ -946,15 +828,19 @@ fn resolve_project_exe_key(project_dir: &Path) -> Option<[u8; 16]> {
             return cache_project_exe_key(project_dir, configured_key);
         }
     };
+    // A localized sibling such as `Gameexe.chs` is selected through the
+    // logical `Gameexe.dat` request by lang_variant. Keep it eligible for
+    // the same EXE-key recovery path; checking only the resolved extension
+    // would silently skip recovery and leave encrypted Scene.chs chunks
+    // undecodable.
     if !game_path
         .extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("dat"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dat") || ext.eq_ignore_ascii_case("chs"))
     {
-        // Plain-text Gameexe.ini does not provide the encrypted resource pair
-        // required by the resource-only cracker. Keep the configured behavior.
         return cache_project_exe_key(project_dir, configured_key);
     }
+
     let scene_path = match find_scene_pck_path(project_dir) {
         Ok(path) => path,
         Err(err) => {
@@ -1018,17 +904,17 @@ fn resolve_project_exe_key(project_dir: &Path) -> Option<[u8; 16]> {
                 );
                 return cache_project_exe_key(project_dir, Some(key));
             }
-            Ok(siglus_key_recovery::KeyStatus::Mismatch) => {
-                log::error!(
-                    "configured Siglus EXE key under {} failed resource validation; attempting automatic recovery",
-                    project_dir.display()
-                );
-            }
             Err(err) => {
                 log::error!(
                     "configured Siglus EXE key under {} could not be validated: {}; attempting automatic recovery",
                     project_dir.display(),
                     err
+                );
+            }
+            Ok(siglus_key_recovery::KeyStatus::Mismatch) => {
+                log::error!(
+                    "configured Siglus EXE key under {} failed resource validation; attempting automatic recovery",
+                    project_dir.display()
                 );
             }
         }
@@ -1077,16 +963,12 @@ fn resolve_project_exe_key(project_dir: &Path) -> Option<[u8; 16]> {
         "recovered and hard-validated a Siglus EXE key for {}",
         project_dir.display()
     );
-
     match siglus_assets::key_toml::write_key16_to_project_dir(project_dir, recovered) {
         Ok(path) => {
             invalidate_game_path_cache(&path);
             log::info!("stored recovered Siglus EXE key in {}", path.display());
         }
         Err(err) => {
-            // Persistence is optional. Keep the recovered key in the process
-            // cache so the current game can continue; the next launch will try
-            // recovery again if the directory is still not writable.
             log::error!(
                 "recovered Siglus EXE key for {} but could not write key.toml: {:#}; using the recovered key in memory for this process",
                 project_dir.display(),
@@ -1094,29 +976,18 @@ fn resolve_project_exe_key(project_dir: &Path) -> Option<[u8; 16]> {
             );
         }
     }
-
     cache_project_exe_key(project_dir, Some(recovered))
 }
 
 pub fn load_scene_pck_decode_options(
     project_dir: &Path,
 ) -> Result<siglus_assets::scene_pck::ScenePckDecodeOptions> {
-    #[cfg(any(
-        all(target_arch = "wasm32", target_os = "unknown"),
-        target_os = "horizon"
-    ))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
-        // Horizon must not enter the desktop resource-key recovery path: it
-        // retains large Scene.pck working buffers before the pack itself is
-        // loaded. `key.toml` is included with the deployment bundle and the
-        // assets crate now opens that exact file directly on fsdev mounts.
         return siglus_assets::scene_pck::ScenePckDecodeOptions::from_project_dir(project_dir);
     }
 
-    #[cfg(all(
-        not(target_os = "horizon"),
-        not(all(target_arch = "wasm32", target_os = "unknown"))
-    ))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
         let string_encryption_override = load_project_key_toml(project_dir)?
             .map(|cfg| cfg.override_string_encryption)
@@ -1158,9 +1029,6 @@ pub fn load_gameexe_decode_options(
                 Ok(opt)
             }
             Err(err) => {
-                // A malformed/unreadable key.toml must not make successful
-                // resource recovery unusable. Fall back to the normal built-in
-                // Gameexe mask and the in-memory recovered key.
                 log::error!(
                     "failed to build Gameexe decode options from key.toml under {}: {:#}; using built-in defaults with the resolved EXE key",
                     project_dir.display(),
@@ -1211,17 +1079,16 @@ pub fn find_scene_pck_path_for_append(project_dir: &Path, append_dir: &str) -> R
     if !append_dir.is_empty() {
         base = base.join(append_dir);
     }
-    let candidate = base.join("Scene.pck");
-    if let Some(path) = resolve_windows_case_insensitive_file(&candidate)? {
-        return Ok(path);
-    }
-
-    // Historical extracted layouts used by this port sometimes place the root
-    // Scene.pck under Data/. Preserve that compatibility only for the empty
-    // append; an explicit Select.ini append must remain exact like C++.
-    if append_dir.is_empty() {
-        let legacy = project_dir.join("Data").join("Scene.pck");
-        if let Some(path) = resolve_windows_case_insensitive_file(&legacy)? {
+    for name in siglus_assets::scene_pck::SCENE_PACK_NAMES {
+        if let Some(path) = resolve_windows_case_insensitive_file(&base.join(name))? {
+            return Ok(path);
+        }
+        // Extracted layouts can keep the root pack under Data/. A selected
+        // append still resolves the pack only within its own directory.
+        if append_dir.is_empty()
+            && let Some(path) =
+                resolve_windows_case_insensitive_file(&project_dir.join("Data").join(name))?
+        {
             return Ok(path);
         }
     }
@@ -1621,30 +1488,26 @@ pub fn find_audio_path_with_append_dir(
     );
 }
 
-/// Per-project append-dir list cache. `Select.ini` is configuration state, not
-/// a live resource directory; parsing it once per concrete project root avoids
-/// repeated filesystem work without turning file-existence misses into global
-/// truths.
-static APPEND_DIRS_CACHE: std::sync::Mutex<Option<HashMap<PathBuf, Vec<String>>>> =
+/// Append-dir list cache. `ordered_append_dirs` is reached from per-frame
+/// resource lookups; re-parsing Select.ini and case-fold directory scans on
+/// every frame costs hundreds of milliseconds on FUSE-backed Android storage.
+static APPEND_DIRS_CACHE: std::sync::Mutex<Option<(std::path::PathBuf, Vec<String>)>> =
     std::sync::Mutex::new(None);
 
 pub(crate) fn ordered_append_dirs(project_dir: &Path, current_append_dir: &str) -> Vec<String> {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    let project_key = native_cache_key(project_dir);
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    let project_key = project_dir.to_path_buf();
-
     let mut dirs = {
         let mut guard = APPEND_DIRS_CACHE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cache = guard.get_or_insert_with(HashMap::new);
-        if let Some(cached_dirs) = cache.get(&project_key) {
-            cached_dirs.clone()
-        } else {
-            let dirs = parse_select_ini_append_dirs(project_dir);
-            cache.insert(project_key, dirs.clone());
-            dirs
+        match &*guard {
+            Some((cached_project, cached_dirs)) if cached_project == project_dir => {
+                cached_dirs.clone()
+            }
+            _ => {
+                let dirs = parse_select_ini_append_dirs(project_dir);
+                *guard = Some((project_dir.to_path_buf(), dirs.clone()));
+                dirs
+            }
         }
     };
     if dirs.is_empty() {
@@ -1858,7 +1721,7 @@ fn pct_from_path(p: &Path) -> Result<PctType> {
 
 fn pct_from_ext(ext: &str) -> Result<PctType> {
     match ext.to_ascii_lowercase().as_str() {
-        "g00" => Ok(PctType::G00),
+        "g00" | "g01" => Ok(PctType::G00),
         "bmp" => Ok(PctType::Bmp),
         "png" => Ok(PctType::Png),
         "jpg" | "jpeg" => Ok(PctType::Jpg),
@@ -1959,6 +1822,57 @@ pub(crate) fn resolve_dat_file_path(
         }
     }
     Ok(None)
+}
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod path_cache_tests {
+    use super::*;
+
+    fn fixture() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "siglus-path-cache-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(root.join("G00")).unwrap();
+        root
+    }
+
+    #[test]
+    fn missing_file_and_case_alias_are_invalidated_after_write_and_remove() {
+        let root = fixture();
+        let requested = root.join("g00/Actor.g00");
+        assert!(resolve_game_file(&requested).unwrap().is_none());
+        let actual = root.join("G00/ACTOR.G00");
+        fs::write(&actual, b"asset").unwrap();
+        invalidate_game_path_cache(&actual);
+        let resolved = resolve_game_file(&requested).unwrap().unwrap();
+        assert_eq!(fs::read(&resolved).unwrap(), b"asset");
+        fs::remove_file(&actual).unwrap();
+        invalidate_game_path_cache(&actual);
+        assert!(resolve_game_file(&requested).unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn directory_snapshot_refreshes_when_a_missing_parent_is_created() {
+        let root = fixture();
+        let requested = root.join("g00/new/character.png");
+        assert!(resolve_game_file(&requested).unwrap().is_none());
+        fs::create_dir(root.join("G00/New")).unwrap();
+        fs::write(root.join("G00/New/Character.PNG"), b"new asset").unwrap();
+        invalidate_game_path_cache(&root.join("G00/New"));
+        assert_eq!(
+            fs::read(resolve_game_file(&requested).unwrap().unwrap()).unwrap(),
+            b"new asset"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]

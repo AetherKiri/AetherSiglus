@@ -3,20 +3,22 @@
 //! Scene bytecode is dispatched by numeric form/owner codes. Siglus user
 //! commands are script procedures entered by `SceneVm` through Scene.pck.
 
+pub mod capture_flags;
 mod achievement;
 mod button_navigation;
 pub mod constants;
 mod controller;
+use crate::perf_flags;
 pub mod forms;
 pub mod graphics;
 pub mod input;
 mod input_scenes;
-mod mwnd_selection;
 #[cfg(test)]
 mod native_behavior_tests;
 pub mod opcode;
 
 pub use opcode::OpCode;
+pub mod flow;
 pub mod game_display_info;
 pub mod game_title;
 pub mod gan;
@@ -24,6 +26,8 @@ pub mod globals;
 pub mod int_event;
 pub mod native_ui;
 pub mod net;
+pub mod platform;
+mod save_header_cache;
 mod scene_metadata;
 pub mod string_semantics;
 pub mod tables;
@@ -38,27 +42,27 @@ pub(crate) mod wipe_mask;
 use crate::runtime::forms::codes::syscom_op;
 use crate::runtime::forms::pcmevent as pcmevent_form;
 use crate::runtime::forms::syscom as syscom_form;
-use scene_metadata::SceneMetadata;
-
-use crate::runtime::globals::{HashMap, HashSet};
-use anyhow::{Result, anyhow};
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use crate::assets::RgbaImage;
 use crate::audio::{AudioHub, BgmEngine, KoeEngine, PcmEngine, SeEngine};
-use crate::image_manager::{ImageHandle, ImageManager};
+use crate::image_manager::{ImageId, ImageManager};
 use crate::layer::{
     ClipRect, LayerId, LayerManager, RenderFrame, RenderSprite, Sprite, SpriteFit, SpriteId,
     SpriteRuntimeLight, SpriteSizeMode, WipeRenderPlan,
 };
 use crate::movie::MovieManager;
+use crate::original_save::OriginalLocalSaveEnvelope;
 use crate::text_render::{FontCache, TextStyle, embedded_default_font_names};
+use anyhow::{Result, anyhow};
+use scene_metadata::SceneMetadata;
 use siglus_assets::scene_pck::{ScenePck, ScenePckDecodeOptions};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -213,47 +217,6 @@ pub enum ProcKind {
     SystemModal,
 }
 
-/// Spare `Vec<i32>` buffers for element paths and object chains, which the
-/// VM makes and drops for every property access: reusing them saves an
-/// allocation and a free each time (a tenth of the VM's frame time in
-/// particle scripts, more with the console allocators).
-#[derive(Debug, Default)]
-pub struct IntVecPool {
-    spare: Vec<Vec<i32>>,
-}
-
-impl IntVecPool {
-    const MAX_SPARE: usize = 32;
-    const MAX_CAPACITY: usize = 64;
-
-    /// An empty vector, reused when one is spare.
-    pub fn take(&mut self) -> Vec<i32> {
-        self.spare.pop().unwrap_or_default()
-    }
-
-    /// A copy of `items` in a reused vector.
-    pub fn take_copy(&mut self, items: &[i32]) -> Vec<i32> {
-        let mut v = self.take();
-        v.extend_from_slice(items);
-        v
-    }
-
-    /// Keeps `v` for reuse (small ones, a few at a time).
-    pub fn give(&mut self, mut v: Vec<i32>) {
-        if self.spare.len() < Self::MAX_SPARE && v.capacity() <= Self::MAX_CAPACITY {
-            v.clear();
-            self.spare.push(v);
-        }
-    }
-}
-
-impl Clone for IntVecPool {
-    /// Spare buffers are not state: a copy starts without them.
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct VmCallMeta {
     pub element: Vec<i32>,
@@ -263,7 +226,7 @@ pub struct VmCallMeta {
 
 #[derive(Debug, Clone)]
 pub struct DebugActiveTextureEntry {
-    pub image_id: ImageHandle,
+    pub image_id: ImageId,
     pub width: u32,
     pub height: u32,
     pub source_label: String,
@@ -295,7 +258,7 @@ fn sg_mwnd_state_trace_runtime(
     new_open: bool,
     m: &globals::MwndState,
 ) {
-    if !sg_debug_enabled() {
+    if !crate::perf_flags::is_set("SG_DEBUG") {
         return;
     }
     eprintln!(
@@ -368,13 +331,6 @@ pub struct RuntimeLoadRequest {
     pub index: usize,
 }
 
-/// The two system wipe ranges used by tnm_backlog_load_proc.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BacklogWipe {
-    Out,
-    In,
-}
-
 /// Engine-side cache mirroring the C++ `S_tnm_local_save` (a.k.a. `Gp_eng->m_local_save`).
 /// Populated by GLOBAL_SAVEPOINT (`tnm_save_local`) and after a successful load
 /// (`tnm_load_local_on_file`). All save-to-file paths (normal / quick / end) must
@@ -389,12 +345,11 @@ pub struct LocalSaveSnapshot {
     pub save_full_msg: String,
     pub local_stream: Vec<u8>,
     pub local_ex_stream: Vec<u8>,
-    pub sel_saves: Vec<crate::original_save::OriginalLocalSaveEnvelope>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct MouseCursorFrameRuntime {
-    image_id: ImageHandle,
+    image_id: ImageId,
     hot_x: i32,
     hot_y: i32,
 }
@@ -406,8 +361,6 @@ struct MouseCursorRuntime {
 }
 
 pub struct CommandContext {
-    /// Reused element/chain buffers (see `IntVecPool`).
-    pub int_vec_pool: IntVecPool,
     pub project_dir: PathBuf,
 
     /// Project-wide variable DWORD used by encrypted Emote PSB files. Native
@@ -417,13 +370,12 @@ pub struct CommandContext {
     pub images: ImageManager,
     pub layers: LayerManager,
     /// 1x1 white sprite used for screen-space overlays (filters, etc.).
-    pub solid_white: ImageHandle,
+    pub solid_white: ImageId,
 
-    // Keep BGM before AudioHub so streaming handles stop while the mixer still
-    // exists; Rust drops struct fields in declaration order.
+    // Drop players before their mixer: streaming stop commands must reach the
+    // final render batch when this context is closed.
     pub bgm: BgmEngine,
     pub audio: AudioHub,
-
     pub koe: KoeEngine,
     pub pcm: PcmEngine,
     pub se: SeEngine,
@@ -432,7 +384,7 @@ pub struct CommandContext {
     #[cfg(target_os = "windows")]
     pub(crate) achievement_icon: achievement::Icon,
     #[cfg(target_os = "windows")]
-    pub desktop_window: Option<&'static dyn winit::window::Window>,
+    pub desktop_window: Option<&'static winit::window::Window>,
 
     /// Runtime numeric constants (form/element/op codes).
     pub ids: constants::RuntimeConstants,
@@ -449,6 +401,7 @@ pub struct CommandContext {
     pub input: input::InputState,
     /// Script-visible input state (`Gp_script_input` in the original engine).
     pub script_input: input::InputState,
+    pub(crate) save_headers: save_header_cache::SaveHeaderCache,
     pub pending_cursor_position: Option<(i32, i32)>,
     controller: controller::Bindings,
 
@@ -461,6 +414,8 @@ pub struct CommandContext {
 
     /// VM blocking state (WAIT / WAIT_KEY).
     pub wait: wait::VmWait,
+    /// Mirrored by the runner before script execution; serialized only at savepoints.
+    pub host_flow_snapshot: Option<flow::HostFlowSnapshot>,
 
     /// Cooperative proc boundary generation. Form handlers bump this when they
     /// perform an original-engine proc switch/push.
@@ -473,9 +428,9 @@ pub struct CommandContext {
     /// Gameexe-driven asset tables (CGTABLE / DATABASE / THUMBTABLE).
     pub tables: tables::AssetTables,
 
-    /// Scene names/read-flag shapes derived from the resident Scene.pck.
-    /// Replaced when the active append changes, like tnm_reload_scene_pck().
-    scene_metadata: RefCell<Option<(String, Arc<SceneMetadata>)>>,
+    // Runtime-only metadata, not part of any save or scene restart. The loaded
+    // game's scene layout does not change when returning to its title screen.
+    scene_metadata: OnceLock<Arc<SceneMetadata>>,
 
     /// Value stack used by form handlers to return results.
     pub stack: Vec<Value>,
@@ -487,10 +442,8 @@ pub struct CommandContext {
 
     pub excall_state: ExcallCompatState,
 
-    /// Reused ownership set for the render-tree rebuild.  Keeping the table
-    /// capacity avoids allocating a new HashSet every frame while storing only
-    /// compact backend ids rather than cloned Sprite payloads.
-    render_object_keys_scratch: HashSet<(LayerId, SpriteId)>,
+    /// Last fully presented scene list before wipe composition.
+    pub last_presented_render_list: Vec<RenderSprite>,
     mouse_cursor_cache: HashMap<(i64, String), MouseCursorRuntime>,
     #[cfg(target_os = "horizon")]
     pub(crate) controller_cursor_visible: bool,
@@ -504,6 +457,9 @@ pub struct CommandContext {
     /// Optional platform-native UI backend used by mobile ports.
     pub native_ui_backend: Option<Arc<dyn native_ui::NativeUiBackend>>,
     pub native_ui: native_ui::NativeUiRuntime,
+    pub platform: platform::PlatformBridge,
+    pub(crate) pending_capture_file: Option<forms::syscom::PendingCaptureFile>,
+    pub(crate) pending_host_dialog: Option<(u64, String)>,
 
     /// Current scene number tracked by the VM.
     pub current_scene_no: Option<i64>,
@@ -520,41 +476,11 @@ pub struct CommandContext {
     /// the following read-flag integer through Gp_lexer->pop_ret<int>().
     pending_read_flag_no: bool,
     pending_selbtn_read_flag_no: bool,
+    pending_selection_start_call: bool,
     /// Exact MWND that owns the deferred lexer read-flag operand. The scene
     /// number is captured when the command is dispatched because the VM pops
     /// the flag only after the form handler returns.
     pending_mwnd_read_flag_target: Option<(u32, i64, usize, i64)>,
-
-    // Original C_tnm_global skip state.  SCRIPT.skip_trigger is local/armed;
-    // these fields are global frame/runtime state and deliberately live outside
-    // ScriptRuntimeState so EXCALL/local-state replacement cannot erase an
-    // already activated skip.
-    skip_because_skip_trigger: bool,
-    msg_wait_skip_by_click: bool,
-    read_skip_enable_flag: bool,
-    cant_auto_skip_before_click: bool,
-    // C_tnm_btn_mng keeps the active button across DECIDE down/up even when
-    // C_elm_object::button_event() later rejects a DISABLE button. Keep that
-    // capture separate from event/action state so a disabled toolbar button
-    // can consume the click without producing sounds or actions.
-    button_decide_capture: bool,
-
-    // flow_proc.cpp::tnm_message_key_wait_proc() deliberately yields back to
-    // drawing while message skip is active instead of draining every skipped
-    // MESSAGE_KEY_WAIT in one frame_main_proc pass.  The original engine tunes
-    // how many message waits may be consumed between draws from its rolling
-    // ~1-second frame-rate sample.  Keep the same global counters here.
-    disp_because_msg_wait_cnt: i32,
-    disp_because_msg_wait_cnt_max: i32,
-    frame_rate_100msec: [i32; 10],
-    frame_rate_100msec_index: usize,
-    frame_rate_100msec_total: i32,
-    frame_rate_bucket_frame_cnt: u32,
-    frame_rate_bucket_elapsed_ms: u64,
-    // Gp_timer->real_time is refreshed at the start of each original
-    // frame_main_proc pass.  The port needs an equivalent wall-clock guard so
-    // one aggressive skip pump cannot monopolize the event loop for >100 ms.
-    frame_main_proc_started_at: Option<crate::platform_time::Instant>,
 
     /// Deferred VM-owned save request. The form handler can only see CommandContext;
     /// the VM consumes this after the command returns so the saved stream includes
@@ -562,10 +488,6 @@ pub struct CommandContext {
     pending_runtime_save: Option<RuntimeSaveRequest>,
     /// Deferred VM-owned load request, consumed by SceneVm after the command returns.
     pending_runtime_load: Option<RuntimeLoadRequest>,
-    /// Explicit scene and Z label supplied by GLOBAL.RETURNMENU(scene[, z]).
-    /// Original cmd_global.cpp routes these overloads through
-    /// tnm_syscom_restart_from_scene(), not the return-to-menu proc.
-    pub pending_scene_restart: Option<(String, i32)>,
     runtime_load_completed: bool,
 
     /// Engine-equivalent of `Gp_eng->m_local_save`. Built at GLOBAL_SAVEPOINT and
@@ -581,21 +503,19 @@ pub struct CommandContext {
     /// so they request via this flag and the VM drains it at a safe point.
     pub pending_auto_savepoint: bool,
 
-    /// `C_elm_btn_select::decide` pushes the result and immediately calls
-    /// `tnm_set_sel_point()`.  CommandContext cannot snapshot VM stacks, so it
-    /// carries the result to SceneVm's frame boundary where the exact resume
-    /// point is recorded with that value temporarily present on the int stack.
-    pending_sel_point_result: Option<i32>,
-    pub(crate) has_selection_snapshot: bool,
-
-    /// A message was appended to MSGBK. The VM materializes its message-back
-    /// snapshot at the next safe boundary, after the auto savepoint for the
-    /// message block has been built.
-    pending_backlog_message: bool,
-    // A system wipe must not overwrite the scenario's NEXT stage.
-    pub(crate) backlog_wipe: Option<(BacklogWipe, globals::WipeState)>,
-    /// Gp_backlog_save is session state, independent of saved history and scene resets.
+    /// A message was appended to MSGBK and should be considered for the
+    /// original in-memory backlog save map at the next VM-safe boundary.
     pub(crate) backlog_saves: std::collections::HashMap<[u16; 7], LocalSaveSnapshot>,
+    msg_back_hovered: Option<ui::MsgBackHitAction>,
+    msg_back_pressed: Option<ui::MsgBackHitAction>,
+    pending_backlog_message: bool,
+    /// GLOBAL.CLEAR_MSGBK also clears the process-local backlog snapshot map.
+    pending_backlog_clear: bool,
+
+    // The native save stream records the ordered IDs. The matching bodies are
+    // stored separately so SAVEPOINT capture cannot recursively copy the history.
+    pub(crate) selection_saves: Vec<OriginalLocalSaveEnvelope>,
+    stacked_selection_save: Option<OriginalLocalSaveEnvelope>,
 
     frame_clock_last: Option<crate::platform_time::Instant>,
     /// Nanoseconds left after converting wall-clock frame intervals to the
@@ -604,12 +524,11 @@ pub struct CommandContext {
     /// frame would otherwise make START_REAL counters stop advancing.
     frame_clock_sub_ms_ns: u32,
     last_button_hover_sound_pos: Option<(i32, i32)>,
-    /// Last message-back control under the mouse. `#BUTTON.SE.*.HIT` must only
-    /// play when the pointer enters a different control.
-    msg_back_hovered: Option<ui::MsgBackHitAction>,
-    msg_back_pressed: Option<ui::MsgBackHitAction>,
     stage_button_focus: Option<button_navigation::StageButton>,
+    selected_button_hovered: bool,
     suppress_next_right_syscom_open: bool,
+    pending_mouse_advance: bool,
+    pending_trigger_key: Option<u8>,
 }
 
 /// Convert a high-resolution wall-clock interval into the integer-millisecond
@@ -737,6 +656,10 @@ impl CommandContext {
         ));
     }
 
+    pub(crate) fn take_pending_selection_start_call(&mut self) -> bool {
+        std::mem::take(&mut self.pending_selection_start_call)
+    }
+
     pub fn request_read_flag_no_for_selbtn(&mut self) {
         self.pending_read_flag_no = true;
         self.pending_selbtn_read_flag_no = true;
@@ -762,17 +685,62 @@ impl CommandContext {
         self.pending_mwnd_read_flag_target = None;
     }
 
+    fn current_message_skippable(&self) -> bool {
+        let script = &self.globals.script;
+        let syscom = &self.globals.syscom;
+        script.skip_unread_message
+            || syscom
+                .config_int
+                .get(&constants::elm_value::SYSCOM_GET_SKIP_UNREAD_MESSAGE_ONOFF)
+                .map_or(syscom.original_config.skip_unread_message_flag, |v| *v != 0)
+            || self.globals.read_flag(script.cur_read_flag_scn_no, script.cur_read_flag_flag_no)
+    }
+
+    fn read_skip_enabled(&self) -> bool {
+        self.globals.syscom.read_skip.check_enabled() != 0 && self.current_message_skippable()
+    }
+
+    pub(crate) fn refresh_syscom_button_availability(&mut self) {
+        let save_available = self
+            .local_save_snapshot
+            .as_ref()
+            .is_some_and(|s| !s.local_stream.is_empty())
+            || self.pending_auto_savepoint;
+        let return_sel_available = self.last_selection_save().is_some();
+        let read_skip_available = self.current_message_skippable();
+        let koe_replay_available = self.globals.script.cur_koe_no >= 0;
+        if !self.globals.syscom.quick_save_slots_synced {
+            forms::syscom::sync_save_slots_from_disk(self, true);
+        }
+        let msg_back_available = self.can_open_msg_back();
+        let syscom = &mut self.globals.syscom;
+        syscom.runtime_msg_back_available = msg_back_available;
+        syscom.runtime_hide_available = !self.globals.script.hide_mwnd_disable;
+        syscom.runtime_quick_slot_count = self.tables.quick_slot_count;
+        syscom.runtime_save_available = save_available;
+        syscom.runtime_return_sel_available = return_sel_available;
+        syscom.runtime_read_skip_available = read_skip_available;
+        syscom.runtime_koe_replay_available = koe_replay_available;
+    }
+
+    // eng_etc.cpp checks the flag before PRINT commits it at clear-ready.
+    // Stopping read-skip must leave Ctrl and the current effect independent.
+    fn update_message_read_flag(&mut self, scene: i64, flag: i64) {
+        self.globals.script.cur_read_flag_scn_no = scene;
+        self.globals.script.cur_read_flag_flag_no = flag;
+        if !self.current_message_skippable() {
+            self.globals.syscom.read_skip.onoff = false;
+            self.globals.cant_auto_skip_before_click = true;
+        } else if !self.globals.cant_auto_skip_before_click && self.globals.syscom.auto_skip.onoff {
+            self.globals.syscom.read_skip.onoff = self.globals.syscom.read_skip.check_enabled() != 0;
+        }
+    }
+
     pub fn submit_read_flag_no(&mut self, value: i32) {
         if std::mem::take(&mut self.pending_selbtn_read_flag_no) {
             self.pending_mwnd_read_flag_target = None;
-            let scene_no = self.current_scene_no.unwrap_or(-1);
-            self.globals.selbtn.read_flag_scene_no = scene_no;
             self.globals.selbtn.read_flag_flag_no = value as i64;
-            // eng_message.cpp::tnm_msg_proc_selbtn_start() updates the current
-            // read flag and both read-skip/auto-skip gates before starting the
-            // selection proc.  The previous port only stored SELBTN's flag, so
-            // toolbar READ_SKIP could retain stale eligibility across choices.
-            self.set_current_read_flag_for_skip(scene_no, value as i64);
+            self.update_message_read_flag(self.globals.selbtn.read_flag_scene_no, value as i64);
             return;
         }
 
@@ -781,7 +749,7 @@ impl CommandContext {
         else {
             return;
         };
-        self.set_current_read_flag_for_skip(scene_no, value as i64);
+        self.update_message_read_flag(scene_no, value as i64);
         let mut commit_now = false;
         if let Some(mwnd) = self
             .globals
@@ -821,7 +789,6 @@ impl CommandContext {
     /// blocks). The VM drains the request at the next safe boundary and runs
     /// `build_local_save_snapshot`.
     pub fn request_auto_savepoint(&mut self) {
-        self.globals.syscom.current_save_message.clear();
         if self.globals.script.dont_set_save_point {
             return;
         }
@@ -832,8 +799,6 @@ impl CommandContext {
         std::mem::take(&mut self.pending_auto_savepoint)
     }
 
-    /// Mark that a message was appended to the backlog. The VM pairs it with
-    /// the savepoint captured when the message block started.
     pub fn mark_backlog_message(&mut self) {
         self.pending_backlog_message = true;
     }
@@ -842,16 +807,106 @@ impl CommandContext {
         std::mem::take(&mut self.pending_backlog_message)
     }
 
-    pub fn has_backlog_save(&self, tid: [u16; 7]) -> bool {
-        tid != [0; 7] && self.backlog_saves.contains_key(&tid)
+    pub fn request_backlog_clear(&mut self) {
+        self.pending_backlog_clear = true;
     }
 
-    pub fn request_sel_point_with_result(&mut self, result: i64) {
-        self.pending_sel_point_result = Some(result.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+    pub fn take_pending_backlog_clear(&mut self) -> bool {
+        std::mem::take(&mut self.pending_backlog_clear)
     }
 
-    pub fn take_pending_sel_point_result(&mut self) -> Option<i32> {
-        self.pending_sel_point_result.take()
+    fn current_selection_save(&self) -> Option<OriginalLocalSaveEnvelope> {
+        let local = self.local_save_snapshot.as_ref()?;
+        if local.local_stream.is_empty() {
+            return None;
+        }
+        Some(OriginalLocalSaveEnvelope {
+            save_id: local.save_id,
+            append_dir: local.append_dir.clone(),
+            append_name: local.append_name.clone(),
+            title: local.save_scene_title.clone(),
+            message: local.save_msg.clone(),
+            full_message: local.save_full_msg.clone(),
+            local_stream: local.local_stream.clone(),
+            local_ex_stream: local.local_ex_stream.clone(),
+            sel_saves: Vec::new(),
+        })
+    }
+
+    pub(crate) fn record_selection_save(&mut self) {
+        if let Some(save) = self.current_selection_save() {
+            self.add_selection_save(save);
+        }
+    }
+
+    fn add_selection_save(&mut self, save: OriginalLocalSaveEnvelope) {
+        let limit = self
+            .tables
+            .gameexe
+            .as_ref()
+            .and_then(|cfg| cfg.get_i64("SEL_SAVE.CNT"))
+            .unwrap_or(1)
+            .clamp(0, 100) as usize;
+        if limit == 0 {
+            return;
+        }
+        let ids = &mut self.globals.syscom.sel_save_ids;
+        ids.retain(|id| id != &save.save_id);
+        ids.push(save.save_id);
+        let to_remove = ids.len().saturating_sub(limit);
+        ids.drain(..to_remove);
+        self.selection_saves
+            .retain(|latest| latest.save_id != save.save_id && ids.contains(&latest.save_id));
+        self.selection_saves.push(save);
+    }
+
+    pub(crate) fn last_selection_save(&self) -> Option<&OriginalLocalSaveEnvelope> {
+        let id = self.globals.syscom.sel_save_ids.last()?;
+        self.selection_saves.iter().find(|save| &save.save_id == id)
+    }
+
+    pub(crate) fn prune_selection_saves(&mut self) {
+        let ids = &mut self.globals.syscom.sel_save_ids;
+        ids.retain(|id| self.selection_saves.iter().any(|save| &save.save_id == id));
+        self.selection_saves
+            .retain(|save| ids.contains(&save.save_id));
+    }
+
+    pub(crate) fn clear_selection_saves(&mut self) {
+        self.globals.syscom.sel_save_ids.clear();
+        self.selection_saves.clear();
+    }
+
+    pub(crate) fn stack_selection_save(&mut self) {
+        self.stacked_selection_save = self.current_selection_save();
+    }
+
+    pub(crate) fn drop_selection_save(&mut self) {
+        if let Some(save) = self.stacked_selection_save.take() {
+            self.add_selection_save(save);
+        }
+    }
+
+    pub(crate) fn stacked_selection_stream(&self) -> &[u8] {
+        self.stacked_selection_save
+            .as_ref()
+            .map_or(&[], |save| save.local_stream.as_slice())
+    }
+
+    pub(crate) fn restore_stacked_selection_stream(&mut self, local_stream: Vec<u8>) {
+        // The native stock field stores only the local stream.
+        self.stacked_selection_save =
+            (!local_stream.is_empty()).then(|| OriginalLocalSaveEnvelope {
+                save_id: [0; 7],
+                append_dir: self.globals.append_dir.clone(),
+                append_name: self.globals.append_name.clone(),
+                title: String::new(),
+                message: String::new(),
+                full_message: String::new(),
+                local_stream,
+                local_ex_stream: Vec::new(),
+                sel_saves: Vec::new(),
+            });
     }
 
     pub fn request_runtime_load(&mut self, kind: RuntimeSaveKind, index: usize) {
@@ -874,32 +929,34 @@ impl CommandContext {
         // torn down here so the save/load menu we're loading away from can't leak
         // through to the restored scene. Without this, a stage that the live save menu
         // populated but the snapshot omits would survive across the load.
-        self.backlog_wipe = None;
         self.layers.clear_all();
         self.gfx = graphics::GfxRuntime::default();
         self.ui = ui::UiRuntime::with_layout_profile(self.font_cache.layout_profile());
         self.wait = wait::VmWait::default();
         self.stack.clear();
-        self.render_object_keys_scratch.clear();
-        self.render_object_keys_scratch.shrink_to_fit();
+        self.last_presented_render_list.clear();
         self.vm_call = None;
         self.pending_read_flag_no = false;
         self.pending_selbtn_read_flag_no = false;
         self.pending_mwnd_read_flag_target = None;
-        self.pending_sel_point_result = None;
+        self.pending_selection_start_call = false;
+        self.stacked_selection_save = None;
         self.frame_clock_last = None;
         self.frame_clock_sub_ms_ns = 0;
-        self.frame_main_proc_started_at = None;
-        self.disp_because_msg_wait_cnt = 0;
-        self.disp_because_msg_wait_cnt_max = 0;
         self.last_button_hover_sound_pos = None;
+        self.pending_mouse_advance = false;
         self.msg_back_hovered = None;
         self.msg_back_pressed = None;
+        self.pending_trigger_key = None;
+        self.globals.skip_because_skip_trigger = false;
+        self.globals.cant_auto_skip_before_click = false;
         self.stage_button_focus = None;
         // The save/load menu runs as an EXCALL scene. Loading replaces that
         // script context without executing EXCALL.FREE, so its ready flag must
         // not select the menu-local stage for later game wipes.
         self.excall_state = ExcallCompatState::default();
+        self.pending_capture_file = None;
+        self.pending_host_dialog = None;
 
         self.globals.focused_editbox = None;
         self.globals.focused_stage_group = None;
@@ -918,7 +975,6 @@ impl CommandContext {
         self.globals.syscom.menu_result = None;
         self.globals.syscom.fallback_dialog = None;
         self.globals.syscom.fallback_origin = None;
-        self.globals.syscom.msg_back_resume_depth = None;
         self.globals.syscom.msg_back_open = false;
         self.globals.syscom.msg_back_proc_initialized = false;
         // The menu hides the game message window before EXCALL. A load replaces
@@ -978,29 +1034,14 @@ impl CommandContext {
             obj.any_event_active()
                 || frame_action_needs_tick(&obj.frame_action)
                 || obj.frame_action_ch.iter().any(frame_action_needs_tick)
-                || obj.movie.playing
+                || (obj.movie.playing && !obj.movie.pause_flag)
+                || obj.movie.seeked
+                || obj.movie.just_finished
                 || obj.gan.is_active()
-                // Emote Progress also drives procedural blinking, breathing
-                // and physics after authored timelines finish. Keep ticking
-                // a live player while the script waits for reader input.
-                || (obj.object_type == 12 && obj.emote.runtime.is_some())
                 || obj.runtime.child_objects.iter().any(object_needs_tick)
         }
 
-        if self.wait.needs_continuous_frame() {
-            return true;
-        }
-        // C_elm_stage::update_time() advances C_elm_btn_select every frame.
-        // TNM_PROC_TYPE_SEL_BTN itself is idle-friendly and does not keep the
-        // host redraw loop awake. Keep requesting frames only while the selector
-        // has time-driven work; once it is fully open and waiting for player
-        // input the engine may sleep again until the next input event.
-        let selbtn = &self.globals.selbtn;
-        if selbtn.open_anime_type > 0
-            || selbtn.close_anime_type > 0
-            || selbtn.decide_anime_type > 0
-            || selbtn.capture_now_flag
-        {
+        if self.wait.needs_runtime_poll() {
             return true;
         }
         if self.pcm.needs_tick() {
@@ -1018,8 +1059,8 @@ impl CommandContext {
         if self.custom_mouse_cursor_needs_tick() {
             return true;
         }
-        if !self.globals.pending_frame_action_finishes.is_empty()
-            || !self.globals.pending_button_actions.is_empty()
+        if self.globals.pending_frame_action_finishes.is_empty() == false
+            || self.globals.pending_button_actions.is_empty() == false
         {
             return true;
         }
@@ -1117,7 +1158,7 @@ impl CommandContext {
                         return false;
                     }
                     let visible_or_animating = m.open
-                        || mwnd_ui_state.is_some_and(|ui| {
+                        || mwnd_ui_state.map_or(false, |ui| {
                             ui.x as i64 == window_x
                                 && ui.y as i64 == window_y
                                 && ui.w as i64 == window_w
@@ -1164,11 +1205,46 @@ impl CommandContext {
     /// for whole-runtime resets.  Live wipe completion must use this method so
     /// the copied NEXT stage and all of its backend sprites are reinitialized.
     pub fn finish_wipe_runtime(&mut self) {
-        let Some(stage_form_id) = self.globals.wipe.as_ref().map(|w| w.stage_form_id) else {
-            return;
-        };
-        self.globals.finish_wipe();
-        crate::runtime::forms::stage::reinit_wipe_next_stage(self, stage_form_id);
+        if let Some(wipe) = self.globals.wipe.take()
+            && wipe.game_wipe.is_none()
+        {
+            crate::runtime::forms::stage::reinit_wipe_next_stage(self, wipe.stage_form_id);
+        }
+    }
+
+    pub(crate) fn start_game_wipe(&mut self, direction: globals::GameWipe) {
+        self.finish_wipe_runtime();
+        let (wipe_type, duration_ms) = self
+            .tables
+            .gameexe
+            .as_ref()
+            .and_then(|config| config.get_value("LOAD.WIPE"))
+            .and_then(|value| {
+                let mut numbers = value
+                    .split(|ch: char| !(ch == '-' || ch.is_ascii_digit()))
+                    .filter_map(|part| part.parse::<i32>().ok());
+                Some((numbers.next()?, numbers.next().unwrap_or(1000)))
+            })
+            .unwrap_or((0, 1000));
+        let mut wipe = globals::WipeState::new(
+            crate::runtime::forms::stage::current_stage_form_id(self),
+            None,
+            None,
+            wipe_type,
+            duration_ms,
+            0,
+            0,
+            Vec::new(),
+            i32::MIN,
+            i32::MAX,
+            i32::MIN,
+            i32::MAX,
+            false,
+            0,
+            0,
+        );
+        wipe.game_wipe = Some(direction);
+        self.globals.start_wipe(wipe);
     }
 
     pub fn notify_wait_key(&mut self) -> bool {
@@ -1185,12 +1261,20 @@ impl CommandContext {
     }
 
     pub fn notify_movie_wait_down_up(&mut self, result: i64) -> bool {
+        let was_wipe_wait = self.wait.wipe;
+        let native_wait = self.wait.is_native_predicate();
         let skipped = {
             let wait = &mut self.wait;
             let globals = &mut self.globals;
             wait.notify_movie_down_up(globals, &self.ids, result)
         };
         if skipped {
+            if native_wait {
+                self.input.consume_native_result_key(result);
+            }
+            if was_wipe_wait && !self.wait.wipe {
+                self.finish_wipe_runtime();
+            }
             if sg_debug_enabled() {
                 eprintln!("[SG_DEBUG][WAIT_KEY] down_up result={}", result);
             }
@@ -1202,82 +1286,9 @@ impl CommandContext {
         skipped
     }
 
-    fn runtime_ctrl_skip_flags(&self) -> (bool, bool) {
-        // eng_frame.cpp suppresses Ctrl/Ctrl+Shift skip while an editbox owns
-        // keyboard focus. Ctrl+Shift is message-only skip (`cs_skip_flag`).
-        if self.globals.focused_editbox.is_some() {
-            return (false, false);
-        }
-        let ctrl = self.input.vk_is_down(0x11);
-        let shift = self.input.vk_is_down(0x10);
-        (ctrl && !shift, ctrl && shift)
-    }
-
-    fn runtime_is_skip_unread_msg(&self) -> bool {
-        let configured = self
-            .globals
-            .syscom
-            .config_int
-            .get(&syscom_op::GET_SKIP_UNREAD_MESSAGE_ONOFF)
-            .copied()
-            .unwrap_or({
-                if self.globals.syscom.original_config.skip_unread_message_flag {
-                    1
-                } else {
-                    0
-                }
-            })
-            != 0;
-        self.globals.script.skip_unread_message || configured
-    }
-
-    fn runtime_read_skip_is_enable(&self) -> bool {
-        let f = self.globals.syscom.read_skip;
-        f.enable && f.exist && (self.runtime_is_skip_unread_msg() || self.read_skip_enable_flag)
-    }
-
-    fn set_current_read_flag_for_skip(&mut self, scene_no: i64, flag_no: i64) {
-        self.globals.script.cur_read_flag_scn_no = scene_no;
-        self.globals.script.cur_read_flag_flag_no = flag_no;
-        // eng_message.cpp updates against the previously committed value. The
-        // new flag is only committed later by tnm_msg_proc_clear_ready().
-        self.runtime_update_read_skip();
-        self.runtime_update_start_skip();
-    }
-
-    fn runtime_update_read_skip(&mut self) {
-        let scene_no = self.globals.script.cur_read_flag_scn_no;
-        let flag_no = self.globals.script.cur_read_flag_flag_no;
-        self.read_skip_enable_flag = self.globals.read_flag(scene_no, flag_no);
-        if !self.read_skip_enable_flag && !self.runtime_is_skip_unread_msg() {
-            self.globals.syscom.read_skip.onoff = false;
-            self.cant_auto_skip_before_click = true;
-        }
-        if !self.runtime_read_skip_is_enable() {
-            self.globals.syscom.read_skip.onoff = false;
-        }
-    }
-
-    fn runtime_update_start_skip(&mut self) {
-        if self.cant_auto_skip_before_click {
-            return;
-        }
-        if self.globals.syscom.auto_skip.onoff
-            && (self.read_skip_enable_flag || self.runtime_is_skip_unread_msg())
-            && self.runtime_read_skip_is_enable()
-        {
-            self.globals.syscom.read_skip.onoff = true;
-        }
-    }
-
-    fn runtime_update_read_skip_menu(&mut self) {
-        if !self.runtime_read_skip_is_enable() {
-            self.globals.syscom.read_skip.onoff = false;
-        }
-    }
-
-    fn runtime_is_skipping(&self) -> bool {
-        // Exact ordering from eng_etc.cpp::tnm_is_skipping().
+    pub(crate) fn runtime_is_skipping(&self) -> bool {
+        // eng_frame.cpp suppresses skip acceleration while message-back is
+        // open, even if Ctrl/read-skip/script-trigger remain logically set.
         if self.globals.syscom.msg_back_open {
             return false;
         }
@@ -1285,111 +1296,29 @@ impl CommandContext {
         if script.ctrl_disable {
             return false;
         }
-        let (ctrl_skip, _) = self.runtime_ctrl_skip_flags();
-        if ctrl_skip {
+        if self.input.vk_is_down(0x11) {
             return true;
         }
         if script.skip_disable {
             return false;
         }
-        self.skip_because_skip_trigger || self.globals.syscom.read_skip.onoff
+        self.globals.skip_because_skip_trigger
+            || (self.globals.syscom.read_skip.onoff && self.current_message_skippable())
     }
 
-    fn runtime_is_skipping_msg(&self) -> bool {
-        // Exact ordering from eng_etc.cpp::tnm_is_skipping_msg().
-        if self.globals.syscom.msg_back_open {
-            return false;
-        }
-        let script = &self.globals.script;
-        if script.ctrl_disable {
-            return false;
-        }
-        let (ctrl_skip, ctrl_shift_skip) = self.runtime_ctrl_skip_flags();
-        if ctrl_skip || ctrl_shift_skip {
-            return true;
-        }
-        if script.skip_disable {
-            return false;
-        }
-        self.skip_because_skip_trigger || self.globals.syscom.read_skip.onoff
-    }
-
-    fn clear_script_trigger_skip(&mut self) {
-        self.skip_because_skip_trigger = false;
-    }
-
-    fn register_skip_user_action(&mut self) {
-        // eng_frame.cpp drops the auto-skip guard on DECIDE/CANCEL/Ctrl down.
-        self.cant_auto_skip_before_click = false;
-    }
-
-    fn stop_read_skip_by_decide_down(&mut self, vk: u8) -> bool {
-        self.register_skip_user_action();
-        // eng_frame.cpp consumes DECIDE-DOWN when it stops read-skip. tona3's
-        // BUTTON::use_down_stock() also clears down_up_stock, which is crucial:
-        // the matching release must not advance MESSAGE_KEY_WAIT as a second
-        // logical click.
-        if self.globals.syscom.read_skip.onoff
-            && !self.globals.script.not_stop_skip_by_click
-            && self.input.use_vk_down_stock(vk)
-        {
-            self.globals.syscom.read_skip.onoff = false;
-            self.cant_auto_skip_before_click = true;
-            return true;
-        }
-        false
-    }
-
-    /// eng_frame.cpp script-trigger promotion for a DECIDE source. Returns true
-    /// iff this input edge was consumed by the trigger logic.
-    fn process_script_skip_trigger_decide(&mut self, vk: u8) -> bool {
-        if self.excall_state.ex_call_flag || !self.globals.script.skip_trigger {
-            return false;
-        }
-
-        if self.wait.message_reveal_waiting() && !self.ui.message_wait_text_fully_revealed() {
-            if self.globals.script.not_skip_msg_by_click || !self.input.use_vk_down_up_stock(vk) {
-                return false;
-            }
-            self.msg_wait_skip_by_click = true;
-            self.ui.reveal_message_now();
-            return true;
-        }
-
-        // Fully revealed text uses UP stock in the original, not DOWN_UP.
-        // Consuming UP also invalidates the pair and prevents the same physical
-        // release from immediately advancing MESSAGE_KEY_WAIT.
-        if self.input.use_vk_up_stock(vk) {
-            self.skip_because_skip_trigger = true;
-            return true;
-        }
-        false
-    }
-
-    /// Wheel-down follows the same script-trigger state transition, but the
-    /// platform event itself is already the consumable stock.
-    fn process_script_skip_trigger_wheel_down(&mut self) -> bool {
-        if self.excall_state.ex_call_flag || !self.globals.script.skip_trigger {
-            return false;
-        }
-        if self.wait.message_reveal_waiting() && !self.ui.message_wait_text_fully_revealed() {
-            if self.globals.script.not_skip_msg_by_click {
-                return false;
-            }
-            self.msg_wait_skip_by_click = true;
-            self.ui.reveal_message_now();
-            return true;
-        }
-        self.skip_because_skip_trigger = true;
-        true
+    pub(crate) fn runtime_is_auto_mode(&self) -> bool {
+        // Auto mode releases message waits from tick_frame(). Keep the host
+        // pump alive after that release so the VM can consume the wake-up and
+        // advance to the next command without unrelated input.
+        !self.globals.syscom.msg_back_open
+            && (self.globals.script.auto_mode_flag || self.globals.syscom.auto_mode.onoff)
     }
 
     fn should_wheel_advance_message(&self) -> bool {
-        use forms::codes::syscom_op::GET_WHEEL_NEXT_MESSAGE_ONOFF;
         self.globals
             .syscom
             .config_int
-            .get(&GET_WHEEL_NEXT_MESSAGE_ONOFF)
+            .get(&constants::elm_value::SYSCOM_GET_WHEEL_NEXT_MESSAGE_ONOFF)
             .copied()
             .unwrap_or(1)
             != 0
@@ -1409,21 +1338,24 @@ impl CommandContext {
         !(script.koe_dont_stop_on_flag || (syscom_dont_stop && !script.koe_dont_stop_off_flag))
     }
 
-    fn mwnd_animation_time(&self, duration: i64) -> i64 {
-        use forms::codes::syscom_op::GET_NO_MWND_ANIME_ONOFF;
-        let script = &self.globals.script;
-        let disabled = self
-            .globals
-            .syscom
-            .config_int
-            .get(&GET_NO_MWND_ANIME_ONOFF)
-            .copied()
-            .unwrap_or(0)
-            != 0;
-        if script.mwnd_anime_on_flag || (!script.mwnd_anime_off_flag && !disabled) {
-            duration
-        } else {
-            0
+    fn restore_message_wait_after_overlay(&mut self) {
+        if !self.wait.waiting_for_key() || self.ui.message_waiting() {
+            return;
+        }
+        let text_len = self
+            .ui
+            .message_text()
+            .map(|text| text.chars().count())
+            .unwrap_or(0);
+        if text_len == 0 || self.ui.message_wait_message_len() == 0 {
+            return;
+        }
+        self.ui.restore_wait_message();
+        if crate::perf_flags::is_set("SG_WAIT_TRACE") {
+            eprintln!(
+                "[SG_WAIT_TRACE] restored message wait after overlay text_len={} scene={:?} line={}",
+                text_len, self.current_scene_name, self.current_line_no
+            );
         }
     }
 
@@ -1453,25 +1385,27 @@ impl CommandContext {
         if old == target {
             return;
         }
-        if let Some((form_id, idx)) = old
-            && let Some(eb) = self
+        if let Some((form_id, idx)) = old {
+            if let Some(eb) = self
                 .globals
                 .editbox_lists
                 .get_mut(&form_id)
                 .and_then(|list| list.boxes.get_mut(idx))
-        {
-            eb.cancel_composition();
-            eb.mouse_selecting = false;
+            {
+                eb.cancel_composition();
+                eb.mouse_selecting = false;
+            }
         }
         self.globals.focused_editbox = target;
-        if let Some((form_id, idx)) = target
-            && let Some(eb) = self
+        if let Some((form_id, idx)) = target {
+            if let Some(eb) = self
                 .globals
                 .editbox_lists
                 .get_mut(&form_id)
                 .and_then(|list| list.boxes.get_mut(idx))
-        {
-            eb.ensure_caret_visible_for_focus();
+            {
+                eb.ensure_caret_visible_for_focus();
+            }
         }
     }
 
@@ -1561,24 +1495,56 @@ impl CommandContext {
         }
     }
 
+    fn script_skip_armed(&self) -> bool {
+        self.globals.script.skip_trigger
+            && !self.excall_state.ex_call_flag
+            && !self.globals.syscom.msg_back_open
+            && !self.globals.syscom.hide_mwnd.onoff
+    }
+
+    /// eng_frame.cpp handles the trigger on DECIDE release, even while
+    /// asynchronous PRINT is running an effect without a VM key wait.
+    fn on_message_decide(&mut self) {
+        if self.script_skip_armed() {
+            if !self.ui.message_wait_text_fully_revealed() {
+                self.ui.reveal_message_now();
+                return;
+            }
+            if !self.wait.waiting_for_key() {
+                self.globals.skip_because_skip_trigger = true;
+                return;
+            }
+        }
+        self.advance_message_by_input();
+    }
+
+    fn advance_message_by_input(&mut self) {
+        if self.globals.script.not_skip_msg_by_click
+            && self.ui.message_waiting()
+            && !self.ui.message_wait_text_fully_revealed()
+        {
+            return;
+        }
+        if !self.advance_message_wait() {
+            self.notify_wait_key();
+        }
+    }
+
     /// Advance the current message wait.
     ///
     /// Returns true when the input was consumed only to reveal the rest of the
     /// typewriter text. In that case the VM key wait must stay blocked.
-    fn advance_message_wait(&mut self, allow: bool) -> bool {
-        if !allow || !self.ui.mwnd.msg.waiting {
+    fn advance_message_wait(&mut self) -> bool {
+        if !self.ui.mwnd.msg.waiting {
             return false;
         }
         if !self.ui.message_wait_text_fully_revealed() {
             self.ui.reveal_message_now();
             return true;
         }
-        // MESSAGE_WAIT completing is not itself a click/key wait. PP/R/PAGE
-        // expose MESSAGE_KEY_WAIT only after the reveal proc has popped.
-        if !self.wait.message_key_waiting() {
-            return false;
+        if self.wait.waiting_for_key() {
+            self.globals.script.skip_trigger = false;
         }
-        self.wait.finish_message_key_wait();
         match self.ui.end_wait_message() {
             ui::MessageWaitClearAction::None => {}
             ui::MessageWaitClearAction::Clear => self.clear_current_mwnd_after_wait(),
@@ -1596,9 +1562,6 @@ impl CommandContext {
     }
 
     fn clear_current_mwnd_after_wait(&mut self) {
-        // eng_message.cpp::tnm_msg_proc_clear_ready stops a sustained
-        // SCRIPT.SET_SKIP_TRIGGER skip at the normal clear boundary.
-        self.clear_script_trigger_skip();
         let default_form_id = if self.ids.form_global_stage != 0 {
             self.ids.form_global_stage
         } else {
@@ -1633,6 +1596,13 @@ impl CommandContext {
         for (scene_no, flag_no) in read_flags {
             self.globals.set_read_flag(scene_no, flag_no);
         }
+        self.finish_message_block();
+    }
+
+    fn finish_message_block(&mut self) {
+        self.ui.mwnd.msg.voice_auto_wait = false;
+        self.globals.script.skip_trigger = false;
+        self.globals.skip_because_skip_trigger = false;
         self.globals.script.multi_msg_mode = false;
         self.globals.script.cur_koe_no = -1;
         self.globals.script.cur_chr_no = -1;
@@ -1646,15 +1616,9 @@ impl CommandContext {
     pub fn new(project_dir: PathBuf) -> Self {
         let mut unknown = unknown::UnknownOpRecorder::default();
         let tables = tables::AssetTables::load(&project_dir, &mut unknown);
-        // All native entry points (including the desktop executable) must
-        // recover/cache the PSB key before script execution can create a model.
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let emote_key = crate::emote_key::preload_emote_key(&project_dir);
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let emote_key = crate::resource::load_project_emote_key(&project_dir)
             .ok()
             .flatten();
-        let initial_append = crate::resource::initial_select_ini_append(&project_dir);
 
         let ids = constants::RuntimeConstants::default();
 
@@ -1680,11 +1644,10 @@ impl CommandContext {
             emote_key,
             solid_white,
             tables,
-            scene_metadata: RefCell::new(None),
+            scene_metadata: OnceLock::new(),
             stack: Vec::new(),
             unknown,
             ids,
-            int_vec_pool: IntVecPool::default(),
             gfx: graphics::GfxRuntime::default(),
             ui: ui::UiRuntime::with_layout_profile(
                 crate::text_layout::TextLayoutProfile::UnicodeCells,
@@ -1694,9 +1657,11 @@ impl CommandContext {
             ),
             input: input::InputState::default(),
             script_input: input::InputState::default(),
+            save_headers: save_header_cache::SaveHeaderCache::default(),
             pending_cursor_position: None,
             controller: Default::default(),
             wait: wait::VmWait::default(),
+            host_flow_snapshot: None,
             proc_generation: 0,
             last_proc_kind: ProcKind::Script,
             net: net::TnmNet::default(),
@@ -1707,15 +1672,18 @@ impl CommandContext {
             globals: globals::GlobalState::default(),
             tonecurve,
             excall_state: ExcallCompatState::default(),
-            render_object_keys_scratch: HashSet::default(),
-            mouse_cursor_cache: HashMap::default(),
+            last_presented_render_list: Vec::new(),
+            mouse_cursor_cache: HashMap::new(),
+            failed_gfx_image_repairs: HashSet::new(),
             #[cfg(target_os = "horizon")]
             controller_cursor_visible: false,
             #[cfg(target_os = "horizon")]
             controller_cursor_image: None,
-            failed_gfx_image_repairs: HashSet::default(),
             external_forms: None,
             native_ui_backend: None,
+            platform: platform::PlatformBridge::default(),
+            pending_capture_file: None,
+            pending_host_dialog: None,
             native_ui: native_ui::NativeUiRuntime::default(),
             current_scene_no: None,
             current_scene_name: None,
@@ -1723,120 +1691,40 @@ impl CommandContext {
             vm_call: None,
             pending_read_flag_no: false,
             pending_selbtn_read_flag_no: false,
+            pending_selection_start_call: false,
             pending_mwnd_read_flag_target: None,
-            skip_because_skip_trigger: false,
-            msg_wait_skip_by_click: false,
-            read_skip_enable_flag: false,
-            cant_auto_skip_before_click: false,
-            button_decide_capture: false,
-            disp_because_msg_wait_cnt: 0,
-            disp_because_msg_wait_cnt_max: 0,
-            frame_rate_100msec: [0; 10],
-            frame_rate_100msec_index: 0,
-            frame_rate_100msec_total: 0,
-            frame_rate_bucket_frame_cnt: 0,
-            frame_rate_bucket_elapsed_ms: 0,
-            frame_main_proc_started_at: None,
             pending_runtime_save: None,
             pending_runtime_load: None,
-            pending_scene_restart: None,
             runtime_load_completed: false,
             local_save_snapshot: None,
             pending_auto_savepoint: false,
-            pending_sel_point_result: None,
-            has_selection_snapshot: false,
-            pending_backlog_message: false,
-            backlog_wipe: None,
             backlog_saves: Default::default(),
+            msg_back_hovered: None,
+            msg_back_pressed: None,
+            pending_backlog_message: false,
+            pending_backlog_clear: false,
+            selection_saves: Vec::new(),
+            stacked_selection_save: None,
             frame_clock_last: None,
             frame_clock_sub_ms_ns: 0,
             last_button_hover_sound_pos: None,
-            msg_back_hovered: None,
-            msg_back_pressed: None,
             stage_button_focus: None,
+            selected_button_hovered: false,
             suppress_next_right_syscom_open: false,
+            pending_mouse_advance: false,
+            pending_trigger_key: None,
         };
-        ctx.set_active_append(initial_append.dir, initial_append.name);
+        if let Ok(language) = std::env::var("SIGLUS_LANGUAGE") {
+            ctx.globals.system.language_code = language;
+        } else if crate::resource::find_scene_pck_path(&ctx.project_dir).is_ok_and(|path| {
+            path.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("SceneZH.pck"))
+        }) {
+            ctx.globals.system.language_code = "zh".to_owned();
+        }
         ctx.apply_gameexe_runtime_defaults();
         ctx.prepare_text_font();
         ctx
-    }
-
-    /// Update the active append selected by the original `Gp_dir` state and
-    /// keep all resource managers that cache it in sync.  SceneVm observes the
-    /// same value and reloads Scene.pck only when this directory changes.
-    pub fn set_active_append(&mut self, append_dir: String, append_name: String) {
-        if !self.globals.append_dir.eq_ignore_ascii_case(&append_dir) {
-            self.scene_metadata.get_mut().take();
-        }
-        self.globals.append_dir = append_dir;
-        self.globals.append_name = append_name;
-        let active_append = self.globals.append_dir.clone();
-        self.images.set_current_append_dir_ref(&active_append);
-        self.movie.set_current_append_dir_ref(&active_append);
-        self.bgm.set_current_append_dir_ref(&active_append);
-    }
-
-    /// Restore the startup append selected by the first `Select.ini` entry,
-    /// matching `tnm_scene_proc_restart_from_menu_scene()`.
-    pub fn reset_active_append_to_initial(&mut self) {
-        let append = crate::resource::initial_select_ini_append(&self.project_dir);
-        self.set_active_append(append.dir, append.name);
-    }
-
-    /// Select the KOE JITAN rate with the same policy as the original engine.
-    ///
-    /// * `explicit = Some(..)` is EXKOE's named `jitan` argument.
-    /// * `replay = true` is backlog/SYSCOM voice replay.
-    /// * normal message KOE follows `tnm_is_auto_mode()` and chooses the
-    ///   normal or auto-mode JITAN switch.
-    pub(crate) fn koe_jitan_rate(&self, explicit: Option<bool>, replay: bool) -> u16 {
-        use crate::runtime::forms::codes::syscom_op::*;
-
-        let cfg = |op: i32, fallback: i64| {
-            self.globals
-                .syscom
-                .config_int
-                .get(&op)
-                .copied()
-                .unwrap_or(fallback)
-        };
-        let original = &self.globals.syscom.original_config;
-
-        let enabled = if let Some(enabled) = explicit {
-            enabled
-        } else if replay {
-            cfg(
-                GET_JITAN_KOE_REPLAY_ONOFF,
-                if original.jitan_msgbk_onoff { 1 } else { 0 },
-            ) != 0
-        } else {
-            // C++ tnm_is_auto_mode(): script temporary auto-mode OR the
-            // persistent system configuration auto-mode.
-            let auto_mode =
-                self.globals.script.auto_mode_flag || self.globals.syscom.auto_mode.onoff;
-            let (op, fallback) = if auto_mode {
-                (
-                    GET_JITAN_AUTO_MODE_ONOFF,
-                    if original.jitan_auto_mode_onoff { 1 } else { 0 },
-                )
-            } else {
-                (
-                    GET_JITAN_NORMAL_ONOFF,
-                    if original.jitan_normal_onoff { 1 } else { 0 },
-                )
-            };
-            cfg(op, fallback) != 0
-        };
-
-        if !enabled {
-            return 100;
-        }
-
-        // SET_JITAN_SPEED is 100..300 in the public config API, while
-        // C_jitan_cnv itself defensively clamps 100..400.  Preserve the latter
-        // for values loaded from legacy config data.
-        cfg(GET_JITAN_SPEED, original.jitan_speed).clamp(100, 400) as u16
     }
 
     pub(crate) fn prepare_text_font(&mut self) {
@@ -1908,29 +1796,7 @@ impl CommandContext {
         forms::syscom::init_menu_flags(self);
         self.tables.object_display = forms::stage::object_display_defaults(self);
         self.tables.input_scenes = input_scenes::load(self.tables.gameexe.as_ref());
-        self.tables.quick_slot_count = forms::syscom::configured_save_count(self, true);
-        let defaults = &self.tables.mwnd_render;
-        for (index, element, number) in [
-            (
-                defaults.default_mwnd_no,
-                &mut self.globals.current_mwnd_element,
-                &mut self.globals.current_mwnd_no,
-            ),
-            (
-                defaults.default_sel_mwnd_no,
-                &mut self.globals.current_sel_mwnd_element,
-                &mut self.globals.current_sel_mwnd_no,
-            ),
-        ] {
-            if let Ok(index) = i32::try_from(index)
-                && index >= 0
-            {
-                *number = Some(index as usize);
-                if let Some(slot) = element.last_mut() {
-                    *slot = index;
-                }
-            }
-        }
+
         self.initialize_flag_lists();
         self.globals.script.cursor_no = self.mouse_cursor_default_no();
         // C++ keeps the local/excall overrides at -1 so they continue to follow
@@ -1972,13 +1838,21 @@ impl CommandContext {
             codes::ELM_GLOBAL_F,
             codes::ELM_GLOBAL_X,
         ] {
-            let list = self.globals.int_lists.entry(form as u32).or_default();
+            let list = self
+                .globals
+                .int_lists
+                .entry(form as u32)
+                .or_insert_with(Vec::new);
             if list.len() < local_count {
                 list.resize(local_count, 0);
             }
         }
         for form in [codes::ELM_GLOBAL_G, codes::ELM_GLOBAL_Z] {
-            let list = self.globals.int_lists.entry(form as u32).or_default();
+            let list = self
+                .globals
+                .int_lists
+                .entry(form as u32)
+                .or_insert_with(Vec::new);
             if list.len() < global_count {
                 list.resize(global_count, 0);
             }
@@ -1987,7 +1861,7 @@ impl CommandContext {
             .globals
             .str_lists
             .entry(codes::ELM_GLOBAL_S as u32)
-            .or_default();
+            .or_insert_with(Vec::new);
         if local_strings.len() < local_count {
             local_strings.resize_with(local_count, String::new);
         }
@@ -1995,7 +1869,7 @@ impl CommandContext {
             .globals
             .str_lists
             .entry(codes::ELM_GLOBAL_M as u32)
-            .or_default();
+            .or_insert_with(Vec::new);
         if global_strings.len() < global_count {
             global_strings.resize_with(global_count, String::new);
         }
@@ -2003,7 +1877,11 @@ impl CommandContext {
             codes::ELM_GLOBAL_NAMAE_LOCAL,
             codes::ELM_GLOBAL_NAMAE_GLOBAL,
         ] {
-            let list = self.globals.str_lists.entry(form as u32).or_default();
+            let list = self
+                .globals
+                .str_lists
+                .entry(form as u32)
+                .or_insert_with(Vec::new);
             let name_count = 26 + 26 * 26;
             if list.len() < name_count {
                 list.resize_with(name_count, String::new);
@@ -2012,10 +1890,10 @@ impl CommandContext {
     }
 
     fn gameexe_color(&self, color_no: i64) -> (u8, u8, u8) {
-        if color_no >= 0
-            && let Some(&c) = self.tables.color_table.get(color_no as usize)
-        {
-            return c;
+        if color_no >= 0 {
+            if let Some(&c) = self.tables.color_table.get(color_no as usize) {
+                return c;
+            }
         }
         (255, 255, 255)
     }
@@ -2148,10 +2026,10 @@ impl CommandContext {
     fn load_mouse_cursor_runtime(&mut self, cursor_no: i64) -> Option<&MouseCursorRuntime> {
         let append_dir = self.images.current_append_dir().to_string();
         let key = (cursor_no, append_dir);
-        if !self.mouse_cursor_cache.contains_key(&key)
-            && let Some(loaded) = self.load_mouse_cursor_runtime_uncached(cursor_no)
-        {
-            self.mouse_cursor_cache.insert(key.clone(), loaded);
+        if !self.mouse_cursor_cache.contains_key(&key) {
+            if let Some(loaded) = self.load_mouse_cursor_runtime_uncached(cursor_no) {
+                self.mouse_cursor_cache.insert(key.clone(), loaded);
+            }
         }
         self.mouse_cursor_cache.get(&key)
     }
@@ -2272,25 +2150,22 @@ impl CommandContext {
             } else {
                 ((cur_time / cursor.anime_speed_ms as u64) as usize) % cursor.frames.len()
             };
-            cursor.frames[pat_no].clone()
+            cursor.frames[pat_no]
         };
 
-        let mut sprite = Sprite {
-            image_id: Some(frame.image_id.clone()),
-            visible: true,
-            fit: SpriteFit::PixelRect,
-            size_mode: SpriteSizeMode::Intrinsic,
-            x: self.input.mouse_x.saturating_sub(frame.hot_x),
-            y: self.input.mouse_y.saturating_sub(frame.hot_y),
-            alpha: 255,
-            tr: 255,
-            alpha_blend: true,
-            alpha_test: false,
-            object_anchor: false,
-            order: i32::MAX,
-            ..Default::default()
-        };
-
+        let mut sprite = Sprite::default();
+        sprite.image_id = Some(frame.image_id);
+        sprite.visible = true;
+        sprite.fit = SpriteFit::PixelRect;
+        sprite.size_mode = SpriteSizeMode::Intrinsic;
+        sprite.x = self.input.mouse_x.saturating_sub(frame.hot_x);
+        sprite.y = self.input.mouse_y.saturating_sub(frame.hot_y);
+        sprite.alpha = 255;
+        sprite.tr = 255;
+        sprite.alpha_blend = true;
+        sprite.alpha_test = false;
+        sprite.object_anchor = false;
+        sprite.order = i32::MAX;
         list.push(RenderSprite::with_sorter(
             None,
             None,
@@ -2384,34 +2259,42 @@ impl CommandContext {
         }
     }
 
-    #[doc(hidden)]
-    pub fn install_scene_metadata(&self, append_dir: &str, pck: &ScenePck) -> Result<()> {
-        let mut slot = self.scene_metadata.borrow_mut();
-        if slot
-            .as_ref()
-            .is_some_and(|(cached_append, _)| cached_append.eq_ignore_ascii_case(append_dir))
-        {
-            return Ok(());
+    pub fn install_scene_metadata(&self, _append_dir: &str, pck: &ScenePck) -> Result<()> {
+        if self.scene_metadata.get().is_none() {
+            let metadata = Arc::new(SceneMetadata::from_pack(pck)?);
+            let _ = self.scene_metadata.set(metadata);
         }
-        *slot = Some((
-            append_dir.to_string(),
-            Arc::new(SceneMetadata::from_pack(pck)?),
-        ));
         Ok(())
     }
 
+    /// Restore the active append directory from the initial `Select.ini` entry.
+    pub fn reset_active_append_to_initial(&mut self) {
+        let append = crate::resource::initial_select_ini_append(&self.project_dir);
+        self.set_active_append(append.dir, append.name);
+    }
+
+    /// Switch the active append directory and refresh the cached references.
+    pub fn set_active_append(&mut self, append_dir: String, append_name: String) {
+        if !self.globals.append_dir.eq_ignore_ascii_case(&append_dir) {
+            self.scene_metadata.take();
+        }
+        self.globals.append_dir = append_dir;
+        self.globals.append_name = append_name;
+        let active = self.globals.append_dir.clone();
+        self.images.set_current_append_dir_ref(&active);
+        self.movie.set_current_append_dir_ref(&active);
+        self.bgm.set_current_append_dir_ref(&active);
+    }
+
     pub(crate) fn scene_metadata(&self) -> Result<Arc<SceneMetadata>> {
-        let active_append = self.globals.append_dir.clone();
-        if let Some((cached_append, metadata)) = self.scene_metadata.borrow().as_ref()
-            && cached_append.eq_ignore_ascii_case(&active_append)
-        {
+        if let Some(metadata) = self.scene_metadata.get() {
             return Ok(Arc::clone(metadata));
         }
-
+        // Standalone command contexts may not have a VM yet. Load once as a
+        // fallback; normal host initialization installs its existing pack.
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let pck = {
-            let scene_pck_path =
-                crate::resource::find_scene_pck_path_for_append(&self.project_dir, &active_append)?;
+            let scene_pck_path = self.project_dir.join("Scene.pck");
             let bytes = crate::resource::read_file_bytes(&scene_pck_path)?;
             let key_cfg = ["key.toml", "Key.toml"].iter().find_map(|name| {
                 let p = self.project_dir.join(name);
@@ -2433,19 +2316,20 @@ impl CommandContext {
                 easy_angou_code: Some(siglus_assets::keys::SCENE_KEY.to_vec()),
                 string_encryption_override,
             };
-            ScenePck::load_lazy_from_bytes(bytes, &opt)?
+            ScenePck::load_and_rebuild_from_bytes(bytes, &opt)?
         };
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let pck = {
-            let scene_pck_path =
-                crate::resource::find_scene_pck_path_for_append(&self.project_dir, &active_append)?;
+            let scene_pck_path = crate::resource::find_scene_pck_path(&self.project_dir)?;
             let opt = crate::resource::load_scene_pck_decode_options(&self.project_dir)?;
-            ScenePck::load_lazy(&scene_pck_path, &opt)?
+            ScenePck::load_and_rebuild(&scene_pck_path, &opt)?
         };
+        let active_append = self.globals.append_dir.clone();
         self.install_scene_metadata(&active_append, &pck)?;
-        let slot = self.scene_metadata.borrow();
         Ok(Arc::clone(
-            &slot.as_ref().expect("scene metadata installed").1,
+            self.scene_metadata
+                .get()
+                .expect("scene metadata initialized"),
         ))
     }
 
@@ -2460,29 +2344,20 @@ impl CommandContext {
         Ok(scene_no as i64)
     }
 
-    /// Reinitialize scene-local engine state.
-    ///
-    /// This mirrors `C_tnm_eng::reinit_local(true)`: local flag banks and
-    /// render/input/sound objects are rebuilt, while global G/Z/M flags, global
-    /// names, read flags, loaded configuration, global save state and the active
-    /// append survive.  The previous implementation replaced the entire
-    /// `GlobalState`, which was equivalent to calling `init_global()` on every
-    /// scene restart and destroyed data that the original engine retains.
     pub fn reset_for_scene_restart(&mut self) {
-        use crate::runtime::forms::codes;
-
-        let append_dir = self.globals.append_dir.clone();
-        let append_name = self.globals.append_name.clone();
-
-        // Drop the old streaming BGM engine before replacing its AudioHub so
-        // decoder stop commands are delivered to the old mixer.
+        self.pending_mouse_advance = false;
+        self.msg_back_hovered = None;
+        self.msg_back_pressed = None;
+        self.pending_trigger_key = None;
         self.bgm = BgmEngine::new(self.project_dir.clone());
         self.audio = AudioHub::new();
         self.koe = KoeEngine::new(self.project_dir.clone());
         self.pcm = PcmEngine::new(self.project_dir.clone());
         self.se = SeEngine::new(self.project_dir.clone());
-        self.movie = MovieManager::new(self.project_dir.clone());
+        self.movie.reset_for_scene_restart();
+        let packed_reader = self.images.packed_reader;
         self.images = ImageManager::new(self.project_dir.clone());
+        self.images.packed_reader = packed_reader;
         self.mouse_cursor_cache.clear();
         #[cfg(target_os = "horizon")]
         {
@@ -2495,153 +2370,61 @@ impl CommandContext {
         self.font_cache = FontCache::with_layout_profile(self.font_cache.layout_profile());
         self.wait = wait::VmWait::default();
         self.stack.clear();
-
-        // C_elm_flag::init_local(): A..F/X/S and local NAMAE are local;
-        // G/Z/M and global NAMAE are intentionally untouched.
-        let local_count = self.configured_flag_count(false);
-        for form in [
-            codes::ELM_GLOBAL_A,
-            codes::ELM_GLOBAL_B,
-            codes::ELM_GLOBAL_C,
-            codes::ELM_GLOBAL_D,
-            codes::ELM_GLOBAL_E,
-            codes::ELM_GLOBAL_F,
-            codes::ELM_GLOBAL_X,
-        ] {
-            self.globals
-                .int_lists
-                .insert(form as u32, vec![0; local_count]);
+        // A scene restart is reinit_local(), not init_global(). In particular,
+        // the boot script's RETURNMENU must keep the native save's unlocks.
+        // Move only global data across the reset; scene objects, callbacks,
+        // local flags, menu waits and captured image handles must be discarded.
+        let mut previous = std::mem::take(&mut self.globals);
+        previous.int_lists.retain(|form, _| {
+            *form == forms::codes::ELM_GLOBAL_G as u32 || *form == forms::codes::ELM_GLOBAL_Z as u32
+        });
+        previous.str_lists.retain(|form, _| {
+            *form == forms::codes::ELM_GLOBAL_M as u32
+                || *form == forms::codes::ELM_GLOBAL_NAMAE_GLOBAL as u32
+        });
+        self.globals.int_lists = previous.int_lists;
+        self.globals.str_lists = previous.str_lists;
+        self.globals.read_flags = previous.read_flags;
+        self.globals.bgm_table_listened = previous.bgm_table_listened;
+        self.globals.bgm_table_flags = previous.bgm_table_flags;
+        self.globals.bgm_table_all_flag = previous.bgm_table_all_flag;
+        self.globals.chrkoe_look_flags = previous.chrkoe_look_flags;
+        self.globals.append_dir = previous.append_dir;
+        self.globals.append_name = previous.append_name;
+        self.globals.rng_state = previous.rng_state;
+        self.globals.system = previous.system;
+        self.globals.system.messagebox_modal = None;
+        self.globals.system.messagebox_modal_result = None;
+        self.globals.syscom.total_play_time = previous.syscom.total_play_time;
+        self.globals.syscom.config_int = previous.syscom.config_int;
+        self.globals.syscom.config_str = previous.syscom.config_str;
+        self.globals.syscom.original_config = previous.syscom.original_config;
+        self.globals.syscom.save_slots = previous.syscom.save_slots;
+        self.globals.syscom.quick_save_slots = previous.syscom.quick_save_slots;
+        self.globals.last_selection_message = previous.last_selection_message;
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        {
+            self.globals.twitter = previous.twitter;
         }
-        self.globals
-            .str_lists
-            .insert(codes::ELM_GLOBAL_S as u32, vec![String::new(); local_count]);
-        self.globals.str_lists.insert(
-            codes::ELM_GLOBAL_NAMAE_LOCAL as u32,
-            vec![String::new(); 26 + 26 * 26],
-        );
-
-        // Element/runtime objects recreated by reinit_local().
-        self.globals.counter_lists.clear();
-        self.globals.pcm_event_lists.clear();
-        self.globals.pcmch_persistent.clear();
-        self.globals.sound_routing = globals::SoundRoutingState::default();
-        self.globals.int_event_roots.clear();
-        self.globals.int_event_lists.clear();
-        self.globals.int_props.clear();
-        self.globals.str_props.clear();
-        self.globals.g00buf.clear();
-        self.globals.g00buf_names.clear();
-        self.globals.mask_lists.clear();
-        self.globals.editbox_lists.clear();
-        self.globals.focused_editbox = None;
-        self.globals.frame_actions.clear();
-        self.globals.frame_action_lists.clear();
-        self.globals.pending_frame_action_finishes.clear();
-        self.globals.pending_button_actions.clear();
-        self.globals.stage_forms.clear();
-        self.globals.focused_stage_group = None;
-        self.globals.focused_stage_mwnd = None;
-        self.globals.current_mwnd_element = vec![
-            forms::codes::ELM_GLOBAL_FRONT,
-            forms::codes::ELM_STAGE_MWND,
-            forms::codes::ELM_ARRAY,
-            0,
-        ];
-        self.globals.current_sel_mwnd_element = vec![
-            forms::codes::ELM_GLOBAL_FRONT,
-            forms::codes::ELM_STAGE_MWND,
-            forms::codes::ELM_ARRAY,
-            1,
-        ];
-        self.globals.last_mwnd_element.clear();
-        self.globals.current_mwnd_no = Some(0);
-        self.globals.current_mwnd_stage_idx = 1;
-        self.globals.current_sel_mwnd_no = Some(1);
-        self.globals.current_sel_mwnd_stage_idx = 1;
-        self.globals.last_mwnd_no = None;
-        self.globals.last_mwnd_stage_idx = 1;
-        self.globals.local_real_time = 0;
-        self.globals.local_game_time = 0;
-        self.globals.local_wipe_time = 0;
-        self.globals.local_flag_h.clear();
-        self.globals.local_flag_i.clear();
-        self.globals.local_flag_j.clear();
-        self.globals.selbtn = globals::BtnSelectRuntimeState::default();
-        self.globals.current_stage_object = None;
-        self.globals.current_object_chain = None;
-        self.globals.screen_forms.clear();
-        self.globals.msgbk_forms.clear();
-        self.globals.script = globals::ScriptRuntimeState::default();
-        self.globals.mov = globals::GlobalMovieState::default();
-        self.globals.capture_image = None;
-        self.globals.capture_for_object_image = None;
-        self.globals.save_thumb_capture_image = None;
-        self.globals.save_thumb_capture_prior = 0;
-        self.globals.wipe = None;
-        self.globals.lights.clear();
-        self.globals.fog_global = globals::FogGlobalState::default();
-
-        // tnm_syscom_init_syscom_flag() resets local menu interaction state but
-        // does not reload global.sav or config.sav.  Preserve the loaded config
-        // and total play time while rebuilding the local Syscom state.
-        let total_play_time = self.globals.syscom.total_play_time;
-        let last_selection_message =
-            std::mem::take(&mut self.globals.syscom.last_selection_message);
-        let config_int = std::mem::take(&mut self.globals.syscom.config_int);
-        let config_str = std::mem::take(&mut self.globals.syscom.config_str);
-        let original_config = self.globals.syscom.original_config.clone();
-        let font_list = std::mem::take(&mut self.globals.syscom.font_list);
-        let return_scene_once = self.globals.syscom.return_scene_once.take();
-        self.globals.syscom = globals::SyscomRuntimeState::default();
-        self.globals.syscom.total_play_time = total_play_time;
-        self.globals.syscom.last_selection_message = last_selection_message;
-        self.globals.syscom.config_int = config_int;
-        self.globals.syscom.config_str = config_str;
-        self.globals.syscom.original_config = original_config;
-        self.globals.syscom.font_list = font_list;
-        self.globals.syscom.return_scene_once = return_scene_once;
-
         self.tonecurve = tonecurve::ToneCurveRuntime::new(&self.project_dir);
         self.excall_state = ExcallCompatState::default();
-        self.render_object_keys_scratch.clear();
-        self.render_object_keys_scratch.shrink_to_fit();
+        self.selection_saves.clear();
+        self.msg_back_hovered = None;
+        self.msg_back_pressed = None;
+        self.suppress_next_right_syscom_open = false;
+        self.last_presented_render_list.clear();
         self.input.clear_all();
-        self.script_input.clear_all();
         self.vm_call = None;
         self.pending_read_flag_no = false;
         self.pending_selbtn_read_flag_no = false;
         self.pending_mwnd_read_flag_target = None;
-        self.skip_because_skip_trigger = false;
-        self.msg_wait_skip_by_click = false;
-        self.read_skip_enable_flag = false;
-        self.cant_auto_skip_before_click = false;
-        self.button_decide_capture = false;
-        self.disp_because_msg_wait_cnt = 0;
-        self.disp_because_msg_wait_cnt_max = 0;
-        self.frame_rate_100msec = [0; 10];
-        self.frame_rate_100msec_index = 0;
-        self.frame_rate_100msec_total = 0;
-        self.frame_rate_bucket_frame_cnt = 0;
-        self.frame_rate_bucket_elapsed_ms = 0;
-        self.frame_main_proc_started_at = None;
-        self.pending_runtime_save = None;
-        self.pending_runtime_load = None;
-        self.pending_scene_restart = None;
+        self.pending_selection_start_call = false;
+        self.stacked_selection_save = None;
         self.runtime_load_completed = false;
-        self.local_save_snapshot = None;
-        self.pending_auto_savepoint = false;
-        self.pending_sel_point_result = None;
-        self.globals.syscom.msg_back_resume_depth = None;
-        self.pending_backlog_message = false;
-        self.backlog_wipe = None;
         self.frame_clock_last = None;
         self.frame_clock_sub_ms_ns = 0;
         self.last_button_hover_sound_pos = None;
-        self.msg_back_hovered = None;
-        self.msg_back_pressed = None;
         self.stage_button_focus = None;
-
-        self.set_active_append(append_dir, append_name);
         self.apply_gameexe_runtime_defaults();
         forms::syscom::apply_audio_config(self);
     }
@@ -2677,7 +2460,7 @@ impl CommandContext {
         images: &mut ImageManager,
         file: &str,
         patno: i64,
-    ) -> Option<crate::image_manager::ImageHandle> {
+    ) -> Option<crate::image_manager::ImageId> {
         let pat_u32 = if patno < 0 { 0 } else { patno as u32 };
         if let Ok(id) = images.load_g00(file, pat_u32) {
             return Some(id);
@@ -2707,7 +2490,7 @@ impl CommandContext {
         img.rgba.get(idx).copied().unwrap_or(0) != 0
     }
 
-    fn play_button_se_no(&mut self, se_no: i64) {
+    pub(crate) fn play_se_from_table(&mut self, se_no: i64) {
         if se_no < 0 {
             return;
         }
@@ -2743,14 +2526,17 @@ impl CommandContext {
 
     fn play_button_template_se(&mut self, template_no: i64, event: ButtonSeEvent) {
         if let Some(se_no) = self.button_template_se_no(template_no, event) {
-            self.play_button_se_no(se_no);
+            self.play_se_from_table(se_no);
         }
     }
 
     fn update_object_button_hover(&mut self) {
+        self.selected_button_hovered = false;
+        self.refresh_syscom_button_availability();
         if !self.input.has_mouse_position() {
             return;
         }
+        let _perf = crate::perf_trace::Span::new("input.button_hover");
         let mx = self.input.mouse_x;
         let my = self.input.mouse_y;
         let play_hover_sound = match self.last_button_hover_sound_pos {
@@ -2762,7 +2548,6 @@ impl CommandContext {
         let Some(form_id) = self.active_button_stage_form_id() else {
             return;
         };
-        let conditions = self.menu_conditions();
         let mut hit_sounds = Vec::new();
         if sg_input_trace_enabled() {
             eprintln!("[SG_DEBUG][INPUT] hover mouse=({}, {})", mx, my);
@@ -2773,18 +2558,25 @@ impl CommandContext {
                 return;
             };
 
+            let embedded_by_stage: HashMap<i64, HashSet<usize>> = st
+                .embedded_object_slots
+                .iter()
+                .fold(HashMap::new(), |mut acc, (key, &slot)| {
+                    if let Some((stage, _)) = key.split_once(':') {
+                        if let Ok(stage_idx) = stage.parse::<i64>() {
+                            acc.entry(stage_idx)
+                                .or_insert_with(HashSet::new)
+                                .insert(slot);
+                        }
+                    }
+                    acc
+                });
+            let slot_use_by_stage = st.object_slot_use.clone();
             let images = &mut self.images;
             let layers = &self.layers;
             let gfx = &self.gfx;
             let ids = &self.ids;
-            // C_elm_stage::{regist_button,button_event} gates every top-level
-            // OBJECT by the destination slot's immutable is_use() flag.
-            let slot_use_by_stage = st.object_slot_use.clone();
-            let (object_lists, group_lists, embedded_by_stage) = (
-                &mut st.object_lists,
-                &mut st.group_lists,
-                &st.embedded_object_slots_by_stage,
-            );
+            let (object_lists, group_lists) = (&mut st.object_lists, &mut st.group_lists);
 
             let mut stage_ids: Vec<i64> = object_lists.keys().copied().collect();
             stage_ids.sort_unstable();
@@ -2795,7 +2587,7 @@ impl CommandContext {
                 for (obj_idx, obj) in objs.iter_mut().enumerate() {
                     if embedded_by_stage
                         .get(stage_idx)
-                        .is_some_and(|slots| slots.contains(&obj_idx))
+                        .map_or(false, |slots| slots.contains(&obj_idx))
                     {
                         continue;
                     }
@@ -2834,7 +2626,7 @@ impl CommandContext {
                     for (obj_idx, obj) in objs.iter_mut().enumerate() {
                         if embedded_by_stage
                             .get(&stage_idx)
-                            .is_some_and(|slots| slots.contains(&obj_idx))
+                            .map_or(false, |slots| slots.contains(&obj_idx))
                         {
                             continue;
                         }
@@ -2846,23 +2638,12 @@ impl CommandContext {
                         {
                             continue;
                         }
-                        // C_elm_object::button_event reports the button manager's
-                        // held press to the group every frame. A script can call
-                        // start(_cancel) each frame, clearing group selection state
-                        // while the underlying object button remains pressed.
-                        if let Some((button_no, slot)) =
-                            pushed_group_button_recursive(obj_idx, obj, group_idx)
-                        {
-                            g.pushed_button_no = button_no;
-                            g.pushed_runtime_slot = Some(slot);
-                        }
                         if let Some(hit) = hit_test_object_button_recursive(
                             images,
                             layers,
                             gfx,
                             ids,
                             &self.globals.syscom,
-                            conditions,
                             stage_idx,
                             group_idx,
                             mx,
@@ -2877,16 +2658,14 @@ impl CommandContext {
 
                     if !tied {
                         if let Some(hit) = best {
-                            if hit.event_enabled {
-                                g.hit_button_no = hit.button_no;
-                                g.hit_runtime_slot = Some(hit.runtime_slot);
-                            } else {
-                                // The native button manager still owns the hit,
-                                // but C_elm_object::button_event() returns before
-                                // notifying its group when the real state is SELECT or DISABLE.
+                            if hit.selected {
+                                self.selected_button_hovered = true;
                                 g.hit_button_no = -1;
                                 g.hit_runtime_slot = None;
+                                continue;
                             }
+                            g.hit_button_no = hit.button_no;
+                            g.hit_runtime_slot = Some(hit.runtime_slot);
                             if sg_debug_enabled() {
                                 eprintln!(
                                     "[SG_DEBUG][INPUT] group stage={} group={} hit_button={} slot={} order={} started={} pushed={} decided={}",
@@ -2900,13 +2679,13 @@ impl CommandContext {
                                     g.decided_button_no
                                 );
                             }
-                            if hit.event_enabled && play_hover_sound && !hit.was_hit {
+                            if play_hover_sound && !hit.was_hit {
                                 hit_sounds.push(hit.se_no);
                             }
                             for (obj_idx, obj) in objs.iter_mut().enumerate() {
                                 if embedded_by_stage
                                     .get(&stage_idx)
-                                    .is_some_and(|slots| slots.contains(&obj_idx))
+                                    .map_or(false, |slots| slots.contains(&obj_idx))
                                 {
                                     continue;
                                 }
@@ -2956,7 +2735,7 @@ impl CommandContext {
                 for (obj_idx, obj) in objs.iter_mut().enumerate() {
                     if embedded_by_stage
                         .get(stage_idx)
-                        .is_some_and(|slots| slots.contains(&obj_idx))
+                        .map_or(false, |slots| slots.contains(&obj_idx))
                     {
                         continue;
                     }
@@ -2974,8 +2753,6 @@ impl CommandContext {
                         gfx,
                         ids,
                         &self.globals.syscom,
-                        conditions,
-                        None,
                         *stage_idx,
                         mx,
                         my,
@@ -2987,30 +2764,37 @@ impl CommandContext {
                     }
                 }
             }
-            if !standalone_tied && let Some(hit) = standalone_best {
-                if hit.event_enabled && play_hover_sound && !hit.was_hit {
-                    hit_sounds.push(hit.se_no);
-                }
-                for stage_idx in &stage_ids {
-                    let Some(objs) = object_lists.get_mut(stage_idx) else {
-                        continue;
-                    };
-                    for (obj_idx, obj) in objs.iter_mut().enumerate() {
-                        if embedded_by_stage
-                            .get(stage_idx)
-                            .is_some_and(|slots| slots.contains(&obj_idx))
-                        {
+            if !standalone_tied {
+                self.selected_button_hovered |= standalone_best.is_some_and(|hit| hit.selected);
+                if let Some(hit) = standalone_best.filter(|hit| !hit.selected) {
+                    if play_hover_sound && !hit.was_hit {
+                        hit_sounds.push(hit.se_no);
+                    }
+                    for stage_idx in &stage_ids {
+                        let Some(objs) = object_lists.get_mut(stage_idx) else {
                             continue;
+                        };
+                        for (obj_idx, obj) in objs.iter_mut().enumerate() {
+                            if embedded_by_stage
+                                .get(stage_idx)
+                                .map_or(false, |slots| slots.contains(&obj_idx))
+                            {
+                                continue;
+                            }
+                            if !slot_use_by_stage
+                                .get(stage_idx)
+                                .and_then(|flags| flags.get(obj_idx))
+                                .copied()
+                                .unwrap_or(true)
+                            {
+                                continue;
+                            }
+                            set_button_hit_by_runtime_slot_recursive(
+                                obj_idx,
+                                obj,
+                                hit.runtime_slot,
+                            );
                         }
-                        if !slot_use_by_stage
-                            .get(stage_idx)
-                            .and_then(|flags| flags.get(obj_idx))
-                            .copied()
-                            .unwrap_or(true)
-                        {
-                            continue;
-                        }
-                        set_button_hit_by_runtime_slot_recursive(obj_idx, obj, hit.runtime_slot);
                     }
                 }
             }
@@ -3071,6 +2855,12 @@ impl CommandContext {
                             let skip = {
                                 let obj = &mwnd.button_list[button_idx];
                                 !object_button_renderable_by_syscom(&self.globals.syscom, obj)
+                                    || button_effective_disabled(
+                                        &self.globals.syscom,
+                                        obj,
+                                        Some(button_idx),
+                                    )
+                                    || mwnd_button_touch_disabled(&self.globals.syscom, obj)
                             };
                             if skip {
                                 continue;
@@ -3079,7 +2869,7 @@ impl CommandContext {
                                 mwnd_button_parent_render_state(
                                     mwnd, button_idx, window_x, window_y, window_w, window_h,
                                 ),
-                                anim_parent.clone(),
+                                anim_parent,
                             );
                             let obj = &mut mwnd.button_list[button_idx];
                             if let Some(hit) = hit_test_standalone_action_button_recursive(
@@ -3088,8 +2878,6 @@ impl CommandContext {
                                 gfx,
                                 ids,
                                 &self.globals.syscom,
-                                conditions,
-                                Some(button_idx),
                                 *stage_idx,
                                 mx,
                                 my,
@@ -3104,7 +2892,7 @@ impl CommandContext {
                         for face_idx in 0..face_len {
                             let parent = apply_mwnd_window_anim_parent(
                                 mwnd_face_parent_render_state(mwnd, face_idx, window_x, window_y),
-                                anim_parent.clone(),
+                                anim_parent,
                             );
                             let obj = &mut mwnd.face_list[face_idx];
                             if let Some(hit) = hit_test_standalone_action_button_recursive(
@@ -3113,8 +2901,6 @@ impl CommandContext {
                                 gfx,
                                 ids,
                                 &self.globals.syscom,
-                                conditions,
-                                None,
                                 *stage_idx,
                                 mx,
                                 my,
@@ -3138,49 +2924,50 @@ impl CommandContext {
                                 gfx,
                                 ids,
                                 &self.globals.syscom,
-                                conditions,
-                                None,
                                 *stage_idx,
                                 mx,
                                 my,
                                 object_idx,
                                 obj,
-                                Some(object_parent.clone()),
+                                Some(object_parent),
                             ) {
                                 merge_button_hit(&mut standalone_best, &mut standalone_tied, hit);
                             }
                         }
                     }
                 }
-                if !standalone_tied && let Some(hit) = standalone_best {
-                    if hit.event_enabled && play_hover_sound && !hit.was_hit {
-                        hit_sounds.push(hit.se_no);
-                    }
-                    for stage_idx in &stage_ids {
-                        let Some(mwnds) = st.mwnd_lists.get_mut(stage_idx) else {
-                            continue;
-                        };
-                        for mwnd in mwnds {
-                            for (button_idx, obj) in mwnd.button_list.iter_mut().enumerate() {
-                                set_button_hit_by_runtime_slot_recursive(
-                                    button_idx,
-                                    obj,
-                                    hit.runtime_slot,
-                                );
-                            }
-                            for (face_idx, obj) in mwnd.face_list.iter_mut().enumerate() {
-                                set_button_hit_by_runtime_slot_recursive(
-                                    face_idx,
-                                    obj,
-                                    hit.runtime_slot,
-                                );
-                            }
-                            for (object_idx, obj) in mwnd.object_list.iter_mut().enumerate() {
-                                set_button_hit_by_runtime_slot_recursive(
-                                    object_idx,
-                                    obj,
-                                    hit.runtime_slot,
-                                );
+                if !standalone_tied {
+                    self.selected_button_hovered |= standalone_best.is_some_and(|hit| hit.selected);
+                    if let Some(hit) = standalone_best.filter(|hit| !hit.selected) {
+                        if play_hover_sound && !hit.was_hit {
+                            hit_sounds.push(hit.se_no);
+                        }
+                        for stage_idx in &stage_ids {
+                            let Some(mwnds) = st.mwnd_lists.get_mut(stage_idx) else {
+                                continue;
+                            };
+                            for mwnd in mwnds {
+                                for (button_idx, obj) in mwnd.button_list.iter_mut().enumerate() {
+                                    set_button_hit_by_runtime_slot_recursive(
+                                        button_idx,
+                                        obj,
+                                        hit.runtime_slot,
+                                    );
+                                }
+                                for (face_idx, obj) in mwnd.face_list.iter_mut().enumerate() {
+                                    set_button_hit_by_runtime_slot_recursive(
+                                        face_idx,
+                                        obj,
+                                        hit.runtime_slot,
+                                    );
+                                }
+                                for (object_idx, obj) in mwnd.object_list.iter_mut().enumerate() {
+                                    set_button_hit_by_runtime_slot_recursive(
+                                        object_idx,
+                                        obj,
+                                        hit.runtime_slot,
+                                    );
+                                }
                             }
                         }
                     }
@@ -3210,23 +2997,25 @@ impl CommandContext {
                 }
             }
         }
-        if let Some(hit) = hit
-            && let Some(group) = self
+        if let Some(hit) = hit {
+            if let Some(group) = self
                 .globals
                 .stage_forms
                 .get_mut(&hit.form_id)
                 .and_then(|st| st.group_lists.get_mut(&hit.stage_idx))
                 .and_then(|groups| groups.get_mut(hit.group_no.max(0) as usize))
-            && group.is_doing()
-        {
-            let changed = group.hit_button_no != hit.btn_no || !group.hit_message_button;
-            group.hit_button_no = hit.btn_no;
-            group.hit_runtime_slot = None;
-            group.hit_message_button = true;
-            group.message_button_se_no = hit.se_no;
-            active = true;
-            if changed && play_hover_sound {
-                play_se = Some(hit.se_no);
+            {
+                if group.is_doing() {
+                    let changed = group.hit_button_no != hit.btn_no || !group.hit_message_button;
+                    group.hit_button_no = hit.btn_no;
+                    group.hit_runtime_slot = None;
+                    group.hit_message_button = true;
+                    group.message_button_se_no = hit.se_no;
+                    active = true;
+                    if changed && play_hover_sound {
+                        play_se = Some(hit.se_no);
+                    }
+                }
             }
         }
         if let Some(se) = play_se {
@@ -3290,7 +3079,7 @@ impl CommandContext {
             }
         }
         if let Some(value) = result_to_push {
-            self.stack.push(Value::Int(value));
+            self.wait.deliver_selection_result(&mut self.stack, value);
         }
         if clear_focus.is_some() && self.globals.focused_stage_group == clear_focus {
             self.globals.focused_stage_group = None;
@@ -3301,36 +3090,53 @@ impl CommandContext {
         consumed
     }
 
+    fn system_command_menu_owns_input(&self) -> bool {
+        // The standard Siglus system menu is built by _03_mwbtn.  In the
+        // original engine its SAVE/LOAD/LOG/... controls are separate from
+        // the message-window button group.  This port keeps the menu's
+        // _sys_* objects in the same traversal, so the message-window
+        // handler must not consume their clicks after the menu opens.
+        self.current_scene_name.as_deref() == Some("_03_mwbtn")
+    }
+
     fn handle_object_button_mouse_down(&mut self, b: input::VmMouseButton) -> bool {
         // The original button manager separates pushed_this_frame from decided_this_frame.
         // Press starts the push state; release inside the same button decides it.
         self.update_object_button_hover();
-        if matches!(b, input::VmMouseButton::Left) && self.handle_mwnd_message_button_mouse_down() {
-            // The selector must route the matching release back here, even
-            // when the pointer leaves the inline button before mouse-up.
-            self.button_decide_capture = true;
+        if matches!(b, input::VmMouseButton::Left)
+            && !self.system_command_menu_owns_input()
+            && self.handle_mwnd_message_button_mouse_down()
+        {
             return true;
         }
 
         let Some(form_id) = self.active_button_stage_form_id() else {
             return false;
         };
-        let conditions = self.menu_conditions();
         let mut template_sounds = Vec::new();
         let mut direct_sounds = Vec::new();
-        let mut consumed_button = false;
+        let mut consumed_button = self.selected_button_hovered && b == input::VmMouseButton::Left;
 
         {
             let Some(st) = self.globals.stage_forms.get_mut(&form_id) else {
                 return false;
             };
 
+            let embedded_by_stage: HashMap<i64, HashSet<usize>> = st
+                .embedded_object_slots
+                .iter()
+                .fold(HashMap::new(), |mut acc, (key, &slot)| {
+                    if let Some((stage, _)) = key.split_once(':') {
+                        if let Ok(stage_idx) = stage.parse::<i64>() {
+                            acc.entry(stage_idx)
+                                .or_insert_with(HashSet::new)
+                                .insert(slot);
+                        }
+                    }
+                    acc
+                });
             let slot_use_by_stage = st.object_slot_use.clone();
-            let (object_lists, group_lists, embedded_by_stage) = (
-                &mut st.object_lists,
-                &mut st.group_lists,
-                &st.embedded_object_slots_by_stage,
-            );
+            let (object_lists, group_lists) = (&mut st.object_lists, &mut st.group_lists);
 
             match b {
                 input::VmMouseButton::Left => {
@@ -3348,15 +3154,17 @@ impl CommandContext {
                             let Some(hit_slot) = g.hit_runtime_slot else {
                                 continue;
                             };
-                            if hit < 0 {
-                                continue;
-                            }
-                            if g.pushed_runtime_slot != Some(hit_slot)
-                                && let Some(objs) = object_lists.get(&stage_idx)
-                                && let Some(se_no) =
-                                    find_button_se_no_in_list_by_runtime_slot(objs, hit_slot)
-                            {
-                                template_sounds.push(se_no);
+                            // Native button IDs are signed; -1 is a valid
+                            // return/back button. The runtime slot identifies
+                            // a real hit independently of the numeric ID.
+                            if g.pushed_runtime_slot != Some(hit_slot) {
+                                if let Some(objs) = object_lists.get(&stage_idx) {
+                                    if let Some(se_no) =
+                                        find_button_se_no_in_list_by_runtime_slot(objs, hit_slot)
+                                    {
+                                        template_sounds.push(se_no);
+                                    }
+                                }
                             }
                             g.pushed_button_no = hit;
                             g.pushed_runtime_slot = Some(hit_slot);
@@ -3364,7 +3172,7 @@ impl CommandContext {
                                 for (obj_idx, obj) in objs.iter_mut().enumerate() {
                                     if embedded_by_stage
                                         .get(&stage_idx)
-                                        .is_some_and(|slots| slots.contains(&obj_idx))
+                                        .map_or(false, |slots| slots.contains(&obj_idx))
                                         || !slot_use_by_stage
                                             .get(&stage_idx)
                                             .and_then(|flags| flags.get(obj_idx))
@@ -3390,7 +3198,7 @@ impl CommandContext {
                         for (obj_idx, obj) in objs.iter_mut().enumerate() {
                             if embedded_by_stage
                                 .get(&stage_idx)
-                                .is_some_and(|slots| slots.contains(&obj_idx))
+                                .map_or(false, |slots| slots.contains(&obj_idx))
                                 || !slot_use_by_stage
                                     .get(&stage_idx)
                                     .and_then(|flags| flags.get(obj_idx))
@@ -3399,16 +3207,12 @@ impl CommandContext {
                             {
                                 continue;
                             }
-                            if registered_button_hit_recursive(obj) {
+                            if standalone_button_hit_recursive(obj) {
                                 consumed_button = true;
                             }
-                            if let Some(se_no) = mark_standalone_button_pushed_from_hit_recursive(
-                                obj_idx,
-                                obj,
-                                &self.globals.syscom,
-                                conditions,
-                                None,
-                            ) {
+                            if let Some(se_no) =
+                                mark_standalone_button_pushed_from_hit_recursive(obj_idx, obj)
+                            {
                                 template_sounds.push(se_no);
                             }
                         }
@@ -3428,34 +3232,38 @@ impl CommandContext {
                             }
                         }
                     }
-                    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-                    if let Some((_priority, group_idx, stage_idx)) = candidates.first().copied()
-                        && let Some(groups) = group_lists.get_mut(&stage_idx)
-                        && let Some(g) = groups.get_mut(group_idx)
-                    {
-                        let was_waiting = g.wait_flag;
-                        let cancel_se_no = g.cancel_se_no;
-                        if g.cancel().is_some() {
-                            if sg_debug_enabled() {
-                                eprintln!(
-                                    "[SG_DEBUG][GROUP] cancel form={} stage={} group={} wait={} result_button={} se={}",
-                                    form_id,
-                                    stage_idx,
-                                    group_idx,
-                                    was_waiting,
-                                    g.result_button_no,
-                                    cancel_se_no
-                                );
-                            }
-                            if was_waiting {
-                                self.stack.push(Value::Int(globals::TNM_GROUP_CANCELED));
-                            }
-                            g.wait_flag = false;
-                            direct_sounds.push(cancel_se_no);
-                            if self.globals.focused_stage_group
-                                == Some((form_id, stage_idx, group_idx))
-                            {
-                                self.globals.focused_stage_group = None;
+                    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+                    if let Some((_priority, group_idx, stage_idx)) = candidates.first().copied() {
+                        if let Some(groups) = group_lists.get_mut(&stage_idx) {
+                            if let Some(g) = groups.get_mut(group_idx) {
+                                let was_waiting = g.wait_flag;
+                                let cancel_se_no = g.cancel_se_no;
+                                if g.cancel().is_some() {
+                                    if sg_debug_enabled() {
+                                        eprintln!(
+                                            "[SG_DEBUG][GROUP] cancel form={} stage={} group={} wait={} result_button={} se={}",
+                                            form_id,
+                                            stage_idx,
+                                            group_idx,
+                                            was_waiting,
+                                            g.result_button_no,
+                                            cancel_se_no
+                                        );
+                                    }
+                                    if was_waiting {
+                                        self.wait.deliver_selection_result(
+                                            &mut self.stack,
+                                            globals::TNM_GROUP_CANCELED,
+                                        );
+                                    }
+                                    g.wait_flag = false;
+                                    direct_sounds.push(cancel_se_no);
+                                    if self.globals.focused_stage_group
+                                        == Some((form_id, stage_idx, group_idx))
+                                    {
+                                        self.globals.focused_stage_group = None;
+                                    }
+                                }
                             }
                         }
                     }
@@ -3490,45 +3298,50 @@ impl CommandContext {
                             continue;
                         }
                         for (button_idx, obj) in mwnd.button_list.iter_mut().enumerate() {
-                            if !object_button_renderable_by_syscom(&syscom, obj) {
+                            if !object_button_renderable_by_syscom(&syscom, obj)
+                                || button_effective_disabled(&syscom, obj, Some(button_idx))
+                                || mwnd_button_touch_disabled(&syscom, obj)
+                            {
                                 continue;
                             }
-                            if registered_button_hit_recursive(obj) {
+                            if standalone_button_hit_recursive(obj) {
                                 consumed_button = true;
                             }
-                            if let Some(se_no) = mark_standalone_button_pushed_from_hit_recursive(
-                                button_idx,
-                                obj,
-                                &syscom,
-                                conditions,
-                                Some(button_idx),
-                            ) {
+                            if let Some(se_no) =
+                                mark_standalone_button_pushed_from_hit_recursive(button_idx, obj)
+                            {
                                 template_sounds.push(se_no);
                             }
                         }
                         for (face_idx, obj) in mwnd.face_list.iter_mut().enumerate() {
-                            if !object_button_renderable_by_syscom(&syscom, obj) {
+                            if !object_button_renderable_by_syscom(&syscom, obj)
+                                || button_effective_disabled(&syscom, obj, None)
+                                || mwnd_button_touch_disabled(&syscom, obj)
+                            {
                                 continue;
                             }
-                            if registered_button_hit_recursive(obj) {
+                            if standalone_button_hit_recursive(obj) {
                                 consumed_button = true;
                             }
-                            if let Some(se_no) = mark_standalone_button_pushed_from_hit_recursive(
-                                face_idx, obj, &syscom, conditions, None,
-                            ) {
+                            if let Some(se_no) =
+                                mark_standalone_button_pushed_from_hit_recursive(face_idx, obj)
+                            {
                                 template_sounds.push(se_no);
                             }
                         }
                         for (object_idx, obj) in mwnd.object_list.iter_mut().enumerate() {
-                            if !object_button_renderable_by_syscom(&syscom, obj) {
+                            if !object_button_renderable_by_syscom(&syscom, obj)
+                                || button_effective_disabled(&syscom, obj, None)
+                                || mwnd_button_touch_disabled(&syscom, obj)
+                            {
                                 continue;
                             }
-                            if registered_button_hit_recursive(obj) {
+                            if standalone_button_hit_recursive(obj) {
                                 consumed_button = true;
                             }
-                            if let Some(se_no) = mark_standalone_button_pushed_from_hit_recursive(
-                                object_idx, obj, &syscom, conditions, None,
-                            ) {
+                            if let Some(se_no) =
+                                mark_standalone_button_pushed_from_hit_recursive(object_idx, obj)
+                            {
                                 template_sounds.push(se_no);
                             }
                         }
@@ -3538,18 +3351,11 @@ impl CommandContext {
         }
 
         let consumed = consumed_button || !template_sounds.is_empty() || !direct_sounds.is_empty();
-        if consumed && matches!(b, input::VmMouseButton::Left) {
-            // C_tnm_btn_mng::hit_test_proc owns the active button until the
-            // matching release. This capture exists even when button_event()
-            // rejects DISABLE, so both DECIDE edges must remain out of script.
-            self.button_decide_capture = true;
-            let _ = self.input.use_vk_down_stock(0x01);
-        }
         for se_no in template_sounds {
             self.play_button_template_se(se_no, ButtonSeEvent::Push);
         }
         for se_no in direct_sounds {
-            self.play_button_se_no(se_no);
+            self.play_se_from_table(se_no);
         }
         consumed
     }
@@ -3558,21 +3364,15 @@ impl CommandContext {
         if !matches!(b, input::VmMouseButton::Left) {
             return false;
         }
-        let captured_by_button_manager = std::mem::take(&mut self.button_decide_capture);
 
         self.update_object_button_hover();
-        if self.handle_mwnd_message_button_mouse_up() {
+        if !self.system_command_menu_owns_input() && self.handle_mwnd_message_button_mouse_up() {
             return true;
         }
 
         let Some(form_id) = self.active_button_stage_form_id() else {
-            if captured_by_button_manager {
-                let _ = self.input.use_vk_up_stock(0x01);
-            }
-            return captured_by_button_manager;
+            return false;
         };
-        let conditions = self.menu_conditions();
-        let syscom = self.globals.syscom.clone();
         let mut pending_button_actions = Vec::new();
         let mut sounds = Vec::new();
         let mut consumed_button = false;
@@ -3582,12 +3382,21 @@ impl CommandContext {
                 return false;
             };
 
+            let embedded_by_stage: HashMap<i64, HashSet<usize>> = st
+                .embedded_object_slots
+                .iter()
+                .fold(HashMap::new(), |mut acc, (key, &slot)| {
+                    if let Some((stage, _)) = key.split_once(':') {
+                        if let Ok(stage_idx) = stage.parse::<i64>() {
+                            acc.entry(stage_idx)
+                                .or_insert_with(HashSet::new)
+                                .insert(slot);
+                        }
+                    }
+                    acc
+                });
             let slot_use_by_stage = st.object_slot_use.clone();
-            let (object_lists, group_lists, embedded_by_stage) = (
-                &mut st.object_lists,
-                &mut st.group_lists,
-                &st.embedded_object_slots_by_stage,
-            );
+            let (object_lists, group_lists) = (&mut st.object_lists, &mut st.group_lists);
 
             let mut group_stage_ids: Vec<i64> = group_lists.keys().copied().collect();
             group_stage_ids.sort_unstable();
@@ -3608,24 +3417,12 @@ impl CommandContext {
                             })
                         })
                         .unwrap_or(false);
-                    let released_on_same_button = pushed >= 0
-                        && pushed_slot.is_some()
+                    let released_on_same_button = pushed_slot.is_some()
                         && (g.hit_runtime_slot == pushed_slot || release_keeps_push);
                     if released_on_same_button {
                         let was_waiting = g.wait_flag;
                         let action_slot = pushed_slot.unwrap();
-                        let event_enabled = object_lists
-                            .get(&stage_idx)
-                            .map(|objs| {
-                                button_event_enabled_in_list_by_runtime_slot(
-                                    objs,
-                                    action_slot,
-                                    &syscom,
-                                    conditions,
-                                )
-                            })
-                            .unwrap_or(false);
-                        if event_enabled && g.decide(pushed) {
+                        if g.decide(pushed) {
                             if sg_debug_enabled() {
                                 eprintln!(
                                     "[SG_DEBUG][GROUP] decide form={} stage={} group={} button={} slot={} wait={}",
@@ -3641,7 +3438,7 @@ impl CommandContext {
                                 for (obj_idx, obj) in objs.iter().enumerate() {
                                     if embedded_by_stage
                                         .get(&stage_idx)
-                                        .is_some_and(|slots| slots.contains(&obj_idx))
+                                        .map_or(false, |slots| slots.contains(&obj_idx))
                                         || !slot_use_by_stage
                                             .get(&stage_idx)
                                             .and_then(|flags| flags.get(obj_idx))
@@ -3659,7 +3456,7 @@ impl CommandContext {
                                 }
                             }
                             if was_waiting {
-                                self.stack.push(Value::Int(pushed));
+                                self.wait.deliver_selection_result(&mut self.stack, pushed);
                                 g.wait_flag = false;
                                 if self.globals.focused_stage_group
                                     == Some((form_id, stage_idx, group_idx))
@@ -3684,7 +3481,7 @@ impl CommandContext {
                 for (obj_idx, obj) in objs.iter().enumerate() {
                     if embedded_by_stage
                         .get(stage_idx)
-                        .is_some_and(|slots| slots.contains(&obj_idx))
+                        .map_or(false, |slots| slots.contains(&obj_idx))
                         || !slot_use_by_stage
                             .get(stage_idx)
                             .and_then(|flags| flags.get(obj_idx))
@@ -3700,9 +3497,6 @@ impl CommandContext {
                         obj,
                         &mut pending_button_actions,
                         &mut sounds,
-                        &syscom,
-                        conditions,
-                        None,
                     );
                 }
             }
@@ -3714,7 +3508,7 @@ impl CommandContext {
                 for (obj_idx, obj) in objs.iter_mut().enumerate() {
                     if embedded_by_stage
                         .get(stage_idx)
-                        .is_some_and(|slots| slots.contains(&obj_idx))
+                        .map_or(false, |slots| slots.contains(&obj_idx))
                         || !slot_use_by_stage
                             .get(stage_idx)
                             .and_then(|flags| flags.get(obj_idx))
@@ -3755,13 +3549,8 @@ impl CommandContext {
                         }
                         for (button_idx, obj) in mwnd.button_list.iter().enumerate() {
                             if !object_button_renderable_by_syscom(&syscom, obj)
-                                || button_effective_disabled(
-                                    &syscom,
-                                    obj,
-                                    Some(button_idx),
-                                    conditions,
-                                )
-                                || syscom.mwnd_btn_touch_disable
+                                || button_effective_disabled(&syscom, obj, Some(button_idx))
+                                || mwnd_button_touch_disabled(&syscom, obj)
                             {
                                 continue;
                             }
@@ -3769,15 +3558,12 @@ impl CommandContext {
                                 obj,
                                 &mut pending_button_actions,
                                 &mut sounds,
-                                &syscom,
-                                conditions,
-                                Some(button_idx),
                             );
                         }
                         for obj in &mwnd.face_list {
                             if !object_button_renderable_by_syscom(&syscom, obj)
-                                || button_effective_disabled(&syscom, obj, None, conditions)
-                                || syscom.mwnd_btn_touch_disable
+                                || button_effective_disabled(&syscom, obj, None)
+                                || mwnd_button_touch_disabled(&syscom, obj)
                             {
                                 continue;
                             }
@@ -3785,15 +3571,12 @@ impl CommandContext {
                                 obj,
                                 &mut pending_button_actions,
                                 &mut sounds,
-                                &syscom,
-                                conditions,
-                                None,
                             );
                         }
                         for obj in &mwnd.object_list {
                             if !object_button_renderable_by_syscom(&syscom, obj)
-                                || button_effective_disabled(&syscom, obj, None, conditions)
-                                || syscom.mwnd_btn_touch_disable
+                                || button_effective_disabled(&syscom, obj, None)
+                                || mwnd_button_touch_disabled(&syscom, obj)
                             {
                                 continue;
                             }
@@ -3801,9 +3584,6 @@ impl CommandContext {
                                 obj,
                                 &mut pending_button_actions,
                                 &mut sounds,
-                                &syscom,
-                                conditions,
-                                None,
                             );
                         }
                     }
@@ -3827,16 +3607,7 @@ impl CommandContext {
             }
         }
 
-        let consumed = captured_by_button_manager
-            || consumed_button
-            || !pending_button_actions.is_empty()
-            || !sounds.is_empty();
-        if consumed {
-            // The native button manager consumes DECIDE-UP before
-            // C_elm_object::button_event() checks DISABLE.  Without this, a
-            // toolbar click can leak into SCRIPT.SET_SKIP_TRIGGER/message wait.
-            let _ = self.input.use_vk_up_stock(0x01);
-        }
+        let consumed = consumed_button || !pending_button_actions.is_empty() || !sounds.is_empty();
         self.globals
             .pending_button_actions
             .extend(pending_button_actions);
@@ -3862,6 +3633,33 @@ impl CommandContext {
         input::vmkey_to_vk_code(k)
             .map(|vk| self.globals.script.key_disable.contains(&vk))
             .unwrap_or(false)
+    }
+
+    /// Match eng_frame.cpp's consumable DECIDE handling: a left click or
+    /// Enter stops persistent read-skip before it can also advance the current
+    /// message. Object buttons still receive the same input, so SAVE opens
+    /// normally while also leaving skip mode. System-menu EXCALL buttons are
+    /// separate controls; clicking Back there must preserve the mode selected
+    /// by the menu itself.
+    fn stop_read_skip_on_decide(&mut self) -> bool {
+        self.globals.cant_auto_skip_before_click = false;
+        if !self.globals.syscom.read_skip.onoff
+            || self.globals.script.not_stop_skip_by_click
+            || self.excall_state.ex_call_flag
+        {
+            return false;
+        }
+        self.globals.syscom.read_skip.onoff = false;
+        self.globals.cant_auto_skip_before_click = true;
+        true
+    }
+
+    fn handle_configured_shortcut(&mut self, vk: u8, condition: i64) -> bool {
+        self.queue_input_scene(Some((vk, condition)))
+    }
+
+    fn handle_configured_flick(&mut self) -> bool {
+        self.queue_input_scene(None)
     }
 
     pub fn on_key_down(&mut self, k: input::VmKey) {
@@ -3903,6 +3701,11 @@ impl CommandContext {
             }
         }
 
+        if matches!(k, input::VmKey::Control | input::VmKey::Escape) {
+            self.globals.cant_auto_skip_before_click = false;
+        }
+        let stopped_read_skip = matches!(k, input::VmKey::Enter) && self.stop_read_skip_on_decide();
+
         if self.globals.syscom.hide_mwnd.onoff
             && matches!(
                 k,
@@ -3914,83 +3717,112 @@ impl CommandContext {
             }
             return false;
         }
-        if self.selbtn_input_enabled() && self.handle_selbtn_key(k) {
-            return false;
-        }
         if self.is_vm_key_disabled(k) {
             return false;
         }
         if allow_stage_button_nav
             && !editbox_active
-            && !self.has_active_mwnd_selection()
+            && !self.selbtn_owns_input()
+            && !self.mwnd_selection_owns_input()
             && self.handle_stage_button_navigation(k)
         {
             return true;
         }
+        let vk = input::vmkey_to_vk_code(k);
+        let was_pressed = vk.is_some_and(|vk| self.input.vk_is_down(vk));
         if !input_recorded {
             self.input.on_key_down(k);
         }
-        match k {
-            input::VmKey::Enter | input::VmKey::Space => {
-                if let Some(vk) = input::vmkey_to_vk_code(k) {
-                    let _ = self.stop_read_skip_by_decide_down(vk);
-                }
-            }
-            input::VmKey::Escape | input::VmKey::Control => self.register_skip_user_action(),
-            _ => {}
+        if !was_pressed && vk.is_some_and(|vk| self.handle_configured_shortcut(vk, 0)) {
+            return false;
+        }
+        if matches!(vk, Some(0x1B | b'Z'))
+            && (self.selbtn_owns_input() || self.mwnd_selection_owns_input()
+                || self.can_open_syscom_menu_from_cancel_key())
+        {
+            return false;
+        }
+        if self.handle_selbtn_key(k) {
+            return false;
         }
         if Self::is_modifier_key(k) {
             return false;
         }
 
-        let handled_mwnd_selection = self.handle_mwnd_selection_key(k);
+        if self.mwnd_selection_owns_input() {
+            self.handle_mwnd_selection_key(k);
+            return false;
+        }
 
         // Stage group selection runtime: map Enter/Escape to a decision.
-        if !handled_mwnd_selection
-            && let Some((form_id, stage_idx, group_idx)) = self.globals.focused_stage_group
-            && let Some(st) = self.globals.stage_forms.get_mut(&form_id)
-            && let Some(list) = st.group_lists.get_mut(&stage_idx)
-            && let Some(g) = list.get_mut(group_idx)
-        {
-            match k {
-                input::VmKey::Enter => {
-                    let button_no = if g.hit_button_no >= 0 {
-                        g.hit_button_no
-                    } else {
-                        0
-                    };
-                    let was_waiting = g.wait_flag;
-                    if g.decide(button_no) {
-                        if sg_debug_enabled() {
-                            eprintln!(
-                                "[SG_DEBUG][GROUP] key_decide form={} stage={} group={} button={} wait={}",
-                                form_id, stage_idx, group_idx, button_no, was_waiting
-                            );
+        if let Some((form_id, stage_idx, group_idx)) = self.globals.focused_stage_group {
+            if let Some(st) = self.globals.stage_forms.get_mut(&form_id) {
+                if let Some(list) = st.group_lists.get_mut(&stage_idx) {
+                    if let Some(g) = list.get_mut(group_idx) {
+                        match k {
+                            input::VmKey::Enter => {
+                                let button_no = if g.hit_button_no >= 0 {
+                                    g.hit_button_no
+                                } else {
+                                    0
+                                };
+                                let was_waiting = g.wait_flag;
+                                if g.decide(button_no) {
+                                    if sg_debug_enabled() {
+                                        eprintln!(
+                                            "[SG_DEBUG][GROUP] key_decide form={} stage={} group={} button={} wait={}",
+                                            form_id,
+                                            stage_idx,
+                                            group_idx,
+                                            button_no,
+                                            was_waiting
+                                        );
+                                    }
+                                    if was_waiting {
+                                        self.wait.deliver_selection_result(
+                                            &mut self.stack,
+                                            button_no,
+                                        );
+                                    }
+                                    g.wait_flag = false;
+                                    self.globals.focused_stage_group = None;
+                                }
+                            }
+                            input::VmKey::Escape => {
+                                let was_waiting = g.wait_flag;
+                                if g.cancel().is_some() {
+                                    if sg_debug_enabled() {
+                                        eprintln!(
+                                            "[SG_DEBUG][GROUP] key_cancel form={} stage={} group={} wait={} result_button={}",
+                                            form_id,
+                                            stage_idx,
+                                            group_idx,
+                                            was_waiting,
+                                            g.result_button_no
+                                        );
+                                    }
+                                    if was_waiting {
+                                        self.wait.deliver_selection_result(
+                                            &mut self.stack,
+                                            globals::TNM_GROUP_CANCELED,
+                                        );
+                                    }
+                                    g.wait_flag = false;
+                                    self.globals.focused_stage_group = None;
+                                }
+                            }
+                            _ => {}
                         }
-                        if was_waiting {
-                            self.stack.push(Value::Int(button_no));
-                        }
-                        g.wait_flag = false;
-                        self.globals.focused_stage_group = None;
                     }
                 }
-                input::VmKey::Escape => {
-                    let was_waiting = g.wait_flag;
-                    if g.cancel().is_some() {
-                        if sg_debug_enabled() {
-                            eprintln!(
-                                "[SG_DEBUG][GROUP] key_cancel form={} stage={} group={} wait={} result_button={}",
-                                form_id, stage_idx, group_idx, was_waiting, g.result_button_no
-                            );
-                        }
-                        if was_waiting {
-                            self.stack.push(Value::Int(globals::TNM_GROUP_CANCELED));
-                        }
-                        g.wait_flag = false;
-                        self.globals.focused_stage_group = None;
-                    }
-                }
-                _ => {}
+            }
+        }
+
+        if !stopped_read_skip {
+            if self.script_skip_armed() && matches!(vk, Some(0x0D | 0x20 | b'X')) {
+                self.pending_trigger_key = vk;
+            } else {
+                self.advance_message_by_input();
             }
         }
         false
@@ -4005,14 +3837,20 @@ impl CommandContext {
             return;
         }
         self.input.on_key_up(k);
-        if self.globals.syscom.msg_back_open
-            && let Some(vk @ (0x0d | 0x58)) = input::vmkey_to_vk_code(k)
-        {
-            if self.input.use_vk_down_up_stock(vk) && self.globals.system.messagebox_modal.is_none()
+        let vk = input::vmkey_to_vk_code(k);
+        if self.msg_back_input_active() {
+            if let Some(code @ (0x0d | 0x58)) = vk
+                && self.input.vk_down_up_stock(code)
+                && self.globals.system.messagebox_modal.is_none()
             {
+                self.input.consume_vk_stocks(code);
                 self.msg_back_click_event();
             }
             return;
+        }
+        let trigger_release = vk.is_some() && self.pending_trigger_key == vk;
+        if trigger_release {
+            self.pending_trigger_key = None;
         }
         if self.editbox_accepts_keyboard_input()
             && !matches!(k, input::VmKey::F(_) | input::VmKey::Other(_))
@@ -4028,28 +3866,23 @@ impl CommandContext {
             self.globals.syscom.hide_mwnd.onoff = false;
             return;
         }
-        if let Some(vk) = input::vmkey_to_vk_code(k) {
-            match k {
-                input::VmKey::Enter | input::VmKey::Space => {
-                    // eng_frame.cpp checks the script trigger's DECIDE-UP stock
-                    // independently from DOWN_UP once the message is fully
-                    // revealed.  The helper itself requires DOWN_UP only for
-                    // the still-revealing path.
-                    if self.process_script_skip_trigger_decide(vk) {
-                        return;
-                    }
-                    if self.input.vk_down_up_stock(vk) {
-                        if self.notify_movie_wait_down_up(1) {
-                            return;
-                        }
-                        if !self.advance_message_wait(true) {
-                            // TNM_PROC_TYPE_KEY_WAIT consumes DECIDE down-up.
-                            self.notify_wait_key();
-                        }
-                    }
+        if let Some(vk) = vk {
+            if !self.input.vk_down_up_stock(vk) || self.handle_configured_shortcut(vk, 1) {
+                return;
+            }
+            if trigger_release {
+                self.on_message_decide();
+                return;
+            }
+            match vk {
+                0x0D | 0x20 | b'X' => {
+                    self.notify_movie_wait_down_up(1);
                 }
-                input::VmKey::Escape if self.input.vk_down_up_stock(vk) => {
-                    let _ = self.notify_movie_wait_down_up(-1);
+                0x1B | b'Z' if !self.handle_choice_cancel()
+                    && !self.notify_movie_wait_down_up(-1)
+                    && self.open_syscom_menu_from_cancel_key() =>
+                {
+                    self.input.consume_vk_stocks(vk);
                 }
                 _ => {}
             }
@@ -4157,46 +3990,46 @@ impl CommandContext {
         ))
     }
 
-    fn dialogue_owns_wheel(&self) -> bool {
-        !self.excall_state.ex_call_flag
-            && !self.globals.syscom.menu_open
-            && self.globals.system.messagebox_modal.is_none()
-            && !self.wait.button_selection_waiting()
-            && (self.wait.message_key_waiting() || self.wait.message_reveal_waiting())
+    pub fn koe_jitan_rate(&self, explicit: Option<bool>, replay: bool) -> u16 {
+        use forms::codes::syscom_op::*;
+        let cfg = |op, fallback| {
+            self.globals
+                .syscom
+                .config_int
+                .get(&op)
+                .copied()
+                .unwrap_or(fallback)
+        };
+        let enabled = explicit.unwrap_or_else(|| {
+            let op = if replay {
+                GET_JITAN_KOE_REPLAY_ONOFF
+            } else if self.globals.syscom.auto_mode.onoff {
+                GET_JITAN_AUTO_MODE_ONOFF
+            } else {
+                GET_JITAN_NORMAL_ONOFF
+            };
+            cfg(op, 0) != 0
+        });
+        if enabled {
+            cfg(GET_JITAN_SPEED, 100).clamp(100, 400) as u16
+        } else {
+            100
+        }
+    }
+
+    fn can_open_syscom_menu_from_cancel_key(&self) -> bool {
+        !self.globals.syscom.syscom_menu_disable
+            && !self.globals.syscom.msg_back_open
+            && !self.globals.syscom.hide_mwnd.onoff
+            && !self.excall_state.ex_call_flag
+            && !self.globals.mov.playing
     }
 
     fn open_syscom_menu_from_cancel_key(&mut self) -> bool {
         // Original C++ cancel_call_proc(): right-click/Escape/Z is VK_EX_CANCEL.
         // When the local syscom menu is enabled, it clears read-skip and calls
         // tnm_syscom_open(); tnm_syscom_open() enters CANCEL_SCENE when configured.
-        // Display loops poll cancel themselves. Do not open a second menu
-        // over a script-owned screen. A pending choice still allows cancel.
-        if matches!(self.last_proc_kind(), ProcKind::Disp | ProcKind::Frame)
-            && !self.wait.waiting_for_key()
-            && !self.wait.message_reveal_waiting()
-            && !self.globals.selbtn.started
-        {
-            return false;
-        }
-        if self.globals.syscom.syscom_menu_disable {
-            return false;
-        }
-        if self.globals.syscom.msg_back_open || self.globals.syscom.hide_mwnd.onoff {
-            return false;
-        }
-        // Original C++ cancel_call_proc() does not open another cancel/syscom scene
-        // while an EXCALL scene is active.  This is required for syscom scenes such
-        // as CANCEL_SCENE/sys10_qm00: the right-click stock must remain available to
-        // that scene's own script instead of recursively opening CANCEL_SCENE again.
-        if self.excall_state.ex_call_flag {
-            return false;
-        }
-        // Matches C_tnm_eng::cancel_call_proc()'s `m_sound.m_mov.is_playing()`,
-        // i.e. only the global MOV element (Gp_sound->m_mov). MovieManager's
-        // `current` also tracks OBJECT movies and is not cleared when an object
-        // movie ends, so using it here permanently disabled right-click after
-        // any scene that played one.
-        if self.globals.mov.playing {
+        if !self.can_open_syscom_menu_from_cancel_key() {
             return false;
         }
         self.globals.syscom.read_skip.onoff = false;
@@ -4208,8 +4041,9 @@ impl CommandContext {
             leave_msgbk: false,
             save_id: 0,
             save_tid: None,
+            script_result: false,
         });
-        if env_is_set!("SG_PROC_FLOW_TRACE") {
+        if crate::perf_flags::is_set("SG_PROC_FLOW_TRACE") {
             eprintln!(
                 "[SG_PROC_FLOW] open_syscom_menu_from_cancel_key scene={:?} line={} pending_proc={:?}",
                 self.current_scene_name, self.current_line_no, self.globals.syscom.pending_proc
@@ -4219,13 +4053,22 @@ impl CommandContext {
     }
 
     pub fn on_mouse_move(&mut self, x: i32, y: i32) {
+        if self.ui.message_waiting() && (x, y) != (self.input.mouse_x, self.input.mouse_y) {
+            self.ui.mwnd.msg.wait_started_at = Some(crate::platform_time::Instant::now());
+        }
         self.stage_button_focus = None;
         self.input.on_mouse_move(x, y);
+        // Frame-action callbacks are evaluated even while the script is blocked
+        // on a message/time wait.  In that state the VM does not necessarily run
+        // the script pump that normally refreshes `script_input`, so callbacks
+        // such as the message-window button reveal check would keep seeing the
+        // previous pointer position.  Keep the script-visible coordinates in
+        // step with the live pointer; edge/button stocks remain frame-owned.
+        self.script_input.on_mouse_move(x, y);
         if self.update_editbox_drag_selection() {
             return;
         }
-        let selbtn_enabled = self.selbtn_input_enabled();
-        if selbtn_enabled && let Some(idx) = self.selbtn_hit_index(x, y) {
+        if let Some(idx) = self.selbtn_hit_index(x, y) {
             if let Some(pressed) = self.globals.selbtn.pressed_index {
                 let inside = pressed == idx;
                 if self.globals.selbtn.pressed_inside != inside {
@@ -4239,20 +4082,32 @@ impl CommandContext {
             }
             return;
         }
-        if selbtn_enabled
-            && self.globals.selbtn.pressed_index.is_some()
-            && self.globals.selbtn.pressed_inside
-        {
+        if self.globals.selbtn.pressed_index.is_some() && self.globals.selbtn.pressed_inside {
             self.globals.selbtn.pressed_inside = false;
             self.sync_selbtn_item_selection();
         }
-        if self.handle_msg_back_mouse_move() || self.hover_mwnd_choice() {
+        if self.handle_msg_back_mouse_move() {
+            return;
+        }
+        if self.mwnd_selection_owns_input() {
+            if let Some(index) = self.mwnd_selection_hit() {
+                let changed = self.focused_mwnd_selection_mut().is_some_and(|selection| {
+                    std::mem::replace(&mut selection.cursor, index) != index
+                });
+                if changed {
+                    self.play_se_from_table(0);
+                }
+            }
             return;
         }
         self.update_object_button_hover();
     }
 
     pub fn on_mouse_down(&mut self, b: input::VmMouseButton) {
+        let left = matches!(b, input::VmMouseButton::Left);
+        if left {
+            self.pending_mouse_advance = false;
+        }
         self.stage_button_focus = None;
         if sg_input_trace_enabled() {
             eprintln!(
@@ -4263,36 +4118,80 @@ impl CommandContext {
         if self.handle_system_messagebox_click(b) {
             return;
         }
-        if self.globals.syscom.msg_back_open {
+        if self.msg_back_input_active() {
             self.input.on_mouse_down(b);
             self.handle_msg_back_mouse_down(b);
             return;
         }
         self.cancel_pending_editbox_composition();
+        if matches!(b, input::VmMouseButton::Right) {
+            self.globals.cant_auto_skip_before_click = false;
+        }
+        let stopped_read_skip =
+            matches!(b, input::VmMouseButton::Left) && self.stop_read_skip_on_decide();
         if self.begin_editbox_mouse_down(b) {
             self.input.on_mouse_down(b);
             return;
         }
-        if self.selbtn_input_enabled() && self.handle_selbtn_mouse_down(b) {
+        if left && self.mwnd_selection_owns_input() && self.handle_mwnd_message_button_mouse_down() {
+            self.input.on_mouse_down(b);
             return;
         }
-        let handled_mwnd_selection = self.handle_mwnd_selection_click(b);
+        if self.handle_selbtn_mouse_down(b) {
+            if crate::perf_flags::is_set("SG_CLICK_TRACE") {
+                eprintln!("[SG_CLICK_TRACE] selbtn consumed");
+            }
+            return;
+        }
         self.input.on_mouse_down(b);
-        let handled_button = if !handled_mwnd_selection {
-            self.handle_object_button_mouse_down(b)
-        } else {
-            false
-        };
+        if self.mwnd_selection_owns_input() {
+            if matches!(b, input::VmMouseButton::Left) {
+                let hit = self.mwnd_selection_hit();
+                if let Some(selection) = self.focused_mwnd_selection_mut() {
+                    selection.pressed = hit;
+                }
+            }
+            return;
+        }
+        let handled_button = self.handle_object_button_mouse_down(b);
         if matches!(b, input::VmMouseButton::Right) && handled_button {
             self.suppress_next_right_syscom_open = true;
         }
-        if !handled_button && !handled_mwnd_selection {
-            match b {
-                input::VmMouseButton::Left => {
-                    let _ = self.stop_read_skip_by_decide_down(0x01);
-                }
-                input::VmMouseButton::Right => self.register_skip_user_action(),
-                _ => {}
+        if crate::perf_flags::is_set("SG_CLICK_TRACE") {
+            let waiting = self.ui.mwnd.msg.waiting;
+            let revealed = self.ui.message_wait_text_fully_revealed();
+            eprintln!(
+                "[SG_CLICK_TRACE] selbtn=false mwnd_sel=false obj_btn={handled_button} msg_waiting={waiting} revealed={revealed}",
+            );
+        }
+        // GROUP.SEL owns a dedicated object-selection process in the original
+        // engine. Its wait may only finish when the group delivers a button
+        // result (or an explicit cancel), not from the generic key-wait path.
+        // Otherwise a click outside every choice clears `waiting_for_key`
+        // without pushing a result and the script observes its default value.
+        let waiting_for_object_selection = self
+            .globals
+            .focused_stage_group
+            .and_then(|(form_id, stage_idx, group_idx)| {
+                self.globals
+                    .stage_forms
+                    .get(&form_id)?
+                    .group_lists
+                    .get(&stage_idx)?
+                    .get(group_idx)
+            })
+            .is_some_and(|group| group.is_doing() && group.wait_flag);
+        if !handled_button && !stopped_read_skip && !waiting_for_object_selection {
+            let can_flick = left
+                && self.can_open_syscom_menu_from_cancel_key()
+                && self.tables.gameexe.as_ref()
+                    .and_then(|config| config.get_usize("FLICK_SCENE.CNT"))
+                    .unwrap_or(0) > 0;
+            if can_flick || (left && self.script_skip_armed()) {
+                // Both flick gestures and the script trigger use release.
+                self.pending_mouse_advance = true;
+            } else {
+                self.advance_message_by_input();
             }
         }
     }
@@ -4381,61 +4280,84 @@ impl CommandContext {
             );
         }
         self.input.on_mouse_up(b);
+        let left = matches!(b, input::VmMouseButton::Left);
+        let advance_on_release = left && std::mem::take(&mut self.pending_mouse_advance);
         if self.finish_editbox_mouse_up(b) {
+            return;
+        }
+        if matches!(b, input::VmMouseButton::Right)
+            && std::mem::take(&mut self.suppress_next_right_syscom_open)
+        {
+            self.input.consume_vk_stocks(0x02);
+            return;
+        }
+        if left && self.handle_configured_flick() {
             return;
         }
         if self.handle_msg_back_mouse_up(b) {
             return;
         }
-        if self.selbtn_input_enabled() && self.handle_selbtn_mouse_up(b) {
+        if left && self.mwnd_selection_owns_input() && self.handle_mwnd_message_button_mouse_up() {
             return;
         }
-        if self.release_mwnd_choice(b) {
+        if self.handle_selbtn_mouse_up(b) {
             return;
         }
-        let left_down_up =
-            matches!(b, input::VmMouseButton::Left) && self.input.vk_down_up_stock(0x01);
-        let right_down_up =
-            matches!(b, input::VmMouseButton::Right) && self.input.vk_down_up_stock(0x02);
-        let movie_skipped = if left_down_up {
-            self.notify_movie_wait_down_up(1)
-        } else if right_down_up {
-            self.notify_movie_wait_down_up(-1)
-        } else {
-            false
+        if self.mwnd_selection_owns_input() {
+            if matches!(b, input::VmMouseButton::Right) && self.input.vk_down_up_stock(0x02) {
+                self.handle_choice_cancel();
+            } else if matches!(b, input::VmMouseButton::Left) {
+                let hit = self.mwnd_selection_hit();
+                let pressed = self.focused_mwnd_selection_mut().and_then(|sel| sel.pressed.take());
+                if let Some(index) = pressed.filter(|index| Some(*index) == hit) {
+                    self.complete_mwnd_selection(Some(index));
+                }
+            }
+            return;
+        }
+        // The trigger takes DECIDE before a running TIMEWAIT_KEY can claim
+        // the same release as a manual cancel and return 1 to the script.
+        if advance_on_release && self.script_skip_armed() && self.input.vk_down_up_stock(0x01) {
+            self.on_message_decide();
+            return;
+        }
+        let movie_skipped = match b {
+            input::VmMouseButton::Left if self.input.vk_down_up_stock(0x01) => {
+                self.notify_movie_wait_down_up(1)
+            }
+            input::VmMouseButton::Right if self.input.vk_down_up_stock(0x02) => {
+                self.notify_movie_wait_down_up(-1)
+            }
+            _ => false,
         };
         if movie_skipped {
             return;
         }
-        if right_down_up {
-            if std::mem::take(&mut self.suppress_next_right_syscom_open) {
-                return;
-            }
+        if matches!(b, input::VmMouseButton::Right) && self.input.vk_down_up_stock(0x02) {
             if self.open_syscom_menu_from_cancel_key() {
                 return;
             }
         }
         let handled_button = self.handle_object_button_mouse_up(b);
-        if handled_button {
-            return;
+        if advance_on_release && !handled_button && self.input.vk_down_up_stock(0x01) {
+            self.on_message_decide();
         }
-        if matches!(b, input::VmMouseButton::Left) && self.process_script_skip_trigger_decide(0x01)
-        {
-            return;
-        }
-        if left_down_up && !self.advance_message_wait(true) {
-            self.notify_wait_key();
-        }
+        // Generic/message key waits otherwise advance on mouse-down.
+        // Do not consume the same physical click again on mouse-up: the
+        // original engine uses consumable DOWN_UP stock
+        // (tnm_input_use_key_down_up), so one click cannot both reveal the
+        // current message and dismiss the following MESSAGE_KEY_WAIT.
+        // Down-up-specific waits (TIMEWAIT_KEY/MOV/OBJECT movie etc.) were
+        // handled above by notify_movie_wait_down_up().
     }
 
     pub fn on_mouse_wheel(&mut self, delta_y: i32) {
         let before = self.input.wheel_notches();
         self.input.on_mouse_wheel(delta_y);
-        // Preserve partial trackpad movement until a full wheel step arrives.
-        if self.input.wheel_notches() == before {
+        if self.input.wheel_notches() == before && !self.script_skip_armed() {
             return;
         }
-        if self.globals.syscom.msg_back_open {
+        if self.msg_back_input_active() {
             if delta_y > 0 {
                 self.msg_back_target_up();
             } else if delta_y < 0 {
@@ -4443,9 +4365,11 @@ impl CommandContext {
             }
             return;
         }
-        // Menu scripts consume wheel notches themselves. Do not also open
-        // dialogue history or advance the suspended message behind them.
-        if !self.dialogue_owns_wheel() {
+        if !self.script_skip_armed()
+            && (self.excall_state.ex_call_flag || self.globals.syscom.menu_open
+                || self.globals.system.messagebox_modal.is_some()
+                || !self.ui.message_waiting() && !self.wait.message_reveal_waiting())
+        {
             return;
         }
         if delta_y > 0 && self.msg_back_is_enable() {
@@ -4453,10 +4377,9 @@ impl CommandContext {
             return;
         }
         if delta_y < 0 && self.should_wheel_advance_message() {
-            if self.process_script_skip_trigger_wheel_down() {
-                return;
-            }
-            let _ = self.advance_message_wait(true);
+            self.on_message_decide();
+        } else if !self.ui.message_waiting() && !self.script_skip_armed() {
+            self.notify_wait_key();
         }
     }
 
@@ -4486,11 +4409,13 @@ impl CommandContext {
                 sprite_id,
                 ..
             } = backend
-                && let Some(layer) = self.layers.layer_mut(layer_id)
-                && let Some(sprite) = layer.sprite_mut(sprite_id)
             {
-                sprite.visible = false;
-                sprite.image_id = None;
+                if let Some(layer) = self.layers.layer_mut(layer_id) {
+                    if let Some(sprite) = layer.sprite_mut(sprite_id) {
+                        sprite.visible = false;
+                        sprite.image_id = None;
+                    }
+                }
             }
         }
     }
@@ -4585,7 +4510,9 @@ impl CommandContext {
                     | input::VmKey::Control
                     | input::VmKey::Meta
                     | input::VmKey::Alt => false,
-                    input::VmKey::F(_) | input::VmKey::Other(_) => false,
+                    input::VmKey::F(_) | input::VmKey::VirtualKey(_) | input::VmKey::Other(_) => {
+                        false
+                    }
                 }
             }
         };
@@ -4602,139 +4529,32 @@ impl CommandContext {
         consumed
     }
 
-    pub fn begin_input_frame(&mut self) {
-        // eng_frame.cpp clears this one-frame consumable at frame start.
-        self.msg_wait_skip_by_click = false;
-    }
-
-    /// Mark the start of one C++-style `frame_main_proc` script pass.
-    pub fn begin_frame_main_proc_pass(&mut self) {
-        self.frame_main_proc_started_at = Some(crate::platform_time::Instant::now());
-    }
-
-    fn update_skip_frame_rate_sample(&mut self, real_delta_ms: i32) {
-        // eng_frame.cpp keeps ten 100-ms samples. `frame_cnt` counts rendered
-        // frames since the current bucket began and, if several buckets elapsed,
-        // divides by that number before inserting the sample.
-        self.frame_rate_bucket_elapsed_ms = self
-            .frame_rate_bucket_elapsed_ms
-            .saturating_add(real_delta_ms.max(0) as u64);
-        let periods = self.frame_rate_bucket_elapsed_ms / 100;
-        if let Some(sample) = (self.frame_rate_bucket_frame_cnt as u64).checked_div(periods) {
-            let sample = sample.min(i32::MAX as u64) as i32;
-            self.frame_rate_100msec[self.frame_rate_100msec_index] = sample;
-            self.frame_rate_100msec_index = (self.frame_rate_100msec_index + 1) % 10;
-            self.frame_rate_100msec_total = self.frame_rate_100msec.iter().copied().sum();
-            self.frame_rate_bucket_elapsed_ms -= periods * 100;
-            self.frame_rate_bucket_frame_cnt = 0;
-        }
-        self.frame_rate_bucket_frame_cnt = self.frame_rate_bucket_frame_cnt.saturating_add(1);
-    }
-
-    fn should_draw_after_message_key_wait_advance(&mut self) -> bool {
-        // flow_proc.cpp::tnm_message_key_wait_proc(): without vsync waiting the
-        // engine always leaves frame_main_proc for drawing after a message.
-        // With vsync enabled it adaptively allows a small number of messages to
-        // be skipped between draws, targeting roughly 30 fps and never more than
-        // 30 message waits per draw (max == 3000, scaled by 100).
-        if self.globals.script.wait_display_vsync_off_flag {
-            return true;
-        }
-
-        self.disp_because_msg_wait_cnt = self.disp_because_msg_wait_cnt.saturating_add(1);
-
-        let pump_over_100ms = self
-            .frame_main_proc_started_at
-            .as_ref()
-            .map(|start| {
-                crate::platform_time::Instant::now()
-                    .saturating_duration_since(*start)
-                    .as_millis()
-                    > 100
-            })
-            .unwrap_or(false);
-        if pump_over_100ms {
-            self.disp_because_msg_wait_cnt = 0;
-            self.disp_because_msg_wait_cnt_max = 0;
-            return true;
-        }
-
-        if self.disp_because_msg_wait_cnt >= self.disp_because_msg_wait_cnt_max / 100 {
-            self.disp_because_msg_wait_cnt = 0;
-            if self.frame_rate_100msec_total < 30 {
-                self.disp_because_msg_wait_cnt_max = self
-                    .disp_because_msg_wait_cnt_max
-                    .saturating_sub((30 - self.frame_rate_100msec_total) * 10)
-                    .max(0);
-            } else {
-                self.disp_because_msg_wait_cnt_max = self
-                    .disp_because_msg_wait_cnt_max
-                    .saturating_add(self.frame_rate_100msec_total - 29)
-                    .min(3000);
-            }
-            return true;
-        }
-
-        false
-    }
-
     pub fn wait_poll(&mut self) -> bool {
         self.poll_native_messagebox_result();
-
-        // flow_proc.cpp::tnm_message_wait_proc(): click/message-skip first
-        // forces every pending glyph visible, then MESSAGE_WAIT can pop.
-        let skipping_msg_before_reveal = self.runtime_is_skipping_msg();
-        if self.wait.message_reveal_waiting()
-            && (self.msg_wait_skip_by_click || skipping_msg_before_reveal)
-            && !self.ui.message_wait_text_fully_revealed()
+        if self.wait.until.is_some()
+            && !self.wait.is_native_predicate()
+            && self.runtime_is_skipping()
         {
-            self.ui.reveal_message_now();
+            self.wait.finish_time_wait();
         }
-
         // TNM_PROC_TYPE_MESSAGE_WAIT is not a key wait: it completes as soon
-        // as C_elm_mwnd has revealed the full typewriter message. PP/R/PAGE
-        // then expose the MESSAGE_KEY_WAIT that was pushed below it.
+        // as C_elm_mwnd has revealed the full typewriter message.
         if self.wait.message_reveal_waiting() && self.ui.message_wait_text_fully_revealed() {
-            let promoted_to_key_wait = self.wait.finish_message_reveal();
-            if promoted_to_key_wait {
-                // tnm_message_key_wait_proc clears the local trigger every pass.
-                self.globals.script.skip_trigger = false;
-            } else {
+            self.wait.finish_message_reveal();
+            // PP/R/PAGE may still have MESSAGE_KEY_WAIT active; in that case
+            // keep UiRuntime::waiting alive so input/auto-mode can advance it.
+            if !self.wait.waiting_for_key() {
                 self.ui.finish_message_reveal_wait();
             }
         }
-
-        // A sustained Ctrl/read/script-trigger skip immediately releases
-        // MESSAGE_KEY_WAIT. `msg_wait_skip_by_click` intentionally does not.
-        if self.wait.message_key_waiting() {
+        // flow_proc.cpp disarms the saved latch on entry to MESSAGE_KEY_WAIT.
+        // A trigger already fired during the effect lasts until clear-ready.
+        if self.globals.script.skip_trigger
+            && self.wait.waiting_for_key()
+            && self.ui.message_waiting()
+            && self.ui.message_wait_text_fully_revealed()
+        {
             self.globals.script.skip_trigger = false;
-            if self.runtime_is_skipping_msg() {
-                let was_waiting = self.wait.message_key_waiting();
-                let _ = self.advance_message_wait(true);
-                let advanced = was_waiting && !self.wait.message_key_waiting();
-                if advanced && self.should_draw_after_message_key_wait_advance() {
-                    // `tnm_message_key_wait_proc()` returns false here. In the
-                    // original frame_main_proc loop that means: stop processing
-                    // procs, draw once, then resume SCRIPT on the next frame.
-                    self.request_disp_proc_boundary();
-                }
-            }
-        }
-
-        let skipping = self.runtime_is_skipping();
-        if !skipping {
-            // eng_frame.cpp resets only the adaptive maximum when fast-forward
-            // is no longer active.
-            self.disp_because_msg_wait_cnt_max = 0;
-        }
-        if skipping && self.wait.mwnd_animation_waiting() {
-            // flow_proc.cpp ends the concrete MWND animation before releasing
-            // OPEN_WAIT/CLOSE_WAIT; do not leave the renderer mid-transition.
-            self.ui.finish_mwnd_animation();
-        }
-        if skipping && self.wait.wipe {
-            // tnm_wipe_wait_proc calls C_tnm_wipe::end() on skip.
-            self.finish_wipe_runtime();
         }
         let (wait, stack, bgm, koe, se, pcm, globals) = (
             &mut self.wait,
@@ -4745,7 +4565,7 @@ impl CommandContext {
             &mut self.pcm,
             &mut self.globals,
         );
-        wait.poll(stack, bgm, koe, se, pcm, globals, &self.ids, skipping)
+        wait.poll(stack, bgm, koe, se, pcm, globals, &self.ids)
     }
 
     pub fn push(&mut self, v: Value) {
@@ -4845,37 +4665,6 @@ impl CommandContext {
         self.wait.wait_system_modal();
     }
 
-    /// `eng_chihaya.cpp::tnm_open_chihaya_bench_dialog()`.  The original call
-    /// does not return to the script until the modal information window closes.
-    pub fn request_chihaya_bench_dialog(&mut self, text: String) {
-        let request_id = self.native_ui.next_messagebox_request_id();
-        let native_pending = self.native_ui_backend.is_some();
-        let buttons = vec![globals::SystemMessageBoxButton {
-            label: "CLOSE".to_string(),
-            value: 0,
-        }];
-        self.globals.system.messagebox_modal_result = None;
-        self.globals.system.messagebox_modal = Some(globals::SystemMessageBoxModalState {
-            request_id,
-            kind: 17, // SYSTEM.MESSAGEBOX_OK; only used by the in-engine fallback.
-            text: text.clone(),
-            debug_only: false,
-            buttons,
-            cursor: 0,
-            native_pending,
-            complete_wait_with_value: false,
-        });
-        self.wait.wait_system_modal();
-
-        if let Some(backend) = self.native_ui_backend.as_ref() {
-            backend.show_chihaya_bench_dialog(native_ui::NativeChihayaBenchDialogRequest {
-                request_id,
-                title: self.game_title(),
-                text,
-            });
-        }
-    }
-
     fn request_system_messagebox_internal(
         &mut self,
         kind: i32,
@@ -4948,11 +4737,25 @@ impl CommandContext {
         self.sync_editbox_runtime();
     }
 
+    pub(crate) fn resume_host_clock(&mut self, delta: crate::platform_time::Duration) {
+        self.frame_clock_last = Some(crate::platform_time::Instant::now());
+        if let Some(until) = &mut self.wait.until {
+            *until += delta;
+        }
+        self.bgm.shift_host_clock(delta);
+        self.koe.shift_host_clock(delta);
+        self.se.shift_host_clock(delta);
+        self.pcm.shift_host_clock(delta);
+    }
+
     pub fn tick_frame(&mut self) {
-        #[cfg(target_os = "vita")]
-        self.movie.evict_idle_streams();
+        self.refresh_syscom_button_availability();
         let now = crate::platform_time::Instant::now();
         let last = self.frame_clock_last.replace(now);
+        // Keep glyph-atlas synthesis on the face the engine currently draws
+        // text with; a no-op while the face is unchanged.
+        self.images
+            .set_glyph_font(self.font_cache.epoch(), self.font_cache.font().cloned());
         let real_delta_ms = match last {
             Some(last) => {
                 let elapsed = now.saturating_duration_since(last);
@@ -4965,6 +4768,8 @@ impl CommandContext {
                 16
             }
         };
+        self.globals.syscom.total_play_time = self.globals.syscom.total_play_time
+            .saturating_add(real_delta_ms as i64);
         // eng_frame.cpp advances game-time and wipe-time at 32x while the
         // engine is in Ctrl/read/script-trigger skip. Real-time audio/fades do
         // not accelerate.
@@ -4974,12 +4779,8 @@ impl CommandContext {
         } else {
             real_delta_ms
         };
-        if let Some((_, wipe)) = &mut self.backlog_wipe {
-            wipe.advance(game_delta_ms);
-            return;
-        }
         self.update_selbtn_animation(game_delta_ms as i64);
-        let trace = env_is_set!("SG_CTX_TICK_TRACE");
+        let trace = crate::perf_flags::is_set("SG_CTX_TICK_TRACE");
         if trace {
             eprintln!(
                 "[SG_CTX_TICK] start game_delta_ms={} real_delta_ms={}",
@@ -4996,6 +4797,7 @@ impl CommandContext {
         if trace {
             eprintln!("[SG_CTX_TICK] after sync_mwnd_window_ui");
         }
+        self.restore_message_wait_after_overlay();
         self.ui.tick(
             &mut self.layers,
             &mut self.images,
@@ -5054,15 +4856,29 @@ impl CommandContext {
         if trace {
             eprintln!("[SG_CTX_TICK] after apply_syscom_skip_flags");
         }
-        if self.ui.mwnd.msg.wait_for_voice {
-            self.ui.update_voice_wait(self.koe.is_playing_any());
+        // Ctrl/read-skip must consume message waits as well as accelerating
+        // gameplay time.  The old port only multiplied `game_delta_ms`, so a
+        // typewriter wait remained blocked forever unless the user clicked.
+        // Match eng_frame.cpp: the first skipped frame reveals the pending
+        // text, and the next one advances the VM wait.
+        if skipping && self.ui.message_waiting() && !self.globals.syscom.hide_mwnd.onoff {
+            if !self.advance_message_wait() {
+                self.notify_wait_key();
+            }
         }
-        if self
-            .ui
-            .auto_advance_due(&self.globals.script, &self.globals.syscom)
-            && !self.advance_message_wait(true)
-        {
-            self.notify_wait_key();
+        if !skipping && self.ui.message_waiting() && self.wait.waiting_for_key() {
+            self.ui.update_voice_wait(self.koe.is_playing_any());
+            // MESSAGE_KEY_WAIT starts counting after reveal and voice playback.
+            // SET_AUTO_MODE_MOJI_CNT is a script override, reset at clear-ready.
+            if !self.ui.message_wait_text_fully_revealed() || self.koe.is_playing_any() {
+                self.ui.mwnd.msg.wait_started_at = Some(now);
+            } else if self.runtime_is_auto_mode()
+                && !self.globals.syscom.hide_mwnd.onoff
+                && self.ui.auto_advance_due(&self.globals.script, &self.globals.syscom)
+                && !self.advance_message_wait()
+            {
+                self.notify_wait_key();
+            }
         }
         // Message-window hide is visibility-only here.  UI.tick applies script hide,
         // SYSCOM hide, and message-back proc state without clearing message contents.
@@ -5094,7 +4910,9 @@ impl CommandContext {
             .globals
             .wipe
             .as_ref()
-            .is_some_and(globals::WipeState::is_done)
+            // GAME_END_WIPE yields a fully black frame before the host
+            // continues with the load, menu return or exit.
+            .is_some_and(|wipe| wipe.is_done() && wipe.game_wipe != Some(globals::GameWipe::Out))
         {
             self.finish_wipe_runtime();
             if trace {
@@ -5110,7 +4928,9 @@ impl CommandContext {
             eprintln!("[SG_CTX_TICK] after sync_weather_objects");
         }
         pcmevent_form::tick_all(self, game_delta_ms, real_delta_ms);
-        let _ = self.bgm.tick(&mut self.audio);
+        if let Err(err) = self.bgm.tick(&mut self.audio) {
+            log::warn!("BGM tick failed: {err:#}");
+        }
         self.pcm.tick();
         self.koe.tick(&mut self.audio);
         syscom_form::update_audio_routing(self, real_delta_ms, false);
@@ -5130,7 +4950,6 @@ impl CommandContext {
         if trace {
             eprintln!("[SG_CTX_TICK] after update_object_button_hover");
         }
-        self.update_skip_frame_rate_sample(real_delta_ms);
     }
 
     fn apply_syscom_skip_flags(&mut self) {
@@ -5169,24 +4988,17 @@ impl CommandContext {
                 if stage_idx == TNM_STAGE_NEXT_I64 && !wipe_active {
                     continue;
                 }
-                let embedded_slots = st.embedded_object_slots_by_stage.get(&stage_idx).cloned();
-                let slot_use = st.object_slot_use.get(&stage_idx).cloned();
+                let embedded_prefix = format!("{stage_idx}:");
+                let embedded_slots: HashSet<usize> = st
+                    .embedded_object_slots
+                    .iter()
+                    .filter_map(|(key, &slot)| key.starts_with(&embedded_prefix).then_some(slot))
+                    .collect();
                 let Some(objs) = st.object_lists.get_mut(&stage_idx) else {
                     continue;
                 };
                 for (obj_idx, obj) in objs.iter_mut().enumerate() {
-                    if embedded_slots
-                        .as_ref()
-                        .is_some_and(|slots| slots.contains(&obj_idx))
-                    {
-                        continue;
-                    }
-                    if !slot_use
-                        .as_ref()
-                        .and_then(|flags| flags.get(obj_idx))
-                        .copied()
-                        .unwrap_or(true)
-                    {
+                    if embedded_slots.contains(&obj_idx) {
                         continue;
                     }
                     apply_object_event_animations_recursive(
@@ -5221,7 +5033,7 @@ impl CommandContext {
                         continue;
                     }
                     let visible_or_animating = mwnd.open
-                        || mwnd_ui_state.is_some_and(|ui| {
+                        || mwnd_ui_state.map_or(false, |ui| {
                             ui.x as i64 == window_x
                                 && ui.y as i64 == window_y
                                 && ui.w as i64 == window_w
@@ -5276,7 +5088,7 @@ impl CommandContext {
             return;
         }
 
-        let mut resolved_masks = HashMap::default();
+        let mut resolved_masks = HashMap::new();
         for (mask_name, _, _) in mask_info.iter().flatten() {
             if resolved_masks.contains_key(mask_name) {
                 continue;
@@ -5344,14 +5156,14 @@ impl CommandContext {
         Some(out)
     }
 
-    fn resolve_mask_image(&mut self, name: &str) -> Option<ImageHandle> {
+    fn resolve_mask_image(&mut self, name: &str) -> Option<ImageId> {
         if name.is_empty() {
             return None;
         }
-        if let Some(path) = resolve_mask_path(&self.project_dir, name)
-            && let Ok(id) = self.images.load_file(&path, 0)
-        {
-            return Some(id);
+        if let Some(path) = resolve_mask_path(&self.project_dir, name) {
+            if let Ok(id) = self.images.load_file(&path, 0) {
+                return Some(id);
+            }
         }
         if let Ok(id) = self.images.load_g00(name, 0) {
             return Some(id);
@@ -5397,7 +5209,7 @@ impl CommandContext {
     }
 
     fn apply_gan_effects(&mut self, sprites: &mut Vec<RenderSprite>) {
-        let mut index: HashMap<(Option<LayerId>, Option<SpriteId>), usize> = HashMap::default();
+        let mut index: HashMap<(Option<LayerId>, Option<SpriteId>), usize> = HashMap::new();
         for (i, s) in sprites.iter().enumerate() {
             index.insert((s.layer_id, s.sprite_id), i);
         }
@@ -5567,30 +5379,15 @@ impl CommandContext {
         match b {
             input::VmMouseButton::Left => {
                 let len = modal.buttons.len().max(1);
-                let max_idx = len - 1;
-                // Address the rows the overlay actually drew. The overlay text is
-                // `body` + a blank line + one line per button + a blank line + the
-                // help line, and the renderer reports how many lines that came to
-                // after wrapping — so the button block is the `len` lines before the
-                // trailing blank/help pair. Guessing the pitch (the older
-                // `40 + (body_lines + 2) * 30` estimate) drifts by rows and made the
-                // fallback config menu select a different entry than the one tapped.
-                let mut idx = None;
-                if let Some((lines, pitch, top)) = self.ui.sys_overlay_metrics() {
-                    if lines >= len + 2 {
-                        let first_button_line = lines - 2 - len;
-                        let y0 = top + first_button_line as f32 * pitch;
-                        idx = Some(
-                            (((self.input.mouse_y as f32 - y0).max(0.0) / pitch) as usize)
-                                .min(max_idx),
-                        );
-                    }
+                // The engine-rendered modal lays buttons out one per line.
+                // Match the hit test to that visual layout instead of the old
+                // horizontal native-message-box approximation.
+                let body_lines = modal.text.lines().count() as i32;
+                let first_button_y = 40 + (body_lines + 2) * 30;
+                let mut idx = ((self.input.mouse_y - first_button_y).max(0) / 30) as usize;
+                if idx >= len {
+                    idx = len - 1;
                 }
-                let idx = idx.unwrap_or_else(|| {
-                    let body_lines = modal.text.lines().count() as i32;
-                    let first_button_y = 40 + (body_lines + 2) * 30;
-                    (((self.input.mouse_y - first_button_y).max(0) / 30) as usize).min(max_idx)
-                });
                 modal.cursor = idx;
                 let value = modal.selected_value();
                 self.finish_system_messagebox(value);
@@ -5691,11 +5488,15 @@ impl CommandContext {
                     .filter(|&i| {
                         st.history
                             .get(i)
-                            .is_some_and(Self::msg_back_entry_has_content)
+                            .map_or(false, Self::msg_back_entry_has_content)
                     })
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub fn has_backlog_save(&self, tid: [u16; 7]) -> bool {
+        tid != [0; 7] && self.backlog_saves.contains_key(&tid)
     }
 
     fn can_open_msg_back(&self) -> bool {
@@ -5703,26 +5504,6 @@ impl CommandContext {
             && self.msg_back_state().is_some_and(|st| st.history_cnt > 0)
     }
 
-    fn msg_back_is_enable(&self) -> bool {
-        self.globals.syscom.msg_back.check_enabled() != 0 && self.can_open_msg_back()
-    }
-
-    /// Resolve `#MSGBK.LOAD_CALL = "<scene>", "<command>"`. The original
-    /// engine enters this user command instead of showing its built-in warning
-    /// whenever the project configures one.
-    pub(crate) fn msg_back_load_call_target(&self) -> Option<(String, String)> {
-        let entry = self.tables.gameexe.as_ref()?.get_entry("MSGBK.LOAD_CALL")?;
-        let scene = entry.item_unquoted(0)?.trim();
-        let command = entry.item_unquoted(1)?.trim();
-        if scene.is_empty() || command.is_empty() {
-            return None;
-        }
-        Some((scene.to_string(), command.to_string()))
-    }
-
-    /// Resolve one message-back control through `#BUTTON.ACTION.<no>.<state>`.
-    /// The original C_elm_object applies HIT/PUSH patterns to the button's G00
-    /// cut, including the action's position/transparency/brightness deltas.
     fn msg_back_button_visual(
         &self,
         key: &str,
@@ -5759,8 +5540,6 @@ impl CommandContext {
         }
     }
 
-    /// The original button manager plays the HIT sound when the active button
-    /// changes, not every frame while the pointer stays on it.
     fn update_msg_back_hover(&mut self, hovered: Option<ui::MsgBackHitAction>) {
         if self.msg_back_hovered == hovered {
             return;
@@ -5771,6 +5550,84 @@ impl CommandContext {
         };
         let template_no = self.gameexe_i64_default(Self::msg_back_control_se_key(action), 0);
         self.play_button_template_se(template_no, ButtonSeEvent::Hit);
+    }
+
+    fn replay_msg_back_koe(&mut self, history_index: usize) {
+        let Some(entry) = self
+            .globals
+            .msgbk_forms
+            .get_mut(&self.ids.form_global_msgbk)
+            .and_then(|state| state.history.get_mut(history_index))
+        else {
+            return;
+        };
+        if entry.koe_no_list.is_empty() {
+            return;
+        }
+        // C_elm_msg_back::button_proc cycles through voices on repeated clicks.
+        let index = usize::try_from(entry.koe_play_no)
+            .ok()
+            .filter(|index| *index < entry.koe_no_list.len())
+            .unwrap_or(0);
+        let koe_no = entry.koe_no_list[index];
+        let chara_no = entry.chr_no_list.get(index).copied().unwrap_or(-1);
+        entry.koe_play_no = index as i64 + 1;
+
+        // Backlog playback is EXKOE in the original engine: route the selected
+        // character's volume without changing the ongoing message's voice.
+        forms::global::remember_global_koe(self, koe_no, chara_no, true);
+        let jitan_rate = self.koe_jitan_rate(None, true);
+        if let Err(err) = self.koe.play_koe_no_with_rate(
+            &mut self.audio,
+            koe_no,
+            &self.globals.append_dir,
+            jitan_rate,
+        ) {
+            log::error!("MSGBK voice replay failed koe_no={koe_no} chara_no={chara_no}: {err:#}");
+        }
+    }
+
+    fn msg_back_click_event(&mut self) {
+        let Ok(index) = usize::try_from(self.globals.syscom.msg_back_mouse_target_no) else {
+            return;
+        };
+        match self.gameexe_i64_default("MSGBK.MSG_CLICK_ACTION", 1) {
+            1 => self.replay_msg_back_koe(index),
+            2 => self.msg_back_load_call(index),
+            _ => {}
+        }
+    }
+
+    fn mwnd_animation_time(&self, duration: i64) -> i64 {
+        use forms::codes::syscom_op::GET_NO_MWND_ANIME_ONOFF;
+        let script = &self.globals.script;
+        let disabled = self
+            .globals
+            .syscom
+            .config_int
+            .get(&GET_NO_MWND_ANIME_ONOFF)
+            .copied()
+            .unwrap_or(0)
+            != 0;
+        if script.mwnd_anime_on_flag || (!script.mwnd_anime_off_flag && !disabled) {
+            duration
+        } else {
+            0
+        }
+    }
+
+    fn msg_back_load_call(&mut self, index: usize) {
+        if let Some(tid) = self.msg_back_state()
+            .and_then(|state| state.history.get(index))
+            .map(|entry| entry.save_id)
+            .filter(|&tid| self.has_backlog_save(tid))
+        {
+            self.trigger_msg_back_load(tid);
+        }
+    }
+
+    fn msg_back_is_enable(&self) -> bool {
+        self.globals.syscom.msg_back.check_enabled() != 0 && self.can_open_msg_back()
     }
 
     fn msg_back_line_step(&self) -> i32 {
@@ -5940,9 +5797,11 @@ impl CommandContext {
                 this_moji_size.saturating_add(space_x)
             };
             let mut auto_indent = false;
-            if x.saturating_add(this_check_size) > msg_w.saturating_add(moji_size)
-                || (x.saturating_add(this_check_size) > msg_w
-                    && !Self::msg_back_is_kinsoku_moji(ch))
+            if x.saturating_add(this_check_size) > msg_w.saturating_add(moji_size) {
+                new_line_indent(&mut x, &mut y, indent_pos);
+                auto_indent = true;
+            } else if x.saturating_add(this_check_size) > msg_w
+                && !Self::msg_back_is_kinsoku_moji(ch)
             {
                 new_line_indent(&mut x, &mut y, indent_pos);
                 auto_indent = true;
@@ -5965,14 +5824,15 @@ impl CommandContext {
                     indent_cnt += 1;
                 }
             }
-            if indent_cnt > 0
-                && ((indent_moji == '「' && ch == '」')
+            if indent_cnt > 0 {
+                if (indent_moji == '「' && ch == '」')
                     || (indent_moji == '『' && ch == '』')
-                    || (indent_moji == '（' && ch == '）'))
-            {
-                indent_cnt -= 1;
-                if indent_cnt == 0 {
-                    clear_indent(&mut indent_pos, &mut indent_moji, &mut indent_cnt);
+                    || (indent_moji == '（' && ch == '）')
+                {
+                    indent_cnt -= 1;
+                    if indent_cnt == 0 {
+                        clear_indent(&mut indent_pos, &mut indent_moji, &mut indent_cnt);
+                    }
                 }
             }
             line_head = false;
@@ -5994,7 +5854,7 @@ impl CommandContext {
             })
             .ok()?;
         self.images
-            .get(&id)
+            .get(id)
             .map(|img| (img.width as i32, img.height as i32))
     }
 
@@ -6339,7 +6199,6 @@ impl CommandContext {
         };
         self.globals.syscom.msg_back_slider_dragging = false;
         self.globals.syscom.msg_back_content_dragging = false;
-        self.globals.syscom.msg_back_press_pos = None;
         self.globals.syscom.msg_back_proc_initialized = true;
     }
 
@@ -6360,153 +6219,31 @@ impl CommandContext {
             leave_msgbk: false,
             save_id: 0,
             save_tid: None,
+            script_result: false,
         });
         let layout = self.build_msg_back_layout();
         self.msg_back_initialize_open_state(&layout);
     }
 
+    fn msg_back_input_active(&self) -> bool {
+        self.globals.syscom.msg_back_open && !self.globals.syscom.msg_back_input_suspended
+    }
+
     fn close_msg_back_proc(&mut self) {
-        self.globals.syscom.msg_back_resume_depth = None;
         self.globals.syscom.msg_back_open = false;
         self.msg_back_hovered = None;
         self.msg_back_pressed = None;
+        self.globals.syscom.msg_back_press_pos = None;
+        self.globals.syscom.msg_back_input_suspended = false;
         self.globals.syscom.msg_back_slider_dragging = false;
         self.globals.syscom.msg_back_content_dragging = false;
-        self.globals.syscom.msg_back_press_pos = None;
         self.globals.syscom.msg_back_proc_initialized = false;
         self.ui.set_msg_back_projection(None);
         self.ui.set_sys_overlay(false, String::new());
     }
 
-    fn replay_msg_back_koe(&mut self, history_index: usize) {
-        let Some(entry) = self
-            .globals
-            .msgbk_forms
-            .get_mut(&self.ids.form_global_msgbk)
-            .and_then(|state| state.history.get_mut(history_index))
-        else {
-            return;
-        };
-        if entry.koe_no_list.is_empty() {
-            return;
-        }
-        // C_elm_msg_back::button_proc cycles through voices on repeated clicks.
-        let index = usize::try_from(entry.koe_play_no)
-            .ok()
-            .filter(|index| *index < entry.koe_no_list.len())
-            .unwrap_or(0);
-        let koe_no = entry.koe_no_list[index];
-        let chara_no = entry.chr_no_list.get(index).copied().unwrap_or(-1);
-        entry.koe_play_no = index as i64 + 1;
-
-        // Backlog playback is EXKOE in the original engine: route the selected
-        // character's volume without changing the ongoing message's voice.
-        forms::global::remember_global_koe(self, koe_no, chara_no, true);
-        let jitan_rate = self.koe_jitan_rate(None, true);
-        if let Err(err) = self.koe.play_koe_no_with_rate(
-            &mut self.audio,
-            koe_no,
-            &self.globals.append_dir,
-            jitan_rate,
-        ) {
-            log::error!("MSGBK voice replay failed koe_no={koe_no} chara_no={chara_no}: {err:#}");
-        }
-    }
-
-    pub fn accept_backlog_load(&mut self, proc: &globals::SyscomPendingProc) -> Option<[u16; 7]> {
-        let tid = proc.save_tid.filter(|&id| self.has_backlog_save(id))?;
-        self.close_msg_back_proc();
-        self.input.use_current();
-        if proc.se_play
-            && self
-                .tables
-                .se_file_names
-                .get(5)
-                .is_some_and(Option::is_some)
-        {
-            self.play_button_se_no(5); // TNM_SE_TYPE_LOAD
-        }
-        Some(tid)
-    }
-
-    /// Poll only on the host thread. Hold the final black frame until the
-    /// snapshot replaces the old scene, even if no input arrives.
-    pub fn poll_backlog_wipe(&mut self, direction: BacklogWipe) -> bool {
-        if let Some((_, wipe)) = &self.backlog_wipe {
-            if !wipe.is_done() {
-                return false;
-            }
-            self.backlog_wipe = None;
-            return true;
-        }
-        let (kind, time) = self.gameexe_pair_default("LOAD.WIPE", (0, 1000));
-        let skip = self.globals.syscom.original_config.no_wipe_anime_flag || time <= 0;
-        if direction == BacklogWipe::Out {
-            let _ = self.bgm.stop_fade(if skip { 0 } else { time });
-            let _ = self.koe.stop(None);
-            let _ = self.pcm.stop_all(None);
-        }
-        if skip {
-            return true;
-        }
-        let wipe = globals::WipeState::new(
-            self.ids.form_global_stage,
-            None,
-            None,
-            kind as i32,
-            time as i32,
-            0,
-            0,
-            Vec::new(),
-            i32::MIN,
-            i32::MAX,
-            i32::MIN,
-            i32::MAX,
-            true,
-            0,
-            0,
-        );
-        self.backlog_wipe = Some((direction, wipe));
-        false
-    }
-
-    fn msg_back_load_call(&mut self, index: usize) {
-        let Some(tid) = self
-            .msg_back_state()
-            .and_then(|state| state.history.get(index))
-            .map(|entry| entry.save_id)
-            .filter(|&tid| self.has_backlog_save(tid))
-        else {
-            return;
-        };
-        if self.msg_back_load_call_target().is_some() {
-            self.globals.syscom.pending_proc = Some(globals::SyscomPendingProc {
-                kind: globals::SyscomPendingProcKind::BacklogLoadCall,
-                warning: false,
-                se_play: false,
-                fade_out: false,
-                leave_msgbk: false,
-                save_id: 0,
-                save_tid: Some(tid),
-            });
-        } else {
-            forms::syscom::request_backlog_load(self, tid, true, true, true);
-        }
-    }
-
-    fn msg_back_click_event(&mut self) {
-        let Ok(index) = usize::try_from(self.globals.syscom.msg_back_mouse_target_no) else {
-            return;
-        };
-        match self.gameexe_i64_default("MSGBK.MSG_CLICK_ACTION", 1) {
-            1 => self.replay_msg_back_koe(index),
-            2 => self.msg_back_load_call(index),
-            _ => {}
-        }
-    }
-
     fn handle_msg_back_key(&mut self, k: input::VmKey) -> bool {
-        if !self.globals.syscom.msg_back_open {
+        if !self.msg_back_input_active() {
             return false;
         }
         if self.globals.script.msg_back_disp_off {
@@ -6542,8 +6279,52 @@ impl CommandContext {
         true
     }
 
+    fn trigger_msg_back_load(&mut self, tid: [u16; 7]) {
+        let load_call = self.tables.gameexe.as_ref().and_then(|cfg| {
+            let scn = cfg.get_item_unquoted("MSGBK.LOAD_CALL", 0)?.trim();
+            if scn.is_empty() {
+                return None;
+            }
+            let cmd = cfg
+                .get_item_unquoted("MSGBK.LOAD_CALL", 1)
+                .map(str::trim)
+                .unwrap_or("");
+            Some((scn.to_string(), cmd.to_string()))
+        });
+        if let Some((scn_name, cmd_name)) = load_call {
+            self.globals.syscom.msg_back_load_tid = tid;
+            // Keep the backlog open behind the game's custom confirmation
+            // dialog so canceling returns straight to it.
+            self.globals
+                .pending_button_actions
+                .push(globals::PendingButtonAction {
+                    kind: globals::PendingButtonActionKind::UserCall {
+                        scn_name,
+                        cmd_name,
+                        z_no: 0,
+                    },
+                });
+        } else {
+            // C_elm_msg_back::load_call() invokes
+            // tnm_syscom_msgbk_load(tid, true, true, true).
+            self.globals.syscom.pending_proc = Some(globals::SyscomPendingProc {
+                kind: globals::SyscomPendingProcKind::BacklogLoad,
+                warning: forms::syscom::saveload_alert_on(self),
+                se_play: true,
+                fade_out: true,
+                leave_msgbk: false,
+                save_id: 0,
+                save_tid: Some(tid),
+                script_result: false,
+            });
+            if !forms::syscom::saveload_alert_on(self) {
+                self.close_msg_back_proc();
+            }
+        }
+    }
+
     fn handle_msg_back_mouse_down(&mut self, b: input::VmMouseButton) -> bool {
-        if !self.globals.syscom.msg_back_open {
+        if !self.msg_back_input_active() {
             return false;
         }
         if self.globals.script.msg_back_disp_off {
@@ -6600,7 +6381,7 @@ impl CommandContext {
     }
 
     fn handle_msg_back_mouse_up(&mut self, b: input::VmMouseButton) -> bool {
-        if !self.globals.syscom.msg_back_open {
+        if !self.msg_back_input_active() {
             return false;
         }
         if self.globals.script.msg_back_disp_off {
@@ -6635,7 +6416,7 @@ impl CommandContext {
     }
 
     fn handle_msg_back_mouse_move(&mut self) -> bool {
-        if !self.globals.syscom.msg_back_open {
+        if !self.msg_back_input_active() {
             return false;
         }
         if self.globals.script.msg_back_disp_off {
@@ -7004,7 +6785,7 @@ impl CommandContext {
         }
 
         let (slider_x, _slider_top, _slider_bottom) = self.msg_back_slider_track();
-        if env_is_set!("SG_MSGBK_TRACE") {
+        if crate::perf_flags::is_set("SG_MSGBK_TRACE") {
             eprintln!(
                 "[SG_MSGBK_TRACE][PROJECTION] entries={} separators={} text={} koe={} load={} total_height={} scroll={} slider={} target={} mouse_target={} mouse=({}, {}, valid={}) hovered={:?} pushed={}",
                 layout.entries.len(),
@@ -7096,19 +6877,16 @@ impl CommandContext {
     }
 
     fn sync_syscom_menu_ui(&mut self) {
+        self.ui.set_msg_back_projection(None);
         self.ui.set_sys_overlay(false, String::new());
         if self.sync_system_messagebox_ui() {
-            self.ui.set_msg_back_projection(None);
             return;
         }
         if self.globals.syscom.msg_back_open {
-            // Build before clearing: hover/PUSH state is derived from the
-            // projection installed on the previous tick.
             let projection = self.build_msg_back_projection();
             self.ui.set_msg_back_projection(projection);
             return;
         }
-        self.ui.set_msg_back_projection(None);
         if self.globals.syscom.menu_open {
             log::error!("SYSCOM menu proc is not implemented; fake Rust text menu is disabled");
             self.globals.syscom.menu_open = false;
@@ -7193,16 +6971,38 @@ impl CommandContext {
         (-t * t * (end_value - start_value) as f64 / (d * d) + end_value as f64) as i64
     }
 
-    fn selbtn_input_enabled(&self) -> bool {
-        // EXCALL parks the caller's wait but leaves its selection visible.
-        // Only a new SELBTN wait belongs to the modal scene. A button group
-        // waiting for a decision must not reactivate the caller's choices.
-        !self.excall_state.ex_call_flag || self.wait.selbtn_waiting()
+    fn choice_input_available(&self) -> bool {
+        !self.globals.syscom.menu_open
+            && !self.globals.syscom.msg_back_open
+            && !self.globals.syscom.hide_mwnd.onoff
+    }
+
+    fn selbtn_owns_input(&self) -> bool {
+        let sel = &self.globals.selbtn;
+        self.choice_input_available()
+            && !self.excall_state.ex_call_flag
+            && (sel.started || sel.decide_anime_type > 0 || sel.close_anime_type > 0)
+    }
+
+    fn mwnd_selection_owns_input(&self) -> bool {
+        let Some((form, stage, mwnd)) = self.globals.focused_stage_mwnd else {
+            return false;
+        };
+        self.choice_input_available()
+            && (!self.excall_state.ex_call_flag || self.active_button_stage_form_id() == Some(form))
+            && self
+                .globals
+                .stage_forms
+                .get(&form)
+                .and_then(|state| state.mwnd_lists.get(&stage))
+                .and_then(|list| list.get(mwnd))
+                .is_some_and(|state| state.selection.is_some())
     }
 
     fn selbtn_accepts_input(&self) -> bool {
         let sel = &self.globals.selbtn;
-        sel.started
+        self.selbtn_owns_input()
+            && sel.started
             && sel.appear_flag
             && sel.open_anime_type == 0
             && sel.decide_anime_type == 0
@@ -7216,11 +7016,8 @@ impl CommandContext {
         }
         let result = self.globals.selbtn.result;
         self.globals.selbtn.result_delivered = true;
-        // C_elm_btn_select::decide() records the return value immediately, but
-        // TNM_PROC_TYPE_SEL_BTN continues blocking until the configured sync
-        // point. Keep that value inside VmWait so unrelated KEY_WAIT releases
-        // cannot resume the command with the default integer value 0.
-        self.wait.set_selbtn_result(result);
+        self.wait.deliver_selection_result(&mut self.stack, result);
+        self.notify_wait_key();
     }
 
     fn end_selbtn_close_animation(&mut self) {
@@ -7239,6 +7036,9 @@ impl CommandContext {
             );
         }
         self.clear_selbtn_items_from_front_stage();
+        if self.globals.selbtn.sync_type == 0 {
+            self.deliver_selbtn_result();
+        }
     }
 
     fn begin_selbtn_close_animation(&mut self) {
@@ -7262,6 +7062,10 @@ impl CommandContext {
         }
         sel.processing_flag_1 = false;
         let end_immediately = sel.close_anime_type == 0;
+        let release_now = sel.sync_type == 1;
+        if release_now {
+            self.deliver_selbtn_result();
+        }
         if end_immediately {
             self.end_selbtn_close_animation();
         }
@@ -7276,17 +7080,14 @@ impl CommandContext {
         self.globals.selbtn.pressed_index = None;
         self.globals.selbtn.pressed_inside = false;
         self.globals.selbtn.decide_sel_no = result;
-        // Original order in C_elm_btn_select::decide(): push sel_no, set the
-        // selection point, then clear processing_flag_2.
-        self.deliver_selbtn_result();
-        self.request_sel_point_with_result(result);
+        self.record_selection_save();
         self.globals.selbtn.processing_flag_2 = false;
         if result >= 0 {
             if let Some(choice) = self.globals.selbtn.choices.get(result as usize) {
-                self.globals.syscom.last_selection_message = choice.text.clone();
+                self.globals.last_selection_message = choice.text.clone();
             }
         } else {
-            self.globals.syscom.last_selection_message = "（キャンセル）".to_string();
+            self.globals.last_selection_message = "（キャンセル）".to_string();
         }
 
         // C_elm_btn_select::button_event commits its registered read flag
@@ -7297,6 +7098,10 @@ impl CommandContext {
         let _ = self.globals.set_read_flag(read_scene_no, read_flag_no);
         self.globals.selbtn.read_flag_scene_no = -1;
         self.globals.selbtn.read_flag_flag_no = -1;
+
+        if self.globals.selbtn.sync_type == 2 {
+            self.deliver_selbtn_result();
+        }
 
         let template_no = self.globals.selbtn.template_no.max(0) as usize;
         let tmpl = self
@@ -7359,24 +7164,11 @@ impl CommandContext {
         // inside the item loop (which is empty in that case).
         let y_count = stagger_y_count.max(1);
 
-        // Capture is a one-frame state in C_elm_btn_select.  Once the capture
-        // completes, the optional selection-start farcall is queued through
-        // the same VM-owned action path used by object buttons.
-        if self.globals.selbtn.capture_now_flag {
-            self.globals.selbtn.capture_now_flag = false;
-            let scene = self.globals.selbtn.sel_start_call_scn.clone();
-            let z_no = self.globals.selbtn.sel_start_call_z_no;
-            if !scene.is_empty() && z_no >= 0 {
-                self.globals
-                    .pending_button_actions
-                    .push(globals::PendingButtonAction {
-                        kind: globals::PendingButtonActionKind::UserCall {
-                            scn_name: scene,
-                            cmd_name: String::new(),
-                            z_no,
-                        },
-                    });
-            }
+        // Capture completes before the ordinary frame-action scene call.
+        let sel = &mut self.globals.selbtn;
+        if std::mem::take(&mut sel.capture_now_flag) {
+            self.pending_selection_start_call =
+                !sel.sel_start_call_scn.is_empty() && sel.sel_start_call_z_no >= 0;
         }
 
         let stagger = (stagger_y_count as i64).saturating_mul(50);
@@ -7646,23 +7438,24 @@ impl CommandContext {
             .globals
             .stage_forms
             .get_mut(&self.ids.form_global_stage)
-            && let Some(items) = st.btnselitem_lists.get_mut(&TNM_STAGE_FRONT_I64)
         {
-            for (idx, item) in items.iter_mut().enumerate() {
-                item.selected = idx == self.globals.selbtn.cursor;
-                let selectable = item.item_type == TNM_SEL_ITEM_TYPE_ON_I64;
-                item.button_state = if item.item_type == TNM_SEL_ITEM_TYPE_READ_I64 {
-                    TNM_BTN_STATE_DISABLE
-                } else if self.globals.selbtn.pressed_index == Some(idx)
-                    && self.globals.selbtn.pressed_inside
-                    && selectable
-                {
-                    TNM_BTN_STATE_PUSH
-                } else if item.selected && selectable {
-                    TNM_BTN_STATE_HIT
-                } else {
-                    TNM_BTN_STATE_NORMAL
-                };
+            if let Some(items) = st.btnselitem_lists.get_mut(&TNM_STAGE_FRONT_I64) {
+                for (idx, item) in items.iter_mut().enumerate() {
+                    item.selected = idx == self.globals.selbtn.cursor;
+                    let selectable = item.item_type == TNM_SEL_ITEM_TYPE_ON_I64;
+                    item.button_state = if item.item_type == TNM_SEL_ITEM_TYPE_READ_I64 {
+                        TNM_BTN_STATE_DISABLE
+                    } else if self.globals.selbtn.pressed_index == Some(idx)
+                        && self.globals.selbtn.pressed_inside
+                        && selectable
+                    {
+                        TNM_BTN_STATE_PUSH
+                    } else if item.selected && selectable {
+                        TNM_BTN_STATE_HIT
+                    } else {
+                        TNM_BTN_STATE_NORMAL
+                    };
+                }
             }
         }
     }
@@ -7721,7 +7514,7 @@ impl CommandContext {
     }
 
     fn handle_selbtn_key(&mut self, k: input::VmKey) -> bool {
-        if !self.globals.selbtn.started {
+        if !self.selbtn_owns_input() {
             return false;
         }
         if !self.selbtn_accepts_input() {
@@ -7751,22 +7544,38 @@ impl CommandContext {
                 }
                 true
             }
-            input::VmKey::Escape if self.globals.selbtn.cancel_enable => {
-                self.finish_selbtn(-1);
-                true
-            }
-            input::VmKey::Escape => {
-                if !self.is_vm_key_disabled(k) {
-                    self.open_syscom_menu_from_cancel_key();
-                }
-                true
-            }
             _ => true,
         }
     }
 
+    fn handle_choice_cancel(&mut self) -> bool {
+        let selbtn = self.selbtn_owns_input();
+        if !selbtn && !self.mwnd_selection_owns_input() {
+            return false;
+        }
+        // The cancel-call phase runs before selection buttons handle input.
+        // A system menu can suspend the current choice and resume it on close.
+        if self.open_syscom_menu_from_cancel_key() {
+            if let Some(selection) = self.focused_mwnd_selection_mut() {
+                selection.pressed = None;
+            }
+            if self.globals.selbtn.pressed_index.take().is_some() {
+                self.globals.selbtn.pressed_inside = false;
+                self.sync_selbtn_item_selection();
+            }
+        } else if selbtn {
+            if self.selbtn_accepts_input() && self.globals.selbtn.cancel_enable {
+                self.finish_selbtn(-1);
+            }
+        } else {
+            self.handle_mwnd_selection_key(input::VmKey::Escape);
+        }
+        self.input.consume_native_result_key(-1);
+        true
+    }
+
     fn handle_selbtn_mouse_down(&mut self, b: input::VmMouseButton) -> bool {
-        if !self.globals.selbtn.started {
+        if !self.selbtn_owns_input() {
             return false;
         }
         if !self.selbtn_accepts_input() {
@@ -7781,10 +7590,6 @@ impl CommandContext {
                     self.globals.selbtn.pressed_index = Some(idx);
                     self.globals.selbtn.pressed_inside = true;
                     self.sync_selbtn_item_selection();
-                } else {
-                    // The selector owns choice hits only. Message-window buttons
-                    // share the screen and use the usual press/release capture.
-                    self.handle_object_button_mouse_down(b);
                 }
                 true
             }
@@ -7794,19 +7599,11 @@ impl CommandContext {
     }
 
     fn handle_selbtn_mouse_up(&mut self, b: input::VmMouseButton) -> bool {
-        let selection_active = self.globals.selbtn.started
-            || self.globals.selbtn.pressed_index.is_some()
-            || self.globals.selbtn.decide_anime_type > 0
-            || self.globals.selbtn.close_anime_type > 0;
-        if !selection_active {
+        if !self.selbtn_owns_input() {
             return false;
         }
         match b {
             input::VmMouseButton::Left => {
-                if self.button_decide_capture && self.globals.selbtn.pressed_index.is_none() {
-                    self.handle_object_button_mouse_up(b);
-                    return true;
-                }
                 let pressed = self.globals.selbtn.pressed_index.take();
                 let inside = std::mem::take(&mut self.globals.selbtn.pressed_inside);
                 let released = self.selbtn_hit_index(self.input.mouse_x, self.input.mouse_y);
@@ -7818,13 +7615,8 @@ impl CommandContext {
                 true
             }
             input::VmMouseButton::Right => {
-                if self.selbtn_accepts_input() && self.input.vk_down_up_stock(0x02) {
-                    if self.globals.selbtn.cancel_enable {
-                        self.finish_selbtn(-1);
-                    } else {
-                        // Non-cancellable choices still allow the system menu.
-                        self.open_syscom_menu_from_cancel_key();
-                    }
+                if self.input.vk_down_up_stock(0x02) {
+                    self.handle_choice_cancel();
                 }
                 true
             }
@@ -7853,7 +7645,97 @@ impl CommandContext {
         None
     }
 
-    fn sync_mwnd_window_ui(&mut self) {
+    fn focused_mwnd_selection(&self) -> Option<&globals::MwndSelectionState> {
+        let (form, stage, index) = self.globals.focused_stage_mwnd?;
+        self.globals.stage_forms.get(&form)?.mwnd_lists.get(&stage)?
+            .get(index)?.selection.as_ref()
+    }
+
+    fn focused_mwnd_selection_mut(&mut self) -> Option<&mut globals::MwndSelectionState> {
+        let (form, stage, index) = self.globals.focused_stage_mwnd?;
+        self.globals.stage_forms.get_mut(&form)?.mwnd_lists.get_mut(&stage)?
+            .get_mut(index)?.selection.as_mut()
+    }
+
+    fn mwnd_selection_hit(&self) -> Option<usize> {
+        let key = self.globals.focused_stage_mwnd?;
+        let (x, y) = self.ui.pointer_in_mwnd_message(
+            key, self.input.mouse_x, self.input.mouse_y, self.screen_w, self.screen_h,
+        )?;
+        self.focused_mwnd_selection()?.choices.iter().enumerate().rev().find_map(|(i, choice)| {
+            let (left, top) = choice.pos;
+            let (width, height) = choice.hit_size;
+            (choice.kind == 1
+                && x >= left as f32 && x < (left + width) as f32
+                && y >= top as f32 && y < (top + height) as f32)
+                .then_some(i)
+        })
+    }
+
+    fn complete_mwnd_selection(&mut self, index: Option<usize>) {
+        let Some(target) = self.globals.focused_stage_mwnd else {
+            return;
+        };
+        let Some(selection) = self.focused_mwnd_selection() else {
+            return;
+        };
+        let (result, message, se) = if let Some(index) = index {
+            let Some(choice) = selection.choices.get(index).filter(|choice| choice.kind == 1) else {
+                return;
+            };
+            (index as i64, choice.text.clone(), 1)
+        } else if selection.cancel_enable {
+            (-1, "（キャンセル）".to_string(), 2)
+        } else {
+            return;
+        };
+        self.globals.last_selection_message = message;
+        self.globals.focused_stage_mwnd = None;
+        self.play_se_from_table(se);
+        self.record_selection_save();
+        forms::stage::complete_mwnd_selection(self, target);
+        self.wait.deliver_selection_result(&mut self.stack, result);
+    }
+
+    fn handle_mwnd_selection_key(&mut self, key: input::VmKey) {
+        if !self.mwnd_selection_owns_input() {
+            return;
+        }
+        match key {
+            input::VmKey::Enter => {
+                let index = self.focused_mwnd_selection().map(|sel| sel.cursor);
+                if index.is_some() {
+                    self.complete_mwnd_selection(index);
+                }
+            }
+            input::VmKey::Escape => self.complete_mwnd_selection(None),
+            input::VmKey::ArrowUp | input::VmKey::ArrowLeft |
+            input::VmKey::ArrowDown | input::VmKey::ArrowRight => {
+                let Some(sel) = self.focused_mwnd_selection_mut() else {
+                    return;
+                };
+                let count = sel.choices.len();
+                if count == 0 || sel.cursor >= count {
+                    return;
+                }
+                let step = if matches!(key, input::VmKey::ArrowUp | input::VmKey::ArrowLeft) {
+                    count - 1
+                } else {
+                    1
+                };
+                let next = (1..count)
+                    .map(|n| (sel.cursor + n * step) % count)
+                    .find(|&index| sel.choices[index].kind == 1);
+                if let Some(index) = next {
+                    sel.cursor = index;
+                    self.play_se_from_table(0);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn sync_mwnd_window_ui(&mut self) {
         let focused = self.globals.focused_stage_mwnd;
         let wipe_active = self.globals.wipe.is_some();
         let color_table = &self.tables.color_table;
@@ -7867,6 +7749,9 @@ impl CommandContext {
                 (255, 255, 255)
             }
         };
+        // Saves from older builds can contain unresolved palette indices.
+        let resolve_glyph_color =
+            |color, default| resolve_color(if color >= 0 { color } else { default });
         let mut projections = Vec::new();
         let use_chara_color = self.globals.syscom.original_config.message_chrcolor_flag;
         let font_shadow_mode = self.effective_font_shadow_mode();
@@ -7978,6 +7863,18 @@ impl CommandContext {
                         filter_config_tr: m.filter_config_tr,
                         name_bg_file: (!m.name_waku_file.is_empty())
                             .then(|| m.name_waku_file.clone()),
+                        name_bg_tile_size: m
+                            .name_waku_no
+                            .and_then(|index| usize::try_from(index).ok())
+                            .and_then(|index| self.tables.waku_templates.get(index))
+                            .filter(|template| template.extend_type == 1)
+                            .map(|_| {
+                                let (left, top, right, bottom) = m.name_window_rect;
+                                (
+                                    right.saturating_sub(left).clamp(1, u32::MAX as i64) as u32,
+                                    bottom.saturating_sub(top).clamp(1, u32::MAX as i64) as u32,
+                                )
+                            }),
                         name_filter_file: (!m.name_filter_file.is_empty())
                             .then(|| m.name_filter_file.clone()),
                         name_filter_margin: m.name_filter_margin,
@@ -8043,7 +7940,6 @@ impl CommandContext {
                         name_window_align: m.name_window_align,
                         name_window_pos: m.name_window_pos,
                         name_window_size: m.name_window_size,
-                        name_window_rect: m.name_window_rect,
                         name_message_pos: m.name_message_pos,
                         name_message_pos_rep: m.name_message_pos_rep,
                         name_message_margin: m.name_message_margin,
@@ -8086,31 +7982,24 @@ impl CommandContext {
                             .iter()
                             .map(|page| page.msg_text.as_str())
                             .chain(std::iter::once(m.msg_text.as_str()))
-                            .chain(m.selection.iter().flat_map(|sel| {
-                                sel.choices
-                                    .iter()
-                                    .filter(|item| matches!(item.kind, 1 | 2))
-                                    .map(|item| item.text.as_str())
-                            }))
                             .collect::<String>(),
                         glyphs: m
                             .message_pages
                             .iter()
                             .flat_map(|page| page.glyphs.iter())
                             .chain(m.glyphs.iter())
-                            .map(|g| (g, (0, 0), false, false))
-                            .chain(m.selection.iter().flat_map(|sel| {
-                                sel.choices
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, c)| matches!(c.kind, 1 | 2))
-                                    .flat_map(move |(i, c)| {
-                                        c.glyphs.iter().map(move |g| {
-                                            (g, c.pos, true, i != sel.cursor || c.kind != 1)
+                            .map(|glyph| (glyph, (0, 0), false))
+                            .chain(m.selection.iter().flat_map(|selection| {
+                                selection.choices.iter().enumerate()
+                                    .take(selection.disp_item_count)
+                                    .filter(|(_, choice)| matches!(choice.kind, 1 | 2))
+                                    .flat_map(move |(index, choice)| {
+                                        choice.glyphs.iter().map(move |glyph| {
+                                            (glyph, choice.pos, selection.cursor != index)
                                         })
                                     })
                             }))
-                            .map(|(g, offset, choice, dim)| {
+                            .map(|(g, (dx, dy), dim)| {
                                 let mut color_no = g.moji_color_no;
                                 let mut shadow_color_no = g.shadow_color_no;
                                 let mut fuchi_color_no = g.fuchi_color_no;
@@ -8156,34 +8045,29 @@ impl CommandContext {
                                     moji_type: g.moji_type,
                                     code: g.code,
                                     ch: g.ch,
-                                    x: g.x
-                                        .saturating_add(offset.0)
-                                        .clamp(i32::MIN as i64, i32::MAX as i64)
-                                        as i32,
-                                    y: g.y
-                                        .saturating_add(offset.1)
-                                        .clamp(i32::MIN as i64, i32::MAX as i64)
-                                        as i32,
+                                    x: g.x.saturating_add(dx).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                                    y: g.y.saturating_add(dy).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
                                     size: g.size.max(1).min(i32::MAX as i64) as i32,
-                                    color: if dim {
-                                        let (r, g, b) = resolve_color(color_no);
-                                        (
-                                            r.saturating_sub(64),
-                                            g.saturating_sub(64),
-                                            b.saturating_sub(64),
-                                        )
-                                    } else {
-                                        resolve_color(color_no)
+                                    color: {
+                                        let (r, g, b) = resolve_glyph_color(color_no, m.default_moji_color);
+                                        let dim_channel = |c: u8| if dim { (u16::from(c) * 191 / 255) as u8 } else { c };
+                                        (dim_channel(r), dim_channel(g), dim_channel(b))
                                     },
-                                    shadow_color: resolve_color(shadow_color_no),
-                                    fuchi_color: resolve_color(fuchi_color_no),
+                                    shadow_color: resolve_glyph_color(
+                                        shadow_color_no,
+                                        m.default_shadow_color,
+                                    ),
+                                    fuchi_color: resolve_glyph_color(
+                                        fuchi_color_no,
+                                        m.default_fuchi_color,
+                                    ),
                                     shadow_mode: font_shadow_mode,
                                     shadow: draw_shadow,
                                     fuchi: draw_fuchi,
                                     bold: font_bold && g.moji_type == 0,
                                     reveal_index: g.reveal_index,
                                     ruby: g.ruby,
-                                    appeared: choice || g.appeared,
+                                    appeared: g.appeared,
                                     emoji_file: emoji.map(|(file, _)| file.to_string()),
                                     emoji_font_size: emoji
                                         .map(|(_, size)| size as i32)
@@ -8201,9 +8085,9 @@ impl CommandContext {
                             .collect(),
                         open: m.open,
                         open_anime_type: m.open_anime_type,
-                        open_anime_time: self.mwnd_animation_time(m.open_anime_time),
+                        open_anime_time: m.open_anime_time,
                         close_anime_type: m.close_anime_type,
-                        close_anime_time: self.mwnd_animation_time(m.close_anime_time),
+                        close_anime_time: m.close_anime_time,
                         order: m.order,
                         layer: m.layer,
                     };
@@ -8212,8 +8096,7 @@ impl CommandContext {
             }
         }
 
-        self.ui
-            .apply_mwnd_projection_set(&mut self.layers, projections, focused);
+        self.ui.apply_mwnd_projection_set(&mut self.layers, projections, focused);
     }
 
     fn sync_mwnd_selection_ui(&mut self) {
@@ -8382,13 +8265,15 @@ impl CommandContext {
         }
         if let (Some(layer_id), Some(sprite_id)) =
             (self.globals.mov.layer_id, self.globals.mov.sprite_id)
-            && let Some(sprite) = self
+        {
+            if let Some(sprite) = self
                 .layers
                 .layer_mut(layer_id)
                 .and_then(|l| l.sprite_mut(sprite_id))
-        {
-            sprite.visible = false;
-            sprite.image_id = None;
+            {
+                sprite.visible = false;
+                sprite.image_id = None;
+            }
         }
         self.globals.mov.image_id = None;
         self.globals.mov.last_frame_idx = None;
@@ -8399,7 +8284,7 @@ impl CommandContext {
     }
 
     fn sync_global_movie(&mut self) {
-        let trace = env_is_set!("SG_MOVIE_TRACE");
+        let trace = crate::perf_flags::is_set("SG_MOVIE_TRACE");
         let file_name = self.globals.mov.file_name.clone();
 
         if !self.globals.mov.playing || file_name.as_deref().unwrap_or("").is_empty() {
@@ -8413,26 +8298,15 @@ impl CommandContext {
         if let Some(id) = self.globals.mov.audio_id {
             if let Some(position_ms) = self.movie.audio_playback_position_ms(id) {
                 self.globals.mov.timer_ms = position_ms;
-                if self.movie.audio_playback_finished(id) {
-                    // Audio reaching EOF is not MOV reaching EOF.  The native movie
-                    // player owns one A/V timeline, but in this port WMV audio and video
-                    // are decoded by independent workers.  A short/truncated WMA track
-                    // (or an audio stream whose coded duration is slightly shorter than
-                    // the video stream) must not tear down GLOBAL.MOV before the video
-                    // presenter reaches the container/video duration.  Detach the audio
-                    // clock and let GlobalMovieState::tick() resume the media timer from
-                    // the last Kira position; normal video-duration completion below will
-                    // close the movie.
-                    self.globals.mov.audio_id = None;
-                    self.globals.mov.audio_start_attempted = true;
-                }
-            } else {
-                // A failed streaming audio decoder must not terminate MOV video.
-                // MovieManager already removed/stopped the failed handle; continue
-                // from the current video clock and do not retry the same broken
-                // stream every frame.
+            }
+            if self.movie.audio_playback_finished(id) {
                 self.globals.mov.audio_id = None;
-                self.globals.mov.audio_start_attempted = true;
+                self.globals.mov.audio_start_attempted = false;
+                if let Some(total_ms) = self.globals.mov.total_ms {
+                    self.globals.mov.timer_ms = total_ms;
+                }
+                self.globals.mov.playing = false;
+                return;
             }
         }
 
@@ -8445,7 +8319,7 @@ impl CommandContext {
                 m.height.max(1),
                 m.timer_ms,
                 m.last_frame_idx,
-                m.image_id.clone(),
+                m.image_id,
                 m.audio_id.is_none() && !m.audio_start_attempted,
             )
         };
@@ -8473,7 +8347,19 @@ impl CommandContext {
             }
         };
 
-        let polled = match self.movie.poll_global_movie_frame(&file_name, timer_ms) {
+        use crate::movie::host_media::HostFrame;
+        let gain = self.audio.track_amplitude(crate::audio::TrackKind::Mov);
+        let result = match self.movie.poll_host_movie(gain) {
+            Some(Ok(HostFrame::Ended)) => {
+                self.close_global_movie_runtime();
+                return;
+            }
+            Some(Ok(HostFrame::Waiting)) => return,
+            Some(Ok(HostFrame::Ready(frame))) => Ok(Some(frame)),
+            Some(Err(error)) => Err(error),
+            None => self.movie.poll_global_movie_frame(&file_name, timer_ms),
+        };
+        let polled = match result {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 // Native Siglus starts MOV playback without blocking the UI thread.
@@ -8498,17 +8384,14 @@ impl CommandContext {
         if self.globals.mov.total_ms.is_none() || polled.total_ms.is_some() {
             self.globals.mov.total_ms = polled.total_ms.or(self.globals.mov.total_ms);
         }
-        if let Some(total) = self.globals.mov.total_ms
-            && total > 0
-            && self.globals.mov.timer_ms >= total
-        {
-            self.globals.mov.timer_ms = total;
-            self.globals.mov.playing = false;
+        if let Some(total) = self.globals.mov.total_ms {
+            if total > 0 && self.globals.mov.timer_ms >= total {
+                self.globals.mov.timer_ms = total;
+                self.globals.mov.playing = false;
+            }
         }
-        // WMV-specific startup clamping is decided inside MovieManager. It keeps
-        // only the movie media clock at zero while ASF/WMA probing completes; the
-        // VM/global frame clock continues normally, so this does not stall scripts,
-        // counters, frame actions, or rendering.
+        let waiting_for_movie_audio_start =
+            need_audio && polled.audio.is_none() && !polled.audio_ready;
         let _ = polled.decoded_now;
 
         let frame = polled.frame.clone();
@@ -8516,16 +8399,12 @@ impl CommandContext {
 
         if need_audio {
             if let Some(track) = polled.audio.as_ref() {
-                // WMV audio is decoded to PCM on the background probe thread.  It may
-                // become ready after video presentation has already advanced, so begin
-                // static PCM playback at the current movie time instead of rewinding the
-                // movie to zero. Seeking decoded PCM is safe and does not disturb WMA
-                // packet/superframe state.
-                let audio_offset_ms = self.globals.mov.timer_ms;
-                match self
-                    .movie
-                    .start_audio(&mut self.audio, track, audio_offset_ms, false)
-                {
+                match self.movie.start_audio(
+                    &mut self.audio,
+                    track,
+                    self.globals.mov.timer_ms,
+                    false,
+                ) {
                     Ok(id) => {
                         self.globals.mov.audio_id = Some(id);
                         self.globals.mov.audio_start_attempted = false;
@@ -8536,7 +8415,7 @@ impl CommandContext {
                                 track.samples.len(),
                                 track.channels,
                                 track.sample_rate,
-                                audio_offset_ms
+                                self.globals.mov.timer_ms
                             );
                         }
                     }
@@ -8549,9 +8428,6 @@ impl CommandContext {
                             track.samples.len(),
                             err
                         );
-                        // Do not let a failed audio startup prevent WMV video from
-                        // advancing, and do not retry the same stream every tick.
-                        self.globals.mov.audio_start_attempted = true;
                     }
                 }
             } else if polled.audio_ready {
@@ -8563,24 +8439,19 @@ impl CommandContext {
         }
 
         let frame_idx_changed = last_frame_idx != Some(frame_idx);
-        // WMV3/VC-1 is decoded in coded order but presented in PTS order. Its
-        // `frame_idx` can therefore legitimately go backwards (for example
-        // 0, 2, 1 with one B picture between anchors). Do not apply the generic
-        // one-step rewind suppression to that stream; MovieManager has already
-        // selected the correct frame by PTS. Keep the old behavior for MPEG/OMV.
-        let small_rewind = !polled.frame_idx_is_decode_order
-            && last_frame_idx
-                .is_some_and(|last| frame_idx < last && frame_idx.saturating_add(1) >= last);
+        let small_rewind = last_frame_idx
+            .is_some_and(|last| frame_idx < last && frame_idx.saturating_add(1) >= last);
         let show_new = frame_idx_changed && !small_rewind;
-        let img_id = if let Some(id) = image_id {
-            if show_new {
-                let _ = self.images.replace_image_arc(&id, frame);
-            }
+        let img_id = if image_id.is_some() && show_new {
+            let id = image_id.unwrap();
+            let _ = self.images.replace_image_arc(id, frame.clone());
+            id
+        } else if let Some(id) = image_id {
             id
         } else {
             self.images.insert_image_arc(frame.clone())
         };
-        self.globals.mov.image_id = Some(img_id.clone());
+        self.globals.mov.image_id = Some(img_id);
         if show_new {
             self.globals.mov.last_frame_idx = Some(frame_idx);
         }
@@ -8600,6 +8471,10 @@ impl CommandContext {
             sprite.tr = 255;
             sprite.alpha_blend = true;
             sprite.order = i32::MAX - 16;
+        }
+
+        if waiting_for_movie_audio_start && self.globals.mov.audio_id.is_none() {
+            self.globals.mov.timer_ms = 0;
         }
 
         if trace {
@@ -8673,10 +8548,6 @@ impl CommandContext {
     }
 
     fn repair_missing_gfx_leaf_images(&mut self) {
-        if !self.gfx.has_missing_bound_object_image(&self.layers) {
-            return;
-        }
-
         fn collect(
             ids: &crate::runtime::constants::RuntimeConstants,
             stage_idx: i64,
@@ -8684,17 +8555,14 @@ impl CommandContext {
             out: &mut Vec<(i64, usize, String, i64)>,
         ) {
             for (idx, obj) in objs.iter().enumerate() {
-                if obj.object_type != 0
-                    && obj.object_type != 6
-                    && matches!(obj.backend, globals::ObjectBackend::Gfx)
-                {
+                if obj.used && matches!(obj.backend, globals::ObjectBackend::Gfx) {
                     let slot = object_runtime_slot(idx, obj);
                     let file = obj.file_name.clone();
-                    if let Some(file) = file
-                        && !file.is_empty()
-                    {
-                        let patno = obj.lookup_int_prop(ids, ids.obj_patno).unwrap_or(0);
-                        out.push((stage_idx, slot, file, patno));
+                    if let Some(file) = file {
+                        if !file.is_empty() {
+                            let patno = obj.lookup_int_prop(ids, ids.obj_patno).unwrap_or(0);
+                            out.push((stage_idx, slot, file, patno));
+                        }
                     }
                 }
                 if !obj.runtime.child_objects.is_empty() {
@@ -8779,18 +8647,18 @@ impl CommandContext {
             };
             match img_id {
                 Ok(img_id) => {
-                    if let Some(layer) = self.layers.layer_mut(layer_id)
-                        && let Some(sprite) = layer.sprite_mut(sprite_id)
-                    {
-                        sprite.image_id = Some(img_id.clone());
-                        if let Some(img) = self.images.get(&img_id) {
-                            sprite.object_anchor = true;
-                            sprite.texture_center_x = img.center_x as f32;
-                            sprite.texture_center_y = img.center_y as f32;
-                        } else {
-                            sprite.object_anchor = false;
-                            sprite.texture_center_x = 0.0;
-                            sprite.texture_center_y = 0.0;
+                    if let Some(layer) = self.layers.layer_mut(layer_id) {
+                        if let Some(sprite) = layer.sprite_mut(sprite_id) {
+                            sprite.image_id = Some(img_id);
+                            if let Some(img) = self.images.get(img_id) {
+                                sprite.object_anchor = true;
+                                sprite.texture_center_x = img.center_x as f32;
+                                sprite.texture_center_y = img.center_y as f32;
+                            } else {
+                                sprite.object_anchor = false;
+                                sprite.texture_center_x = 0.0;
+                                sprite.texture_center_y = 0.0;
+                            }
                         }
                     }
                 }
@@ -8810,27 +8678,37 @@ impl CommandContext {
     /// stage/object sprite tree and then flattens that tree. We mirror that shape here:
     /// use the existing layer-backed sprites only as leaf payloads, but rebuild the final
     /// submission order from stage -> top-level object -> child objects.
-    fn build_render_list_pre_wipe(
-        &mut self,
-    ) -> (Vec<RenderSprite>, Vec<String>, HashSet<(LayerId, SpriteId)>) {
-        self.images.organize();
+    fn build_render_list_pre_wipe(&mut self) -> (Vec<RenderSprite>, Vec<String>) {
+        if self.images.resident_bytes() > self.images.cache_budget_bytes {
+            let mut roots = self.layers.referenced_image_ids();
+            self.ui.pin_images(&mut roots);
+            roots.extend(self.globals.g00buf.iter().flatten().copied());
+            roots.extend(self.globals.fog_global.texture_image_id);
+            roots.extend(
+                self.globals
+                    .wipe
+                    .as_ref()
+                    .and_then(|wipe| wipe.mask_image_id),
+            );
+            roots.extend(
+                self.mouse_cursor_cache
+                    .values()
+                    .flat_map(|cursor| cursor.frames.iter().map(|frame| frame.image_id)),
+            );
+            self.images.collect_cached_assets(&roots);
+        }
         self.layers.reset_runtime_effects();
         self.repair_missing_gfx_leaf_images();
         self.apply_object_masks();
         self.apply_object_tonecurves();
-        let mut object_keys = std::mem::take(&mut self.render_object_keys_scratch);
-        object_keys.clear();
-        mark_all_stage_owned_sprite_keys(self, &mut object_keys);
-        let base = self.layers.render_list_excluding(|layer_id, sprite_id| {
-            object_keys.contains(&(layer_id, sprite_id))
-        });
+        let base = self.layers.render_list();
         let (mut list, debug_lines) =
-            build_siglus_object_render_list(self, &base, TNM_STAGE_FRONT_I64, &mut object_keys);
+            build_siglus_object_render_list(self, &base, TNM_STAGE_FRONT_I64);
+        self.apply_gan_effects(&mut list);
         apply_button_visuals(self, &mut list);
         apply_selbtn_item_visuals(self, &mut list);
-        self.apply_gan_effects(&mut list);
         apply_stage_render_effects(&self.globals, &self.ids, TNM_STAGE_FRONT_I64, &mut list);
-        (list, debug_lines, object_keys)
+        (list, debug_lines)
     }
 
     pub fn set_frame_capture_backend(&mut self, backend: Option<FrameCaptureBackendRef>) {
@@ -8848,122 +8726,95 @@ impl CommandContext {
     }
 
     fn render_frame_with_effects_inner(&mut self, include_mouse_cursor: bool) -> RenderFrame {
-        let (pre_wipe_list, debug_lines, mut object_keys) = self.build_render_list_pre_wipe();
-        let frame = if let Some((direction, wipe)) = &self.backlog_wipe {
-            let mut scene = pre_wipe_list;
-            scene.retain(render_sprite_visible_for_submit);
-            // Wipe compositing goes from NEXT to FRONT. An empty full-screen
-            // input is cleared to black by the renderer.
-            let (current, next) = match direction {
-                BacklogWipe::Out => (Vec::new(), scene),
-                BacklogWipe::In => (scene, Vec::new()),
-            };
-            let mut plan = WipeRenderPlan {
-                under: Vec::new(),
-                current,
-                next,
-                over: Vec::new(),
-                wipe_type: wipe.wipe_type,
-                option: Vec::new(),
-                progress: wipe.progress(),
-                mask_image_id: None,
-                random_seed: wipe.random_seed,
-            };
+        if self.globals.wipe.as_ref().is_some_and(|wipe| {
+            wipe.game_wipe == Some(globals::GameWipe::Out) && wipe.is_done()
+        }) {
+            let mut sprites = Vec::new();
             if include_mouse_cursor {
-                self.append_mouse_cursor_sprite(&mut plan.over);
+                self.append_mouse_cursor_sprite(&mut sprites);
             }
-            RenderFrame {
-                sprites: Vec::new(),
-                wipe: Some(plan),
-            }
-        } else if let Some(wipe_state) = self.globals.wipe.as_ref().cloned() {
-            let (wipe_begin_order, wipe_end_order) =
-                effective_wipe_render_order_bounds(self, &wipe_state);
-            let base = self.layers.render_list_excluding(|layer_id, sprite_id| {
-                object_keys.contains(&(layer_id, sprite_id))
-            });
-            let (mut next_list, next_debug_lines) =
-                build_siglus_object_render_list(self, &base, TNM_STAGE_NEXT_I64, &mut object_keys);
-            apply_button_visuals(self, &mut next_list);
-            apply_selbtn_item_visuals(self, &mut next_list);
-            self.apply_gan_effects(&mut next_list);
-            apply_stage_render_effects(
-                &self.globals,
-                &self.ids,
-                TNM_STAGE_NEXT_I64,
-                &mut next_list,
-            );
-            if config_button_trace_enabled() {
-                eprintln!(
-                    "[SG_DEBUG][CONFIG_BUTTON_TRACE][RENDER_PHASE] wipe_active=true pre_wipe_len={} next_len={} next_debug_lines={} wipe_type={}",
-                    pre_wipe_list.len(),
-                    next_list.len(),
-                    next_debug_lines.len(),
-                    wipe_state.wipe_type,
-                );
-                for line in next_debug_lines
-                    .iter()
-                    .filter(|line| line.contains("CONFIG_BUTTON_TRACE"))
-                {
-                    eprintln!("{}", line);
-                }
-            }
+            return RenderFrame::ordinary(sprites);
+        }
 
-            let with_low = wipe_state.with_low_order != 0;
+        let (pre_wipe_list, debug_lines) = self.build_render_list_pre_wipe();
+        let frame = if let Some(wipe_state) = self.globals.wipe.as_ref().cloned() {
             let mut under = Vec::new();
-            let mut current = Vec::new();
             let mut over = Vec::new();
-            for rs in pre_wipe_list.iter().cloned() {
-                match classify_wipe_partition(
-                    &rs,
-                    wipe_state.begin_layer,
-                    wipe_state.end_layer,
-                    wipe_begin_order,
-                    wipe_end_order,
-                    with_low,
-                ) {
-                    WipePartition::Under => under.push(rs),
-                    WipePartition::Target => current.push(rs),
-                    WipePartition::Over => over.push(rs),
+            let (mut current, mut next) = if let Some(direction) = wipe_state.game_wipe {
+                // The compositor transitions from NEXT to FRONT. Use the
+                // complete visible scene, including any active EXCALL menu.
+                match direction {
+                    globals::GameWipe::In => (pre_wipe_list, Vec::new()),
+                    globals::GameWipe::Out => (Vec::new(), pre_wipe_list),
                 }
-            }
-            let mut next = next_list
-                .into_iter()
-                .filter(|rs| {
+            } else {
+                let (wipe_begin_order, wipe_end_order) =
+                    effective_wipe_render_order_bounds(self, &wipe_state);
+                let base = self.layers.render_list();
+                let (mut next_list, next_debug_lines) =
+                    build_siglus_object_render_list(self, &base, TNM_STAGE_NEXT_I64);
+                self.apply_gan_effects(&mut next_list);
+                apply_button_visuals(self, &mut next_list);
+                apply_selbtn_item_visuals(self, &mut next_list);
+                apply_stage_render_effects(
+                    &self.globals,
+                    &self.ids,
+                    TNM_STAGE_NEXT_I64,
+                    &mut next_list,
+                );
+                if config_button_trace_enabled() {
+                    eprintln!(
+                        "[SG_DEBUG][CONFIG_BUTTON_TRACE][RENDER_PHASE] wipe_active=true pre_wipe_len={} next_len={} next_debug_lines={} wipe_type={}",
+                        pre_wipe_list.len(),
+                        next_list.len(),
+                        next_debug_lines.len(),
+                        wipe_state.wipe_type,
+                    );
+                    for line in next_debug_lines
+                        .iter()
+                        .filter(|line| line.contains("CONFIG_BUTTON_TRACE"))
+                    {
+                        eprintln!("{}", line);
+                    }
+                }
+
+                let partition = |sprite: &RenderSprite| {
                     classify_wipe_partition(
-                        rs,
+                        sprite,
                         wipe_state.begin_layer,
                         wipe_state.end_layer,
                         wipe_begin_order,
                         wipe_end_order,
-                        with_low,
-                    ) == WipePartition::Target
-                })
-                .collect::<Vec<_>>();
+                        wipe_state.with_low_order != 0,
+                    )
+                };
+                let mut current = Vec::new();
+                for rs in pre_wipe_list {
+                    match partition(&rs) {
+                        WipePartition::Under => under.push(rs),
+                        WipePartition::Target => current.push(rs),
+                        WipePartition::Over => over.push(rs),
+                    }
+                }
+                next_list.retain(|rs| partition(rs) == WipePartition::Target);
+                (current, next_list)
+            };
 
             under.retain(render_sprite_visible_for_submit);
             current.retain(render_sprite_visible_for_submit);
             next.retain(render_sprite_visible_for_submit);
             over.retain(render_sprite_visible_for_submit);
 
-            // Siglus types 0/1/2 do not process isolated target sprites over a
-            // separately rendered `under` texture. The original engine draws
-            // complete scenes for these three basic modes:
-            //
-            //   type 0: base   = under + NEXT, wipe buffer = under + FRONT
-            //   type 1: result = under + FRONT
-            //   type 2: result = under + NEXT
-            //
-            // Keeping `under` separate here would render FRONT/NEXT target
-            // sprites against an opaque black offscreen clear and then place
-            // that full-screen black texture over the actual lower orders.
-            // Promote both target lists to complete scene inputs instead.
-            compose_basic_wipe_scene_inputs(
-                wipe_state.wipe_type,
-                &mut under,
-                &mut current,
-                &mut next,
-            );
+            // Fixed scenes, crossfades and radial blurs draw the lower orders
+            // into each stage before sampling; the upper orders stay sharp.
+            if !under.is_empty() {
+                compose_wipe_scene_inputs(
+                    wipe_state.wipe_type,
+                    &mut under,
+                    &mut current,
+                    &mut next,
+                );
+            }
             if include_mouse_cursor {
                 self.append_mouse_cursor_sprite(&mut over);
             }
@@ -8984,74 +8835,67 @@ impl CommandContext {
                 }),
             }
         } else {
-            let mut list = pre_wipe_list;
+            let mut list = pre_wipe_list.clone();
             list.retain(render_sprite_visible_for_submit);
             if include_mouse_cursor {
                 self.append_mouse_cursor_sprite(&mut list);
             }
+            self.last_presented_render_list = pre_wipe_list.clone();
             RenderFrame::ordinary(list)
         };
-        self.render_object_keys_scratch = object_keys;
 
-        let config_button_trace = config_button_trace_enabled();
-        let save_load_trace = save_load_render_trace_enabled();
-        let render_tree_debug = sg_render_tree_debug_enabled();
-        if config_button_trace || save_load_trace || render_tree_debug {
-            let debug_list = frame.debug_flatten();
-            if config_button_trace {
-                trace_final_render_order(self, &debug_list);
+        let debug_list = frame.debug_flatten();
+        if config_button_trace_enabled() {
+            trace_final_render_order(self, &debug_list);
+        }
+        if save_load_render_trace_enabled() {
+            trace_save_load_render_sprites(self, &debug_list);
+        }
+        if sg_render_tree_debug_enabled() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static FRAME_NO: AtomicU64 = AtomicU64::new(0);
+            let frame_no = FRAME_NO.fetch_add(1, Ordering::Relaxed) + 1;
+            eprintln!("[SG_DEBUG] ===== frame {} =====", frame_no);
+            for line in debug_lines {
+                eprintln!("{}", line);
             }
-            if save_load_trace {
-                trace_save_load_render_sprites(self, &debug_list);
-            }
-            if render_tree_debug {
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static FRAME_NO: AtomicU64 = AtomicU64::new(0);
-                let frame_no = FRAME_NO.fetch_add(1, Ordering::Relaxed) + 1;
-                eprintln!("[SG_DEBUG] ===== frame {} =====", frame_no);
-                for line in debug_lines {
-                    eprintln!("{}", line);
-                }
-                if let Some(wipe) = self.globals.wipe.as_ref() {
-                    eprintln!(
-                        "[SG_DEBUG] wipe active type={} progress={:.3} range=({},{})->({},{}) with_low={} wait={}",
-                        wipe.wipe_type,
-                        wipe.progress(),
-                        wipe.begin_order,
-                        wipe.begin_layer,
-                        wipe.end_order,
-                        wipe.end_layer,
-                        wipe.with_low_order,
-                        wipe.wait_flag,
-                    );
-                }
+            if let Some(wipe) = self.globals.wipe.as_ref() {
                 eprintln!(
-                    "[SG_DEBUG] submitted_render_list len={}",
-                    frame.submitted_sprite_count()
+                    "[SG_DEBUG] wipe active type={} progress={:.3} range=({},{})->({},{}) with_low={} wait={}",
+                    wipe.wipe_type,
+                    wipe.progress(),
+                    wipe.begin_order,
+                    wipe.begin_layer,
+                    wipe.end_order,
+                    wipe.end_layer,
+                    wipe.with_low_order,
+                    wipe.wait_flag,
                 );
             }
+            eprintln!(
+                "[SG_DEBUG] submitted_render_list len={}",
+                frame.submitted_sprite_count()
+            );
         }
         frame
     }
 
-    // ImageHandle hashes its immutable key and album identity, never the mutable pixels.
-    #[allow(clippy::mutable_key_type)]
     pub fn debug_active_texture_entries(
         &self,
         submitted: &[RenderSprite],
     ) -> Vec<DebugActiveTextureEntry> {
-        let mut submitted_keys: HashSet<(LayerId, SpriteId)> = HashSet::default();
-        let mut submitted_images: HashSet<ImageHandle> = HashSet::default();
+        let mut submitted_keys: HashSet<(LayerId, SpriteId)> = HashSet::new();
+        let mut submitted_images: HashSet<ImageId> = HashSet::new();
         for rs in submitted {
-            if let Some(ref id) = rs.sprite.image_id {
-                submitted_images.insert(id.clone());
+            if let Some(id) = rs.sprite.image_id {
+                submitted_images.insert(id);
             }
             if let (Some(layer_id), Some(sprite_id)) = (rs.layer_id, rs.sprite_id) {
                 submitted_keys.insert((layer_id, sprite_id));
             }
         }
 
-        let mut acc: HashMap<ImageHandle, DebugActiveTextureAccum> = HashMap::default();
+        let mut acc: HashMap<ImageId, DebugActiveTextureAccum> = HashMap::new();
         let mut form_ids: Vec<u32> = self.globals.stage_forms.keys().copied().collect();
         form_ids.sort_unstable();
         for form_id in form_ids {
@@ -9104,7 +8948,7 @@ impl CommandContext {
                 .cmp(&a.submitted_this_frame)
                 .then_with(|| b.visible_refs.cmp(&a.visible_refs))
                 .then_with(|| b.total_refs.cmp(&a.total_refs))
-                .then_with(|| a.image_id.key().cmp(&b.image_id.key()))
+                .then_with(|| a.image_id.0.cmp(&b.image_id.0))
         });
         out
     }
@@ -9116,11 +8960,11 @@ impl CommandContext {
             .clone()
             .ok_or_else(|| anyhow!("GPU frame capture requested without an attached renderer"))?;
         let frame = self.render_frame_with_effects_inner(false);
-
-        {
+        let result = {
             let mut backend = backend.borrow_mut();
             backend.capture_render_frame(&self.images, &frame, self.screen_w, self.screen_h)
-        }
+        };
+        result
     }
 
     /// Capture only sprites up to the original engine order/layer cut line.
@@ -9146,16 +8990,14 @@ impl CommandContext {
             wipe.next.retain(within);
             wipe.over.retain(within);
         }
-
-        {
+        let result = {
             let mut backend = backend.borrow_mut();
             backend.capture_render_frame(&self.images, &frame, self.screen_w, self.screen_h)
-        }
+        };
+        result
     }
 }
 
-// ImageHandle hashes its immutable key and album identity, never the mutable pixels.
-#[allow(clippy::mutable_key_type)]
 fn collect_debug_active_textures_from_object(
     ctx: &CommandContext,
     stage_form_id: u32,
@@ -9163,8 +9005,8 @@ fn collect_debug_active_textures_from_object(
     obj_idx: usize,
     obj: &globals::ObjectState,
     submitted_keys: &HashSet<(LayerId, SpriteId)>,
-    submitted_images: &HashSet<ImageHandle>,
-    out: &mut HashMap<ImageHandle, DebugActiveTextureAccum>,
+    submitted_images: &HashSet<ImageId>,
+    out: &mut HashMap<ImageId, DebugActiveTextureAccum>,
 ) {
     if !object_participates_in_tree(obj) {
         return;
@@ -9182,7 +9024,7 @@ fn collect_debug_active_textures_from_object(
                 .zip(rs.sprite_id)
                 .map(|key| submitted_keys.contains(&key))
                 .unwrap_or(false);
-        let debug_img = ctx.images.debug_image_info(&image_id);
+        let debug_img = ctx.images.debug_image_info(image_id);
         let entry = out
             .entry(image_id)
             .or_insert_with(|| DebugActiveTextureAccum {
@@ -9259,39 +9101,49 @@ fn debug_object_backend_name(obj: &globals::ObjectState) -> &'static str {
     }
 }
 
-#[inline]
-fn cached_env_flag(slot: &'static std::sync::OnceLock<bool>, name: &str) -> bool {
-    *slot.get_or_init(|| {
-        matches!(
-            std::env::var(name).ok().as_deref(),
-            Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
-        )
-    })
-}
-
 fn sg_debug_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cached_env_flag(&ENABLED, "SG_DEBUG")
+    matches!(
+        crate::perf_flags::value("SG_DEBUG")
+            .map(|s| s.to_string())
+            .as_deref(),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    )
 }
 
 fn sg_input_trace_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cached_env_flag(&ENABLED, "SG_INPUT_TRACE")
+    matches!(
+        crate::perf_flags::value("SG_INPUT_TRACE")
+            .map(|s| s.to_string())
+            .as_deref(),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    )
 }
 
 fn sg_mwnd_object_trace_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cached_env_flag(&ENABLED, "SG_MWND_OBJECT_TRACE")
+    matches!(
+        crate::perf_flags::value("SG_MWND_OBJECT_TRACE")
+            .map(|s| s.to_string())
+            .as_deref(),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    )
 }
 
 fn sg_render_tree_debug_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cached_env_flag(&ENABLED, "SG_RENDER_TREE_DEBUG")
+    matches!(
+        crate::perf_flags::value("SG_RENDER_TREE_DEBUG")
+            .map(|s| s.to_string())
+            .as_deref(),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    )
 }
 
 fn config_button_trace_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cached_env_flag(&ENABLED, "SG_CONFIG_BUTTON_TRACE")
+    matches!(
+        crate::perf_flags::value("SG_CONFIG_BUTTON_TRACE")
+            .map(|s| s.to_string())
+            .as_deref(),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    )
 }
 
 fn config_button_trace_object(obj: &globals::ObjectState) -> bool {
@@ -9362,8 +9214,7 @@ fn trace_config_event_frame_prop_write(
 }
 
 fn save_load_render_trace_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| env_is_set!("SG_SAVELOAD_TRACE"))
+    crate::perf_flags::is_set("SG_SAVELOAD_TRACE")
 }
 
 fn trace_save_load_render_sprites(ctx: &CommandContext, list: &[RenderSprite]) {
@@ -9372,7 +9223,7 @@ fn trace_save_load_render_sprites(ctx: &CommandContext, list: &[RenderSprite]) {
         scene.contains("sys10_sv") || scene.contains("save") || scene.contains("load");
     let mut emitted = 0usize;
     for (idx, rs) in list.iter().enumerate() {
-        let Some(ref image_id) = rs.sprite.image_id else {
+        let Some(image_id) = rs.sprite.image_id else {
             continue;
         };
         let info = ctx.images.debug_image_info(image_id);
@@ -9402,6 +9253,23 @@ fn trace_save_load_render_sprites(ctx: &CommandContext, list: &[RenderSprite]) {
         }
         if !(near_origin || unowned || path_match) {
             continue;
+        }
+        if crate::perf_flags::is_set("SG_GEOM_TRACE") {
+            let (lw, lh) = (ctx.screen_w.max(1), ctx.screen_h.max(1));
+            eprintln!(
+                "[SG_GEOM_TRACE] logical={}x{} src={} layer={:?} fit={:?} size_mode={:?} pos=({},{}) scale=({:?},{:?}) clip={:?}",
+                lw,
+                lh,
+                source,
+                rs.layer_id,
+                rs.sprite.fit,
+                rs.sprite.size_mode,
+                rs.sprite.x,
+                rs.sprite.y,
+                rs.sprite.scale_x,
+                rs.sprite.scale_y,
+                rs.sprite.dst_clip
+            );
         }
         eprintln!(
             "[SG_SAVELOAD_TRACE][RENDER] idx={} scene={} source={} layer_id={:?} sprite_id={:?} image={:?} image_size={}x{} image_version={} image_source={} frame={:?} pos=({}, {}) visible={} alpha={} tr={} order=({}, {}) packed_order={} fit={:?} size_mode={:?} clip={:?}",
@@ -9705,12 +9573,12 @@ fn object_backend_sprite_local_offset(
             .position(|id| *id == sprite_id)
             .and_then(|idx| {
                 obj.runtime
-                    .number_sprite_offsets
+                    .number_sprite_layout
                     .get(idx)
                     .copied()
                     .flatten()
             })
-            .map(|x| (i64::from(x), 0))
+            .map(|layout| (i64::from(layout.offset_x), 0))
             .unwrap_or((0, 0));
     }
     let globals::ObjectBackend::String { glyphs, .. } = &obj.backend else {
@@ -9739,10 +9607,12 @@ fn apply_object_backend_sprite_local_offset(
     if local_x == 0 && local_y == 0 {
         return;
     }
-    sprite.x = (sprite.x as i64 + local_x).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-    sprite.y = (sprite.y as i64 + local_y).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-    // Rectangle edges, glyphs and digits use the object's transform origin.
-    // Moving a backend quad requires the inverse pivot adjustment.
+    // Anchored sprites transform relative to their center. Moving both the
+    // anchor and its pivot would apply the local offset twice.
+    if !sprite.object_anchor {
+        sprite.x = (sprite.x as i64 + local_x).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        sprite.y = (sprite.y as i64 + local_y).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    }
     sprite.pivot_x -= local_x as f32;
     sprite.pivot_y -= local_y as f32;
 }
@@ -9817,12 +9687,13 @@ struct ObjectRenderInfo {
     blend: crate::layer::SpriteBlend,
     child_sort_type: i64,
     dst_clip: Option<ClipRect>,
+    src_clip: Option<ClipRect>,
     billboard: bool,
     file_name: Option<String>,
     mesh_animation: crate::mesh3d::MeshAnimationState,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct ParentRenderState {
     world_no: i64,
     pos_x: f32,
@@ -9851,10 +9722,10 @@ struct ParentRenderState {
     color_add_b: i32,
     blend: crate::layer::SpriteBlend,
     dst_clip: Option<ClipRect>,
-    mask_image_id: Option<ImageHandle>,
+    mask_image_id: Option<ImageId>,
     mask_offset_x: i32,
     mask_offset_y: i32,
-    tonecurve_image_id: Option<ImageHandle>,
+    tonecurve_image_id: Option<ImageId>,
     tonecurve_row: f32,
     tonecurve_sat: f32,
 }
@@ -9879,6 +9750,17 @@ struct ButtonSortKey {
 impl ButtonSortKey {
     fn display_tuple(self) -> String {
         format!("({}, {})", self.order, self.layer)
+    }
+
+    /// Neutral element for the parent-chain accumulation below.
+    const ZERO: Self = Self { order: 0, layer: 0 };
+
+    /// `C_tnm_sorter` addition: both components are summed.
+    fn plus(self, rhs: Self) -> Self {
+        Self {
+            order: self.order + rhs.order,
+            layer: self.layer + rhs.layer,
+        }
     }
 }
 
@@ -9921,7 +9803,7 @@ struct ButtonHitCandidate {
     runtime_slot: usize,
     se_no: i64,
     was_hit: bool,
-    event_enabled: bool,
+    selected: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -9930,7 +9812,7 @@ struct ButtonOwnerInfo {
     runtime_slot: usize,
     se_no: i64,
     was_hit: bool,
-    event_enabled: bool,
+    selected: bool,
 }
 
 fn push_object_button_decided_action(
@@ -9997,78 +9879,41 @@ fn push_object_button_decided_action(
     }
 }
 
-// Pass the same runtime conditions through pointer, gamepad and rendering
-// paths, even when a stage is mutably borrowed for input processing.
-#[derive(Clone, Copy, Debug, Default)]
-struct MenuConditions {
-    read_skip: bool,
-    hide_mwnd: bool,
-    msg_back: bool,
-    save: bool,
-    return_to_sel: bool,
-    koe_play: bool,
-    quick_slots: usize,
-}
-
-impl CommandContext {
-    fn menu_conditions(&self) -> MenuConditions {
-        MenuConditions {
-            read_skip: self.runtime_read_skip_is_enable(),
-            hide_mwnd: !self.globals.script.hide_mwnd_disable,
-            msg_back: self.can_open_msg_back(),
-            save: self
-                .local_save_snapshot
-                .as_ref()
-                .is_some_and(|s| !s.local_stream.is_empty()),
-            return_to_sel: self.has_selection_snapshot,
-            koe_play: self.globals.script.cur_koe_no >= 0,
-            quick_slots: self.tables.quick_slot_count,
-        }
-    }
-}
-
 fn syscom_feature_enabled_for_button(
     syscom: &globals::SyscomRuntimeState,
     button: &globals::ObjectButtonState,
-    conditions: MenuConditions,
 ) -> bool {
     match button.sys_type {
         TNM_SYSCOM_TYPE_NONE => true,
-        TNM_SYSCOM_TYPE_SAVE => conditions.save && syscom.save_feature.check_enabled() != 0,
+        TNM_SYSCOM_TYPE_SAVE => {
+            syscom.save_feature.check_enabled() != 0 && syscom.runtime_save_available
+        }
         TNM_SYSCOM_TYPE_LOAD => syscom.load_feature.check_enabled() != 0,
-        // elm_object_btn.cpp::C_elm_object::get_button_real_state() calls
-        // tnm_syscom_read_skip_is_enable(), which includes the current
-        // committed read flag / unread-skip gate in addition to enable/exist.
-        TNM_SYSCOM_TYPE_READ_SKIP => conditions.read_skip,
+        TNM_SYSCOM_TYPE_READ_SKIP => {
+            syscom.read_skip.check_enabled() != 0 && syscom.runtime_read_skip_available
+        }
         TNM_SYSCOM_TYPE_AUTO_MODE => syscom.auto_mode.check_enabled() != 0,
         TNM_SYSCOM_TYPE_RETURN_SEL => {
-            conditions.return_to_sel && syscom.return_to_sel.check_enabled() != 0
+            syscom.return_to_sel.check_enabled() != 0 && syscom.runtime_return_sel_available
         }
-        TNM_SYSCOM_TYPE_HIDE_MWND => conditions.hide_mwnd && syscom.hide_mwnd.check_enabled() != 0,
-        TNM_SYSCOM_TYPE_MSG_BACK => conditions.msg_back && syscom.msg_back.check_enabled() != 0,
-        TNM_SYSCOM_TYPE_KOE_PLAY => conditions.koe_play,
+        TNM_SYSCOM_TYPE_HIDE_MWND => syscom.runtime_hide_available && syscom.hide_mwnd.check_enabled() != 0,
+        TNM_SYSCOM_TYPE_MSG_BACK => syscom.runtime_msg_back_available && syscom.msg_back.check_enabled() != 0,
+        TNM_SYSCOM_TYPE_KOE_PLAY => syscom.runtime_koe_replay_available,
         TNM_SYSCOM_TYPE_QUICK_SAVE => {
-            conditions.save
-                && syscom.save_feature.check_enabled() != 0
-                && (button.sys_type_opt as usize) < conditions.quick_slots
+            syscom.save_feature.check_enabled() != 0 && syscom.runtime_save_available
+                && (button.sys_type_opt as usize) < syscom.runtime_quick_slot_count
         }
         TNM_SYSCOM_TYPE_QUICK_LOAD => {
             syscom.load_feature.check_enabled() != 0
-                && (button.sys_type_opt as usize) < conditions.quick_slots
-                && syscom
-                    .quick_save_slots
-                    .get(button.sys_type_opt as usize)
+                && usize::try_from(button.sys_type_opt)
+                    .ok()
+                    .filter(|&idx| idx < syscom.runtime_quick_slot_count)
+                    .and_then(|idx| syscom.quick_save_slots.get(idx))
                     .is_some_and(|slot| slot.exist)
         }
         TNM_SYSCOM_TYPE_CONFIG => syscom.config_feature.check_enabled() != 0,
-        TNM_SYSCOM_TYPE_LOCAL_EXTRA_SWITCH => syscom
-            .local_extra_switches
-            .get(button.sys_type_opt as usize)
-            .is_some_and(|slot| slot.check_enabled() != 0),
-        TNM_SYSCOM_TYPE_LOCAL_EXTRA_MODE => syscom
-            .local_extra_modes
-            .get(button.sys_type_opt as usize)
-            .is_some_and(|slot| slot.check_enabled() != 0),
+        TNM_SYSCOM_TYPE_LOCAL_EXTRA_SWITCH => syscom.local_extra_switches.get(button.sys_type_opt as usize).is_some_and(|slot| slot.check_enabled() != 0),
+        TNM_SYSCOM_TYPE_LOCAL_EXTRA_MODE => syscom.local_extra_modes.get(button.sys_type_opt as usize).is_some_and(|slot| slot.check_enabled() != 0),
         TNM_SYSCOM_TYPE_GLOBAL_EXTRA_SWITCH | TNM_SYSCOM_TYPE_GLOBAL_EXTRA_MODE => true,
         _ => true,
     }
@@ -10114,45 +9959,71 @@ fn button_syscom_mode_visible(
 
 fn mwnd_button_forced_disabled(
     syscom: &globals::SyscomRuntimeState,
+    obj: &globals::ObjectState,
     mwnd_button_idx: Option<usize>,
 ) -> bool {
-    // elm_mwnd_waku.cpp applies these flags only to MWND buttons.
-    // Ordinary OBJECT buttons (including EXCALL menus) remain interactive.
+    // `SET_MWND_BTN_*` controls the buttons embedded in the message window.
+    // System-command scenes are ordinary stage objects and do not carry a
+    // message-window button index. Applying the global flag to every stage
+    // object made a game that temporarily disabled message-window buttons
+    // render its SAVE/LOAD/CONFIG/... system menu as disabled too.
+    // The port keeps system-command button objects in the message-window
+    // button list so they share the same hit/render traversal.  Their names
+    // still identify them as `_sys_*`; the original engine did not apply
+    // `SET_MWND_BTN_*` to those system-menu objects.
+    if obj
+        .file_name
+        .as_deref()
+        .is_some_and(|name| name.starts_with("_sys_"))
+    {
+        return false;
+    }
     let Some(idx) = mwnd_button_idx else {
         return false;
     };
-    if syscom.mwnd_btn_disable_all {
-        return true;
-    }
-    syscom
-        .mwnd_btn_disable
-        .get(&(idx as i64))
-        .copied()
-        .unwrap_or(false)
+    syscom.mwnd_btn_disable_all
+        || syscom
+            .mwnd_btn_disable
+            .get(&(idx as i64))
+            .copied()
+            .unwrap_or(false)
+}
+
+fn mwnd_button_touch_disabled(
+    syscom: &globals::SyscomRuntimeState,
+    obj: &globals::ObjectState,
+) -> bool {
+    // `SET_MWND_BTN_TOUCH_*` is scoped to the message-window controls.  The
+    // port's shared window traversal also contains the system-menu objects;
+    // those controls must remain hit-testable while a save carries the
+    // message-window touch flag back into the restored scene.
+    syscom.mwnd_btn_touch_disable
+        && !obj
+            .file_name
+            .as_deref()
+            .is_some_and(|name| name.starts_with("_sys_"))
 }
 
 fn button_effective_disabled(
     syscom: &globals::SyscomRuntimeState,
     obj: &globals::ObjectState,
     mwnd_button_idx: Option<usize>,
-    conditions: MenuConditions,
 ) -> bool {
-    button_disabled_reason(syscom, obj, mwnd_button_idx, conditions).is_some()
+    button_disabled_reason(syscom, obj, mwnd_button_idx).is_some()
 }
 
 fn button_disabled_reason(
     syscom: &globals::SyscomRuntimeState,
     obj: &globals::ObjectState,
     mwnd_button_idx: Option<usize>,
-    conditions: MenuConditions,
 ) -> Option<&'static str> {
     if obj.button.is_disabled() {
         return Some("object_state_disable");
     }
-    if mwnd_button_forced_disabled(syscom, mwnd_button_idx) {
+    if mwnd_button_forced_disabled(syscom, obj, mwnd_button_idx) {
         return Some("syscom_mwnd_button_disable");
     }
-    if !syscom_feature_enabled_for_button(syscom, &obj.button, conditions) {
+    if !syscom_feature_enabled_for_button(syscom, &obj.button) {
         return Some("syscom_feature_disable");
     }
     None
@@ -10176,15 +10047,68 @@ fn object_button_renderable_by_syscom(
     !obj.button.enabled || button_syscom_mode_visible(syscom, &obj.button)
 }
 
-fn button_real_state_for_visual(
+#[cfg(test)]
+mod button_query_tests {
+    use super::*;
+
+    #[test]
+    fn group_decisions_override_pointer_and_idle_groups_use_live_hit_state() {
+        let syscom = globals::SyscomRuntimeState::default();
+        let mut stage = globals::StageFormState::default();
+        stage
+            .group_lists
+            .insert(0, vec![globals::GroupState::default()]);
+        let mut obj = globals::ObjectState::default();
+        obj.button.enabled = true;
+        obj.button.action_no = 0;
+        obj.button.group_no = 0;
+        obj.button.button_no = 8;
+        obj.button.hit = true;
+        obj.button.pushed = true;
+        assert_eq!(button_hit_state(&obj.button), TNM_BTN_STATE_PUSH);
+        assert_eq!(
+            button_real_state(&syscom, &stage, 0, &obj, None),
+            TNM_BTN_STATE_PUSH
+        );
+        stage.group_lists.get_mut(&0).unwrap()[0].hit_button_no = 8;
+        assert_eq!(
+            button_real_state(&syscom, &stage, 0, &obj, None),
+            TNM_BTN_STATE_HIT
+        );
+        obj.button.state = TNM_BTN_STATE_DISABLE;
+        assert_eq!(
+            button_real_state(&syscom, &stage, 0, &obj, None),
+            TNM_BTN_STATE_DISABLE
+        );
+        obj.button.state = TNM_BTN_STATE_NORMAL;
+        obj.button.button_no = -1;
+        obj.button.pushed = false;
+        obj.button.hit = false;
+        assert_eq!(
+            button_real_state(&syscom, &stage, 0, &obj, None),
+            TNM_BTN_STATE_NORMAL
+        );
+    }
+}
+
+fn button_hit_state(button: &globals::ObjectButtonState) -> i64 {
+    if button.pushed {
+        TNM_BTN_STATE_PUSH
+    } else if button.hit {
+        TNM_BTN_STATE_HIT
+    } else {
+        TNM_BTN_STATE_NORMAL
+    }
+}
+
+fn button_real_state(
     syscom: &globals::SyscomRuntimeState,
     st: &globals::StageFormState,
     stage_idx: i64,
     obj: &globals::ObjectState,
     mwnd_button_idx: Option<usize>,
-    conditions: MenuConditions,
 ) -> i64 {
-    if let Some(reason) = button_disabled_reason(syscom, obj, mwnd_button_idx, conditions) {
+    if let Some(reason) = button_disabled_reason(syscom, obj, mwnd_button_idx) {
         if sg_debug_enabled() {
             eprintln!(
                 "[SG_DEBUG][BUTTON_TRACE][VISUAL] real_state=disable reason={} stage={} file={:?} mwnd_button_idx={:?} button_no={} group_no={} group_idx={:?} action_no={} raw_state={} enabled={} hit={} pushed={} sys_type={} sys_opt={} mode={} touch_disable={}",
@@ -10211,7 +10135,7 @@ fn button_real_state_for_visual(
     if obj.button.state == TNM_BTN_STATE_SELECT || obj.button.state == TNM_BTN_STATE_DISABLE {
         return obj.button.state;
     }
-    if syscom.mwnd_btn_touch_disable {
+    if mwnd_button_touch_disabled(syscom, obj) {
         if sg_debug_enabled() && obj.button.enabled {
             eprintln!(
                 "[SG_DEBUG][BUTTON_TRACE][VISUAL] real_state=normal reason=touch_disable stage={} file={:?} mwnd_button_idx={:?} button_no={} group_no={} action_no={}",
@@ -10225,28 +10149,24 @@ fn button_real_state_for_visual(
         }
         return TNM_BTN_STATE_NORMAL;
     }
-    if let Some(gidx) = obj.button.group_idx() {
-        if let Some(gl) = st
-            .group_lists
-            .get(&stage_idx)
-            .and_then(|groups| groups.get(gidx))
-        {
-            if gl.decided_button_no == obj.button.button_no {
-                return TNM_BTN_STATE_PUSH;
-            }
-            if gl.hit_button_no == obj.button.button_no {
-                return TNM_BTN_STATE_HIT;
-            }
-            if gl.pushed_button_no == obj.button.button_no {
-                return TNM_BTN_STATE_PUSH;
-            }
+    // Group decisions take precedence. An idle group still defers to the
+    // object's own pointer state. Negative group values mean no button.
+    let no = obj.button.button_no;
+    if no >= 0
+        && let Some(idx) = obj.button.group_idx()
+        && let Some(group) = st.group_lists.get(&stage_idx).and_then(|v| v.get(idx))
+    {
+        if group.decided_button_no == no {
+            return TNM_BTN_STATE_PUSH;
         }
-    } else if obj.button.pushed {
-        return TNM_BTN_STATE_PUSH;
-    } else if obj.button.hit {
-        return TNM_BTN_STATE_HIT;
+        if group.hit_button_no == no {
+            return TNM_BTN_STATE_HIT;
+        }
+        if group.pushed_button_no == no {
+            return TNM_BTN_STATE_PUSH;
+        }
     }
-    TNM_BTN_STATE_NORMAL
+    button_hit_state(&obj.button)
 }
 
 fn collect_button_decided_action_by_runtime_slot_recursive(
@@ -10272,50 +10192,6 @@ fn collect_button_decided_action_by_runtime_slot_recursive(
         }
     }
     false
-}
-
-fn button_event_enabled_by_runtime_slot_recursive(
-    obj_idx: usize,
-    obj: &globals::ObjectState,
-    runtime_slot: usize,
-    syscom: &globals::SyscomRuntimeState,
-    conditions: MenuConditions,
-) -> Option<bool> {
-    if object_runtime_slot(obj_idx, obj) == runtime_slot {
-        return Some(button_event_enabled(syscom, obj, None, conditions));
-    }
-    for (child_idx, child) in obj.runtime.child_objects.iter().enumerate() {
-        if let Some(enabled) = button_event_enabled_by_runtime_slot_recursive(
-            child_idx,
-            child,
-            runtime_slot,
-            syscom,
-            conditions,
-        ) {
-            return Some(enabled);
-        }
-    }
-    None
-}
-
-fn button_event_enabled_in_list_by_runtime_slot(
-    objs: &[globals::ObjectState],
-    runtime_slot: usize,
-    syscom: &globals::SyscomRuntimeState,
-    conditions: MenuConditions,
-) -> bool {
-    objs.iter()
-        .enumerate()
-        .find_map(|(obj_idx, obj)| {
-            button_event_enabled_by_runtime_slot_recursive(
-                obj_idx,
-                obj,
-                runtime_slot,
-                syscom,
-                conditions,
-            )
-        })
-        .unwrap_or(false)
 }
 
 fn find_button_se_no_by_runtime_slot_recursive(
@@ -10367,26 +10243,6 @@ fn set_button_pushed_by_runtime_slot_recursive(
         }
     }
     false
-}
-
-fn pushed_group_button_recursive(
-    obj_idx: usize,
-    obj: &globals::ObjectState,
-    group_idx: usize,
-) -> Option<(i64, usize)> {
-    if obj.button.enabled
-        && obj.button.pushed
-        && !obj.button.is_disabled()
-        && !obj.button.is_selected()
-        && obj.button.group_idx() == Some(group_idx)
-    {
-        return Some((obj.button.button_no, object_runtime_slot(obj_idx, obj)));
-    }
-    obj.runtime
-        .child_objects
-        .iter()
-        .enumerate()
-        .find_map(|(idx, child)| pushed_group_button_recursive(idx, child, group_idx))
 }
 
 fn object_button_push_keep_by_runtime_slot_recursive(
@@ -10458,44 +10314,24 @@ fn set_button_pushed_recursive(obj: &mut globals::ObjectState, group_idx: usize,
 fn mark_standalone_button_pushed_from_hit_recursive(
     _obj_idx: usize,
     obj: &mut globals::ObjectState,
-    syscom: &globals::SyscomRuntimeState,
-    conditions: MenuConditions,
-    mwnd_button_idx: Option<usize>,
 ) -> Option<i64> {
-    if has_standalone_button_registration(obj) && obj.button.hit {
+    if has_standalone_button_action(obj) && obj.button.hit {
         let was_pushed = obj.button.pushed;
         obj.button.last_pushed = obj.button.pushed;
         obj.button.pushed = true;
-        if !was_pushed && button_event_enabled(syscom, obj, mwnd_button_idx, conditions) {
+        if !was_pushed {
             return Some(obj.button.se_no);
         }
     }
     for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
-        if let Some(se_no) = mark_standalone_button_pushed_from_hit_recursive(
-            child_idx,
-            child,
-            syscom,
-            conditions,
-            mwnd_button_idx,
-        ) {
+        if let Some(se_no) = mark_standalone_button_pushed_from_hit_recursive(child_idx, child) {
             return Some(se_no);
         }
     }
     None
 }
-
-fn registered_button_hit_recursive(obj: &globals::ObjectState) -> bool {
-    if obj.button.enabled && obj.button.action_no >= 0 && obj.button.hit {
-        return true;
-    }
-    obj.runtime
-        .child_objects
-        .iter()
-        .any(registered_button_hit_recursive)
-}
-
 fn standalone_button_hit_recursive(obj: &globals::ObjectState) -> bool {
-    if has_standalone_button_registration(obj) && obj.button.hit {
+    if has_standalone_button_action(obj) && obj.button.hit {
         return true;
     }
     obj.runtime
@@ -10505,7 +10341,7 @@ fn standalone_button_hit_recursive(obj: &globals::ObjectState) -> bool {
 }
 
 fn standalone_button_pushed_recursive(obj: &globals::ObjectState) -> bool {
-    if has_standalone_button_registration(obj) && obj.button.pushed {
+    if has_standalone_button_action(obj) && obj.button.pushed {
         return true;
     }
     obj.runtime
@@ -10552,16 +10388,15 @@ fn hit_test_render_sprite(
     if !sprite.visible || sprite.tr == 0 {
         return false;
     }
-    if let Some(clip) = sprite.dst_clip
-        && (mx < clip.left || my < clip.top || mx >= clip.right || my >= clip.bottom)
-    {
-        return false;
+    if let Some(clip) = sprite.dst_clip {
+        if mx < clip.left || my < clip.top || mx >= clip.right || my >= clip.bottom {
+            return false;
+        }
     }
-    let image = sprite
+    let img = sprite
         .image_id
-        .as_ref()
-        .and_then(|img_id| images.get(img_id));
-    let img = image.as_deref();
+        .and_then(|img_id| images.get(img_id))
+        .map(|image| image.as_ref());
     let emote = sprite.emote_render.as_deref();
     if img.is_none() && emote.is_none() {
         return false;
@@ -10573,9 +10408,14 @@ fn hit_test_render_sprite(
     } else {
         return false;
     };
-    let (w, h) = match sprite.size_mode {
-        SpriteSizeMode::Intrinsic => (intrinsic_w as f32, intrinsic_h as f32),
-        SpriteSizeMode::Explicit { width, height } => (width as f32, height as f32),
+    let Some([src_left, src_top, src_right, src_bottom]) =
+        crate::render_math::sprite_source_rect(sprite, intrinsic_w, intrinsic_h)
+    else {
+        return false;
+    };
+    let [left, top, right, bottom] = match sprite.size_mode {
+        SpriteSizeMode::Intrinsic => [src_left, src_top, src_right, src_bottom],
+        SpriteSizeMode::Explicit { width, height } => [0.0, 0.0, width as f32, height as f32],
     };
     let (anchor_x, anchor_y) = match sprite.fit {
         SpriteFit::PixelRect => (sprite.x as f32, sprite.y as f32),
@@ -10605,17 +10445,18 @@ fn hit_test_render_sprite(
     };
     let local_x = px / sprite.scale_x + sprite.pivot_x + tex_center_x;
     let local_y = py / sprite.scale_y + sprite.pivot_y + tex_center_y;
-    if !(0.0 <= local_x && local_x < w && 0.0 <= local_y && local_y < h) {
+    if !(left <= local_x && local_x < right && top <= local_y && local_y < bottom) {
         return false;
     }
     if alpha_test {
-        let (sx, sy) = match sprite.src_clip {
-            Some(src) => (
-                src.left.saturating_add(local_x.floor() as i32),
-                src.top.saturating_add(local_y.floor() as i32),
+        let (sx, sy) = match sprite.size_mode {
+            SpriteSizeMode::Intrinsic => (local_x, local_y),
+            SpriteSizeMode::Explicit { .. } => (
+                src_left + local_x / right * (src_right - src_left),
+                src_top + local_y / bottom * (src_bottom - src_top),
             ),
-            None => (local_x.floor() as i32, local_y.floor() as i32),
         };
+        let (sx, sy) = (sx.floor() as i32, sy.floor() as i32);
         let opaque = if let Some(img) = img {
             CommandContext::alpha_test_image(img, sx, sy)
         } else if let Some(packet) = emote {
@@ -10665,32 +10506,11 @@ fn button_sort_ge(lhs: ButtonSortKey, rhs: ButtonSortKey) -> bool {
     lhs.order > rhs.order || (lhs.order == rhs.order && lhs.layer >= rhs.layer)
 }
 
-fn has_standalone_button_registration(obj: &globals::ObjectState) -> bool {
-    // C_elm_object::regist_button() registers an action button independently
-    // of get_button_real_state().  SELECT and DISABLE are event-layer states:
-    // the button manager must still hit/capture them so DECIDE cannot leak to
-    // the script.
-    obj.button.enabled && obj.button.group_idx().is_none() && obj.button.action_no >= 0
-}
-
 fn has_standalone_button_action(obj: &globals::ObjectState) -> bool {
-    has_standalone_button_registration(obj)
+    obj.button.enabled
         && !obj.button.is_disabled()
-        && !obj.button.is_selected()
-}
-
-fn button_event_enabled(
-    syscom: &globals::SyscomRuntimeState,
-    obj: &globals::ObjectState,
-    mwnd_button_idx: Option<usize>,
-    conditions: MenuConditions,
-) -> bool {
-    // C_elm_object::button_event() suppresses hover/push/decide notifications,
-    // SE, and decided actions when the button state is SELECT or DISABLE while
-    // keeping visual state (SELECT vs DISABLE) and hit capture intact.
-    !syscom.mwnd_btn_touch_disable
-        && !obj.button.is_selected()
-        && !button_effective_disabled(syscom, obj, mwnd_button_idx, conditions)
+        && obj.button.group_idx().is_none()
+        && obj.button.action_no >= 0
 }
 
 fn merge_button_hit(
@@ -10769,8 +10589,7 @@ fn object_button_fallback_sprite(
     }
 
     if parent_state.is_none()
-        && let Some((layer_id, sprite_id)) =
-            gfx.object_sprite_binding(stage_idx, runtime_slot as i64)
+        && let Some((layer_id, sprite_id)) = gfx.object_sprite_binding(stage_idx, runtime_slot as i64)
     {
         return layers.layer(layer_id)?.sprite(sprite_id).cloned();
     }
@@ -10822,12 +10641,9 @@ fn object_button_fallback_sprite(
     let file_name = obj.file_name.as_ref()?;
     let img_id = CommandContext::load_any_image_for_hit(images, file_name.as_str(), patno)?;
 
-    let mut sprite = Sprite {
-        image_id: Some(img_id.clone()),
-        ..Default::default()
-    };
-
-    if let Some(img) = images.get(&img_id) {
+    let mut sprite = Sprite::default();
+    sprite.image_id = Some(img_id);
+    if let Some(img) = images.get(img_id) {
         sprite.object_anchor = true;
         sprite.texture_center_x = img.center_x as f32;
         sprite.texture_center_y = img.center_y as f32;
@@ -10878,27 +10694,17 @@ fn collect_standalone_button_decided_actions_recursive(
     obj: &globals::ObjectState,
     out: &mut Vec<globals::PendingButtonAction>,
     sounds: &mut Vec<i64>,
-    syscom: &globals::SyscomRuntimeState,
-    conditions: MenuConditions,
-    mwnd_button_idx: Option<usize>,
 ) {
-    if has_standalone_button_registration(obj)
+    if has_standalone_button_action(obj)
+        && !obj.button.is_selected()
         && obj.button.pushed
         && (obj.button.hit || obj.button.push_keep)
-        && button_event_enabled(syscom, obj, mwnd_button_idx, conditions)
     {
         push_object_button_decided_action(obj, out);
         sounds.push(obj.button.se_no);
     }
     for child in &obj.runtime.child_objects {
-        collect_standalone_button_decided_actions_recursive(
-            child,
-            out,
-            sounds,
-            syscom,
-            conditions,
-            mwnd_button_idx,
-        );
+        collect_standalone_button_decided_actions_recursive(child, out, sounds);
     }
 }
 
@@ -10927,6 +10733,7 @@ struct ButtonObjectRenderInfo {
     tr_rep: i64,
     world_no: i64,
     dst_clip: Option<ClipRect>,
+    src_clip: Option<ClipRect>,
 }
 
 fn fetch_bound_render_sprites_for_hit(
@@ -10963,33 +10770,6 @@ fn fetch_bound_render_sprites_for_hit(
         }
     }
     out
-}
-
-/// The first sprite `fetch_bound_render_sprites_for_hit` would return,
-/// borrowed: parents only read a few of its fields, and cloning every bound
-/// sprite of every parent on each hover update showed in profiles.
-fn first_bound_render_sprite<'a>(
-    layers: &'a LayerManager,
-    gfx: &graphics::GfxRuntime,
-    stage_idx: i64,
-    runtime_slot: usize,
-    obj: &globals::ObjectState,
-) -> Option<&'a Sprite> {
-    let pick = |lid: LayerId, sid: SpriteId| {
-        layers
-            .layer(lid)?
-            .sprite(sid)
-            .filter(|sprite| sprite.image_id.is_some() || sprite.emote_render.is_some())
-    };
-    match &obj.backend {
-        globals::ObjectBackend::Gfx => gfx
-            .object_sprite_binding(stage_idx, runtime_slot as i64)
-            .and_then(|(lid, sid)| pick(lid, sid)),
-        globals::ObjectBackend::None => None,
-        backend => layer_backed_object_sprite_bindings(backend)
-            .into_iter()
-            .find_map(|(lid, sid)| pick(lid, sid)),
-    }
 }
 
 fn button_object_render_info(
@@ -11143,6 +10923,7 @@ fn button_object_render_info(
         tr_rep,
         world_no: extra(ids.obj_world, obj.base.world),
         dst_clip,
+        src_clip: forms::stage::object_src_clip_from_props(ids, obj),
     }
 }
 
@@ -11162,6 +10943,7 @@ fn apply_button_object_render_info_to_sprite(sprite: &mut Sprite, info: &ButtonO
     sprite.rotate_y = info.rotate_y as f32 * std::f32::consts::PI / 1800.0;
     sprite.tr = ((info.tr.clamp(0, 255) * info.tr_rep.clamp(0, 255)) / 255).clamp(0, 255) as u8;
     sprite.dst_clip = info.dst_clip;
+    sprite.src_clip = info.src_clip;
 }
 
 fn finalize_button_object_center_rep_to_sprite(sprite: &mut Sprite, info: &ButtonObjectRenderInfo) {
@@ -11178,18 +10960,18 @@ fn object_button_hit_sort_key_from_render(
     gfx: &graphics::GfxRuntime,
     ids: &constants::RuntimeConstants,
     syscom: &globals::SyscomRuntimeState,
-    conditions: MenuConditions,
     stage_idx: i64,
     obj_idx: usize,
     obj: &globals::ObjectState,
     mx: i32,
     my: i32,
     parent_state: Option<ParentRenderState>,
+    parent_sorter: ButtonSortKey,
 ) -> Option<ButtonSortKey> {
-    // C_tnm_btn_mng hit-tests every registered button first.  Dynamic/static
-    // DISABLE and mwnd_btn_touch_disable are checked later by button_event();
-    // they suppress the event, not physical input capture.
-    if !object_button_renderable_by_syscom(syscom, obj) {
+    if !object_button_renderable_by_syscom(syscom, obj)
+        || button_effective_disabled(syscom, obj, None)
+        || mwnd_button_touch_disabled(syscom, obj)
+    {
         if sg_debug_enabled() && obj.button.enabled {
             eprintln!(
                 "[SG_DEBUG][BUTTON_TRACE][HIT] reject stage={} obj_idx={} runtime_slot={} file={:?} mx={} my={} visible={} disabled_reason={:?} touch_disable={} button_no={} group_no={} group_idx={:?} action_no={} state={} hit={} pushed={} alpha_test={} sys_type={} sys_opt={} mode={}",
@@ -11200,7 +10982,7 @@ fn object_button_hit_sort_key_from_render(
                 mx,
                 my,
                 object_button_renderable_by_syscom(syscom, obj),
-                button_disabled_reason(syscom, obj, None, conditions),
+                button_disabled_reason(syscom, obj, None),
                 syscom.mwnd_btn_touch_disable,
                 obj.button.button_no,
                 obj.button.group_no,
@@ -11222,7 +11004,12 @@ fn object_button_hit_sort_key_from_render(
         object_button_bound_hit_sprites(layers, gfx, ids, stage_idx, obj_idx, obj, &parent_state);
     for rs in &bound {
         if hit_test_render_sprite(images, &rs.sprite, mx, my, obj.button.alpha_test) {
-            let sort_key = object_button_sort_key(ids, gfx, stage_idx, runtime_slot, obj);
+            // C_elm_object::frame() submits `m_op.obp.sorter + parent_trp->sorter`
+            // for every object in the tree, so a nested button always outranks the
+            // ancestors it is drawn inside of. Without the accumulated sorter a
+            // dialog panel button shadows its own YES/NO children.
+            let sort_key =
+                object_button_sort_key(ids, gfx, stage_idx, runtime_slot, obj).plus(parent_sorter);
             if sg_debug_enabled() {
                 eprintln!(
                     "[SG_DEBUG][BUTTON_TRACE][HIT] success stage={} obj_idx={} runtime_slot={} file={:?} mx={} my={} button_no={} group_no={} group_idx={:?} action_no={} state={} hit={} pushed={} alpha_test={} sprite=({:?},{:?}) pos=({}, {}) size_mode={:?} sort={}",
@@ -11289,7 +11076,9 @@ fn object_button_bound_hit_sprites(
     );
     for rs in &mut bound {
         apply_button_object_render_info_to_sprite(&mut rs.sprite, &info);
-        apply_object_backend_sprite_local_offset(obj, rs.sprite_id, &mut rs.sprite);
+        if matches!(obj.backend, globals::ObjectBackend::Number { .. }) {
+            apply_object_backend_sprite_local_offset(obj, rs.sprite_id, &mut rs.sprite);
+        }
         if let Some(parent) = parent_state {
             apply_parent_render_state_to_sprite(
                 &mut rs.sprite,
@@ -11313,7 +11102,7 @@ fn button_parent_render_state(
 ) -> ParentRenderState {
     let runtime_slot = object_runtime_slot(obj_idx, obj);
     let info = button_object_render_info(ids, gfx, stage_idx, obj_idx, obj);
-    let first = first_bound_render_sprite(layers, gfx, stage_idx, runtime_slot, obj);
+    let bound = fetch_bound_render_sprites_for_hit(layers, gfx, stage_idx, runtime_slot, obj);
     let mut cur = ParentRenderState {
         world_no: info.world_no,
         pos_x: (info.x + info.x_rep) as f32,
@@ -11342,28 +11131,17 @@ fn button_parent_render_state(
         color_add_b: 0,
         blend: crate::layer::SpriteBlend::Normal,
         dst_clip: info.dst_clip,
-        mask_image_id: first.and_then(|s| s.mask_image_id.clone()),
-        mask_offset_x: first.map(|s| s.mask_offset_x).unwrap_or(0),
-        mask_offset_y: first.map(|s| s.mask_offset_y).unwrap_or(0),
-        tonecurve_image_id: first.and_then(|s| s.tonecurve_image_id.clone()),
-        tonecurve_row: first.map(|s| s.tonecurve_row).unwrap_or(0.0),
-        tonecurve_sat: first.map(|s| s.tonecurve_sat).unwrap_or(0.0),
+        mask_image_id: bound.first().and_then(|s| s.sprite.mask_image_id),
+        mask_offset_x: bound.first().map(|s| s.sprite.mask_offset_x).unwrap_or(0),
+        mask_offset_y: bound.first().map(|s| s.sprite.mask_offset_y).unwrap_or(0),
+        tonecurve_image_id: bound.first().and_then(|s| s.sprite.tonecurve_image_id),
+        tonecurve_row: bound.first().map(|s| s.sprite.tonecurve_row).unwrap_or(0.0),
+        tonecurve_sat: bound.first().map(|s| s.sprite.tonecurve_sat).unwrap_or(0.0),
     };
     if let Some(parent) = parent_state {
         cur = compose_parent_render_state(parent, cur);
     }
     cur
-}
-
-/// Whether an object or a descendant owns a standalone button (as `recurse`
-/// in `hit_test_standalone_action_button_recursive` decides it).
-fn subtree_has_standalone_button_owner(obj: &globals::ObjectState) -> bool {
-    (has_standalone_button_registration(obj) && !obj.base.no_event_hint)
-        || obj
-            .runtime
-            .child_objects
-            .iter()
-            .any(subtree_has_standalone_button_owner)
 }
 
 fn hit_test_standalone_action_button_recursive(
@@ -11372,8 +11150,6 @@ fn hit_test_standalone_action_button_recursive(
     gfx: &graphics::GfxRuntime,
     ids: &constants::RuntimeConstants,
     syscom: &globals::SyscomRuntimeState,
-    conditions: MenuConditions,
-    mwnd_button_idx: Option<usize>,
     stage_idx: i64,
     mx: i32,
     my: i32,
@@ -11387,8 +11163,6 @@ fn hit_test_standalone_action_button_recursive(
         gfx: &graphics::GfxRuntime,
         ids: &constants::RuntimeConstants,
         syscom: &globals::SyscomRuntimeState,
-        conditions: MenuConditions,
-        mwnd_button_idx: Option<usize>,
         stage_idx: i64,
         mx: i32,
         my: i32,
@@ -11396,89 +11170,77 @@ fn hit_test_standalone_action_button_recursive(
         obj: &mut globals::ObjectState,
         parent_state: Option<ParentRenderState>,
         inherited_owner: Option<ButtonOwnerInfo>,
+        parent_sorter: ButtonSortKey,
     ) -> Option<ButtonHitCandidate> {
         let runtime_slot = object_runtime_slot(obj_idx, obj);
-        let current_owner = if has_standalone_button_registration(obj) && !obj.base.no_event_hint {
+        let current_owner = if has_standalone_button_action(obj) && !obj.base.no_event_hint {
             Some(ButtonOwnerInfo {
                 button_no: obj.button.button_no,
                 runtime_slot,
                 se_no: obj.button.se_no,
                 was_hit: obj.button.last_hit,
-                event_enabled: button_event_enabled(syscom, obj, mwnd_button_idx, conditions),
+                selected: obj.button.is_selected(),
             })
         } else {
             None
         };
         let effective_owner = current_owner.or(inherited_owner);
 
+        // C_elm_object::frame() hands children `&m_trp` with a zero parent_order,
+        // so a child sorter is `own + parent_trp->sorter`.
+        let child_sorter =
+            object_button_sort_key(ids, gfx, stage_idx, runtime_slot, obj).plus(parent_sorter);
+
         let mut best = None;
         let mut tied = false;
-        if let Some(owner) = effective_owner
-            && !obj.base.no_event_hint
-            && let Some(sort_key) = object_button_hit_sort_key_from_render(
-                images,
-                layers,
-                gfx,
-                ids,
-                syscom,
-                conditions,
-                stage_idx,
-                obj_idx,
-                obj,
-                mx,
-                my,
-                parent_state.clone(),
-            )
-        {
-            best = Some(ButtonHitCandidate {
-                button_no: owner.button_no,
-                sort_key,
-                runtime_slot: owner.runtime_slot,
-                se_no: owner.se_no,
-                was_hit: owner.was_hit,
-                event_enabled: owner.event_enabled,
-            });
-        }
-        // Children can only hit through a button owner: an inherited one or
-        // one in their own subtree. Without either, the render state they
-        // would get (about forty property reads per parent, every frame) is
-        // never used.
-        if obj.runtime.child_objects.is_empty()
-            || (effective_owner.is_none()
-                && !obj
-                    .runtime
-                    .child_objects
-                    .iter()
-                    .any(subtree_has_standalone_button_owner))
-        {
-            return if tied { None } else { best };
-        }
-        let cur_parent_state =
-            button_parent_render_state(layers, gfx, ids, stage_idx, obj_idx, obj, parent_state);
-        let parent_sort = object_button_sort_key(ids, gfx, stage_idx, runtime_slot, obj);
-        for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
-            if effective_owner.is_none() && !subtree_has_standalone_button_owner(child) {
-                continue;
+        if let Some(owner) = effective_owner {
+            if !obj.base.no_event_hint {
+                if let Some(sort_key) = object_button_hit_sort_key_from_render(
+                    images,
+                    layers,
+                    gfx,
+                    ids,
+                    syscom,
+                    stage_idx,
+                    obj_idx,
+                    obj,
+                    mx,
+                    my,
+                    parent_state,
+                    parent_sorter,
+                ) {
+                    best = Some(ButtonHitCandidate {
+                        button_no: owner.button_no,
+                        sort_key,
+                        runtime_slot: owner.runtime_slot,
+                        se_no: owner.se_no,
+                        was_hit: owner.was_hit,
+                        selected: owner.selected,
+                    });
+                }
             }
-            if let Some(mut hit) = recurse(
+        }
+        // Leaf nodes have no consumer for an inherited render transform.
+        // In particular, do not resolve/clone sprites for every empty slot.
+        let cur_parent_state = (!obj.runtime.child_objects.is_empty()).then(|| {
+            button_parent_render_state(layers, gfx, ids, stage_idx, obj_idx, obj, parent_state)
+        });
+        for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
+            if let Some(hit) = recurse(
                 images,
                 layers,
                 gfx,
                 ids,
                 syscom,
-                conditions,
-                mwnd_button_idx,
                 stage_idx,
                 mx,
                 my,
                 child_idx,
                 child,
-                Some(cur_parent_state.clone()),
+                cur_parent_state,
                 effective_owner,
+                child_sorter,
             ) {
-                // Native m_trp.sorter adds each ancestor's order and layer.
-                hit.sort_key.order = hit.sort_key.order.saturating_add(parent_sort.order);
-                hit.sort_key.layer = hit.sort_key.layer.saturating_add(parent_sort.layer);
                 merge_button_hit(&mut best, &mut tied, hit);
             }
         }
@@ -11491,8 +11253,6 @@ fn hit_test_standalone_action_button_recursive(
         gfx,
         ids,
         syscom,
-        conditions,
-        mwnd_button_idx,
         stage_idx,
         mx,
         my,
@@ -11500,6 +11260,7 @@ fn hit_test_standalone_action_button_recursive(
         obj,
         parent_state,
         None,
+        ButtonSortKey::ZERO,
     )
 }
 
@@ -11509,7 +11270,6 @@ fn hit_test_object_button_recursive(
     gfx: &graphics::GfxRuntime,
     ids: &constants::RuntimeConstants,
     syscom: &globals::SyscomRuntimeState,
-    conditions: MenuConditions,
     stage_idx: i64,
     group_idx: usize,
     mx: i32,
@@ -11524,7 +11284,6 @@ fn hit_test_object_button_recursive(
         gfx: &graphics::GfxRuntime,
         ids: &constants::RuntimeConstants,
         syscom: &globals::SyscomRuntimeState,
-        conditions: MenuConditions,
         stage_idx: i64,
         group_idx: usize,
         mx: i32,
@@ -11533,9 +11292,11 @@ fn hit_test_object_button_recursive(
         obj: &mut globals::ObjectState,
         parent_state: Option<ParentRenderState>,
         inherited_owner: Option<ButtonOwnerInfo>,
+        parent_sorter: ButtonSortKey,
     ) -> Option<ButtonHitCandidate> {
         let runtime_slot = object_runtime_slot(obj_idx, obj);
         let current_owner = if obj.button.enabled
+            && !obj.button.is_disabled()
             && !obj.base.no_event_hint
             && obj.button.action_no >= 0
             && obj.button.group_idx() == Some(group_idx)
@@ -11545,65 +11306,67 @@ fn hit_test_object_button_recursive(
                 runtime_slot,
                 se_no: obj.button.se_no,
                 was_hit: obj.button.last_hit,
-                event_enabled: button_event_enabled(syscom, obj, None, conditions),
+                selected: obj.button.is_selected(),
             })
         } else {
             None
         };
         let effective_owner = current_owner.or(inherited_owner);
 
+        // See object_button_hit_sort_key_from_render(): nested buttons inherit
+        // the accumulated sorter of the object they are drawn inside of.
+        let child_sorter =
+            object_button_sort_key(ids, gfx, stage_idx, runtime_slot, obj).plus(parent_sorter);
+
         let mut best = None;
         let mut tied = false;
-        if let Some(owner) = effective_owner
-            && !obj.base.no_event_hint
-            && let Some(sort_key) = object_button_hit_sort_key_from_render(
-                images,
-                layers,
-                gfx,
-                ids,
-                syscom,
-                conditions,
-                stage_idx,
-                obj_idx,
-                obj,
-                mx,
-                my,
-                parent_state.clone(),
-            )
-        {
-            best = Some(ButtonHitCandidate {
-                button_no: owner.button_no,
-                sort_key,
-                runtime_slot: owner.runtime_slot,
-                se_no: owner.se_no,
-                was_hit: owner.was_hit,
-                event_enabled: owner.event_enabled,
-            });
+        if let Some(owner) = effective_owner {
+            if !obj.base.no_event_hint {
+                if let Some(sort_key) = object_button_hit_sort_key_from_render(
+                    images,
+                    layers,
+                    gfx,
+                    ids,
+                    syscom,
+                    stage_idx,
+                    obj_idx,
+                    obj,
+                    mx,
+                    my,
+                    parent_state,
+                    parent_sorter,
+                ) {
+                    best = Some(ButtonHitCandidate {
+                        button_no: owner.button_no,
+                        sort_key,
+                        runtime_slot: owner.runtime_slot,
+                        se_no: owner.se_no,
+                        was_hit: owner.was_hit,
+                        selected: owner.selected,
+                    });
+                }
+            }
         }
-        let cur_parent_state =
-            button_parent_render_state(layers, gfx, ids, stage_idx, obj_idx, obj, parent_state);
-        let parent_sort = object_button_sort_key(ids, gfx, stage_idx, runtime_slot, obj);
+        let cur_parent_state = (!obj.runtime.child_objects.is_empty()).then(|| {
+            button_parent_render_state(layers, gfx, ids, stage_idx, obj_idx, obj, parent_state)
+        });
         for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
-            if let Some(mut hit) = recurse(
+            if let Some(hit) = recurse(
                 images,
                 layers,
                 gfx,
                 ids,
                 syscom,
-                conditions,
                 stage_idx,
                 group_idx,
                 mx,
                 my,
                 child_idx,
                 child,
-                Some(cur_parent_state.clone()),
+                cur_parent_state,
                 effective_owner,
+                child_sorter,
             ) {
-                // Include the dialog's layer before comparing its background
-                // button with nested YES/NO buttons, just as rendering does.
-                hit.sort_key.order = hit.sort_key.order.saturating_add(parent_sort.order);
-                hit.sort_key.layer = hit.sort_key.layer.saturating_add(parent_sort.layer);
                 merge_button_hit(&mut best, &mut tied, hit);
             }
         }
@@ -11616,7 +11379,6 @@ fn hit_test_object_button_recursive(
         gfx,
         ids,
         syscom,
-        conditions,
         stage_idx,
         group_idx,
         mx,
@@ -11625,6 +11387,7 @@ fn hit_test_object_button_recursive(
         obj,
         parent_state,
         None,
+        ButtonSortKey::ZERO,
     )
 }
 
@@ -11760,7 +11523,7 @@ fn apply_object_event_animations_recursive(
                 None
             } else {
                 obj.int_event_list_by_op(ids, op_id)
-                    .and_then(|list| list.first())
+                    .and_then(|list| list.get(0))
                     .filter(|ev| ev.check_event())
                     .map(|ev| ev.get_total_value() as i64)
             }
@@ -11811,14 +11574,14 @@ fn apply_object_event_animations_recursive(
         let color_b: Option<i64> = read_ev(ids.obj_color_b_eve, obj);
 
         let mut set_extra_prop = |prop_id: i32, val: Option<i64>| {
-            if prop_id != 0
-                && let Some(v) = val
-            {
-                let old_value = obj.get_int_prop(ids, prop_id);
-                trace_config_event_frame_prop_write(
-                    ids, stage_i64, obj_i64, obj, prop_id, old_value, v,
-                );
-                obj.set_int_prop_from_event_frame(ids, prop_id, v);
+            if prop_id != 0 {
+                if let Some(v) = val {
+                    let old_value = obj.get_int_prop(ids, prop_id);
+                    trace_config_event_frame_prop_write(
+                        ids, stage_i64, obj_i64, obj, prop_id, old_value, v,
+                    );
+                    obj.set_int_prop_from_event_frame(ids, prop_id, v);
+                }
             }
         };
         set_extra_prop(ids.obj_x, x);
@@ -12192,8 +11955,8 @@ fn weather_pattern(obj: &mut globals::ObjectState, idx: usize) -> i64 {
     let first = p.pat_no_00.min(p.pat_no_01);
     let last = p.pat_no_00.max(p.pat_no_01);
     let span = (last - first + 1).max(1);
-    match (p.pat_mode, p.pat_time) {
-        (1, 1..) => {
+    match p.pat_mode {
+        1 if p.pat_time > 0 => {
             let t = obj
                 .weather_work
                 .sub
@@ -12202,7 +11965,7 @@ fn weather_pattern(obj: &mut globals::ObjectState, idx: usize) -> i64 {
                 .unwrap_or(0);
             first + t.saturating_mul(span) / p.pat_time
         }
-        (2, _) => first + obj.weather_work.rand_mod(span),
+        2 => first + obj.weather_work.rand_mod(span),
         _ => p.pat_no_00,
     }
 }
@@ -12241,7 +12004,7 @@ fn set_weather_sprite(
     obj: &globals::ObjectState,
     layer_id: LayerId,
     sprite_id: SpriteId,
-    image_id: Option<ImageHandle>,
+    image_id: Option<ImageId>,
     x: i64,
     y: i64,
     alpha: u8,
@@ -12254,7 +12017,7 @@ fn set_weather_sprite(
     let Some(sprite) = layer.sprite_mut(sprite_id) else {
         return;
     };
-    sprite.image_id = image_id.clone();
+    sprite.image_id = image_id;
     sprite.visible = image_id.is_some() && obj.get_int_prop(ids, ids.obj_disp) != 0 && alpha > 0;
     sprite.fit = SpriteFit::PixelRect;
     sprite.size_mode = SpriteSizeMode::Intrinsic;
@@ -12334,7 +12097,6 @@ fn sync_weather_object_recursive(
                 y = weather_wrap_position(y, screen_h);
 
                 let (over_l, over_r, over_u, over_d) = image_id
-                    .as_ref()
                     .and_then(|id| images.get(id))
                     .map(|img| {
                         let sx = sub.scale_x as f64 / 1000.0;
@@ -12381,7 +12143,7 @@ fn sync_weather_object_recursive(
                             obj,
                             layer_id,
                             sid,
-                            image_id.clone(),
+                            image_id,
                             x + offset.0,
                             y + offset.1,
                             alpha,
@@ -12480,18 +12242,18 @@ fn install_object_movie_preview_if_missing(
     match movie_mgr.ensure_omv_preview_frame(file) {
         Ok(frame) => {
             let img_id = images.insert_image_arc(frame.clone());
-            *image_id = Some(img_id.clone());
+            *image_id = Some(img_id);
             *width = frame.width;
             *height = frame.height;
-            obj.movie.frame_image_ids[0] = Some(img_id.clone());
+            obj.movie.frame_image_ids[0] = Some(img_id);
             obj.movie.frame_image_cursor = 0;
-            if let Some(layer) = layers.layer_mut(*layer_id)
-                && let Some(sprite) = layer.sprite_mut(*sprite_id)
-            {
-                sprite.image_id = Some(img_id.clone());
-                sprite.object_anchor = true;
-                sprite.texture_center_x = 0.0;
-                sprite.texture_center_y = 0.0;
+            if let Some(layer) = layers.layer_mut(*layer_id) {
+                if let Some(sprite) = layer.sprite_mut(*sprite_id) {
+                    sprite.image_id = Some(img_id);
+                    sprite.object_anchor = true;
+                    sprite.texture_center_x = 0.0;
+                    sprite.texture_center_y = 0.0;
+                }
             }
             if trace || sg_debug_enabled() {
                 eprintln!(
@@ -12520,7 +12282,6 @@ fn install_object_movie_stream_frame(
     file: &str,
     frame_idx: usize,
     frame: std::sync::Arc<crate::assets::RgbaImage>,
-    source_size: Option<(u32, u32)>,
     trace: bool,
 ) {
     let globals::ObjectBackend::Movie {
@@ -12536,42 +12297,29 @@ fn install_object_movie_stream_frame(
 
     // C_elm_object::restruct_movie() creates one D3DUSAGE_DYNAMIC texture and
     // C_elm_object::movie_frame() updates that same texture with
-    // D3DLOCK_DISCARD. Keep the ImageHandle stable for the entire OBJECT movie
+    // D3DLOCK_DISCARD. Keep the ImageId stable for the entire OBJECT movie
     // lifetime so the renderer can update one GPU texture in place without
     // invalidating/rebuilding the sprite bind group on every decoded frame.
-    let img_id = if let Some(ref id) = obj.movie.frame_image_ids[0] {
+    let img_id = if let Some(id) = obj.movie.frame_image_ids[0] {
         let _ = images.replace_image_arc(id, frame.clone());
-        id.clone()
+        id
     } else {
         let id = images.insert_image_arc(frame.clone());
-        obj.movie.frame_image_ids[0] = Some(id.clone());
+        obj.movie.frame_image_ids[0] = Some(id);
         id
     };
     obj.movie.frame_image_cursor = 0;
 
-    // The object is as large as the video, even when the decoded picture is
-    // smaller (Vita): the sprite then stretches it to that size.
-    let (video_w, video_h) = source_size
-        .filter(|&(w, h)| w > 0 && h > 0)
-        .unwrap_or((frame.width, frame.height));
-    *image_id = Some(img_id.clone());
-    *width = video_w;
-    *height = video_h;
-    if let Some(layer) = layers.layer_mut(*layer_id)
-        && let Some(sprite) = layer.sprite_mut(*sprite_id)
-    {
-        sprite.size_mode = if (video_w, video_h) == (frame.width, frame.height) {
-            SpriteSizeMode::Intrinsic
-        } else {
-            SpriteSizeMode::Explicit {
-                width: video_w,
-                height: video_h,
-            }
-        };
-        sprite.image_id = Some(img_id.clone());
-        sprite.object_anchor = true;
-        sprite.texture_center_x = 0.0;
-        sprite.texture_center_y = 0.0;
+    *image_id = Some(img_id);
+    *width = frame.width;
+    *height = frame.height;
+    if let Some(layer) = layers.layer_mut(*layer_id) {
+        if let Some(sprite) = layer.sprite_mut(*sprite_id) {
+            sprite.image_id = Some(img_id);
+            sprite.object_anchor = true;
+            sprite.texture_center_x = 0.0;
+            sprite.texture_center_y = 0.0;
+        }
     }
     if trace || sg_debug_enabled() {
         eprintln!(
@@ -12609,10 +12357,10 @@ fn sync_emote_object_recursive(
         } else {
             fallback
         };
-        if let Some(runtime) = obj.emote.runtime.as_mut()
-            && let Err(err) = runtime.set_face_talk(mouth)
-        {
-            log::error!("Emote face_talk update failed: {err:#}");
+        if let Some(runtime) = obj.emote.runtime.as_mut() {
+            if let Err(err) = runtime.set_face_talk(mouth) {
+                log::error!("Emote face_talk update failed: {err:#}");
+            }
         }
         if let globals::ObjectBackend::Rect {
             layer_id,
@@ -12620,22 +12368,24 @@ fn sync_emote_object_recursive(
             width,
             height,
         } = obj.backend
-            && let Some(sprite) = layers
+        {
+            if let Some(sprite) = layers
                 .layer_mut(layer_id)
                 .and_then(|layer| layer.sprite_mut(sprite_id))
-        {
-            sprite.emote_render = obj.emote.runtime.as_ref().map(|runtime| {
-                runtime.packet(
-                    obj.emote.width,
-                    obj.emote.height,
-                    obj.emote.rep_x,
-                    obj.emote.rep_y,
-                    obj.button.alpha_test,
-                )
-            });
-            sprite.size_mode = SpriteSizeMode::Explicit { width, height };
-            sprite.alpha_test = true;
-            sprite.alpha_blend = true;
+            {
+                sprite.emote_render = obj.emote.runtime.as_ref().and_then(|runtime| {
+                    runtime.packet(
+                        obj.emote.width,
+                        obj.emote.height,
+                        obj.emote.rep_x,
+                        obj.emote.rep_y,
+                        obj.button.alpha_test,
+                    )
+                });
+                sprite.size_mode = SpriteSizeMode::Explicit { width, height };
+                sprite.alpha_test = true;
+                sprite.alpha_blend = true;
+            }
         }
     }
     for child in &mut obj.runtime.child_objects {
@@ -12661,137 +12411,140 @@ fn sync_movie_object_recursive(
     stage_idx: i64,
     obj_idx: i64,
     obj: &mut globals::ObjectState,
-    _decoded_any: &mut bool,
+    decoded_any: &mut bool,
 ) {
-    let trace = env_is_set!("SG_MOVIE_TRACE");
-    if obj.object_type == 9
-        && let Some(file_name) = obj.file_name.clone()
-    {
-        if trace {
-            eprintln!(
-                "[SG_MOVIE_TRACE] enter stage={} obj={} file={} playing={} pause={} backend={:?} children={}",
-                stage_idx,
-                obj_idx,
-                file_name,
-                obj.movie.playing,
-                obj.movie.pause_flag,
-                obj.backend,
-                obj.runtime.child_objects.len()
-            );
-        }
-        let file = file_name.as_str();
-        if obj.movie.just_finished {
-            if let Some(id) = obj.movie.audio_id.take() {
-                movie_mgr.stop_audio(id);
+    let trace = crate::perf_flags::is_set("SG_MOVIE_TRACE");
+    if obj.used && obj.object_type == 9 {
+        if let Some(file_name) = obj.file_name.clone() {
+            if trace {
+                eprintln!(
+                    "[SG_MOVIE_TRACE] enter stage={} obj={} file={} playing={} pause={} backend={:?} children={}",
+                    stage_idx,
+                    obj_idx,
+                    file_name,
+                    obj.movie.playing,
+                    obj.movie.pause_flag,
+                    obj.backend,
+                    obj.runtime.child_objects.len()
+                );
             }
-            obj.movie.just_finished = false;
-            if obj.movie.auto_free_flag {
-                // C_elm_object::update_movie calls init_type(true) at EOS when
-                // auto-free is enabled, regardless of whether a visible frame was
-                // installed. Decoder failure must not leave a dead movie object.
-                if let globals::ObjectBackend::Movie {
+            let file = file_name.as_str();
+            if obj.movie.just_finished {
+                if let Some(id) = obj.movie.audio_id.take() {
+                    movie_mgr.stop_audio(id);
+                }
+                obj.movie.just_finished = false;
+                if obj.movie.auto_free_flag {
+                    // C_elm_object::update_movie calls init_type(true) at EOS when
+                    // auto-free is enabled, regardless of whether a visible frame was
+                    // installed. Decoder failure must not leave a dead movie object.
+                    if let globals::ObjectBackend::Movie {
+                        layer_id,
+                        sprite_id,
+                        ..
+                    } = obj.backend
+                    {
+                        if let Some(layer) = layers.layer_mut(layer_id) {
+                            if let Some(sprite) = layer.sprite_mut(sprite_id) {
+                                sprite.visible = false;
+                                sprite.image_id = None;
+                            }
+                        }
+                    }
+                    obj.init_type_like();
+                }
+            } else if !obj.movie.playing {
+                if let Some(id) = obj.movie.audio_id.take() {
+                    movie_mgr.stop_audio(id);
+                }
+            }
+
+            if obj.object_type == 9 {
+                let (layer_id, sprite_id) = if let globals::ObjectBackend::Movie {
                     layer_id,
                     sprite_id,
                     ..
-                } = obj.backend
-                    && let Some(layer) = layers.layer_mut(layer_id)
-                    && let Some(sprite) = layer.sprite_mut(sprite_id)
+                } = &obj.backend
                 {
-                    sprite.visible = false;
-                    sprite.image_id = None;
-                }
-                obj.init_type_like();
-            }
-        } else if !obj.movie.playing
-            && let Some(id) = obj.movie.audio_id.take()
-        {
-            movie_mgr.stop_audio(id);
-        }
-
-        if obj.object_type == 9 {
-            let (layer_id, sprite_id) = if let globals::ObjectBackend::Movie {
-                layer_id,
-                sprite_id,
-                ..
-            } = &obj.backend
-            {
-                (*layer_id, *sprite_id)
-            } else {
-                let Some(layer_id) = gfx.ensure_stage_layer_id(layers, stage_idx) else {
-                    return;
+                    (*layer_id, *sprite_id)
+                } else {
+                    let Some(layer_id) = gfx.ensure_stage_layer_id(layers, stage_idx) else {
+                        return;
+                    };
+                    let Some(layer) = layers.layer_mut(layer_id) else {
+                        return;
+                    };
+                    let sid = layer.create_sprite();
+                    if let Some(sprite) = layer.sprite_mut(sid) {
+                        sprite.visible = true;
+                        sprite.alpha = 255;
+                        sprite.fit = SpriteFit::PixelRect;
+                        sprite.size_mode = SpriteSizeMode::Intrinsic;
+                        sprite.object_anchor = true;
+                        sprite.texture_center_x = 0.0;
+                        sprite.texture_center_y = 0.0;
+                        sprite.x = 0;
+                        sprite.y = 0;
+                        sprite.order = 0;
+                    }
+                    obj.backend = globals::ObjectBackend::Movie {
+                        layer_id,
+                        sprite_id: sid,
+                        image_id: None,
+                        width: 0,
+                        height: 0,
+                    };
+                    (layer_id, sid)
                 };
-                let Some(layer) = layers.layer_mut(layer_id) else {
-                    return;
-                };
-                let sid = layer.create_sprite();
-                if let Some(sprite) = layer.sprite_mut(sid) {
-                    sprite.visible = true;
-                    sprite.alpha = 255;
-                    sprite.fit = SpriteFit::PixelRect;
-                    sprite.size_mode = SpriteSizeMode::Intrinsic;
-                    sprite.object_anchor = true;
-                    sprite.texture_center_x = 0.0;
-                    sprite.texture_center_y = 0.0;
-                    sprite.x = 0;
-                    sprite.y = 0;
-                    sprite.order = 0;
+
+                if let Some(layer) = layers.layer_mut(layer_id) {
+                    if let Some(sprite) = layer.sprite_mut(sprite_id) {
+                        let render_info =
+                            button_object_render_info(ids, gfx, stage_idx, obj_idx as usize, obj);
+                        apply_button_object_render_info_to_sprite(sprite, &render_info);
+                        finalize_button_object_center_rep_to_sprite(sprite, &render_info);
+                        if ids.obj_alpha != 0 {
+                            sprite.alpha = obj
+                                .lookup_int_prop(ids, ids.obj_alpha)
+                                .unwrap_or(255)
+                                .clamp(0, 255) as u8;
+                        }
+                        if ids.obj_order != 0 {
+                            sprite.order =
+                                obj.lookup_int_prop(ids, ids.obj_order).unwrap_or(0) as i32;
+                        }
+                        sprite.blend = crate::layer::SpriteBlend::from_i64(
+                            obj.lookup_int_prop(ids, ids.obj_blend).unwrap_or(0),
+                        );
+                        // C++ OBJECT movie uses movie_frame() and trp_to_rp(), so OBJECT.CENTER
+                        // must shift the OMV quad just like a texture object. The dynamic OMV
+                        // texture itself keeps the C_d3d_texture default center of (0, 0).
+                        sprite.object_anchor = true;
+                        sprite.texture_center_x = 0.0;
+                        sprite.texture_center_y = 0.0;
+                    }
                 }
-                obj.backend = globals::ObjectBackend::Movie {
-                    layer_id,
-                    sprite_id: sid,
-                    image_id: None,
-                    width: obj.movie.width,
-                    height: obj.movie.height,
-                };
-                (layer_id, sid)
-            };
 
-            if let Some(layer) = layers.layer_mut(layer_id)
-                && let Some(sprite) = layer.sprite_mut(sprite_id)
-            {
-                let render_info =
-                    button_object_render_info(ids, gfx, stage_idx, obj_idx as usize, obj);
-                apply_button_object_render_info_to_sprite(sprite, &render_info);
-                finalize_button_object_center_rep_to_sprite(sprite, &render_info);
-                if ids.obj_alpha != 0 {
-                    sprite.alpha = obj
-                        .lookup_int_prop(ids, ids.obj_alpha)
-                        .unwrap_or(255)
-                        .clamp(0, 255) as u8;
+                // Object movie sprites need a texture immediately after CREATE_MOVIE.
+                // The streaming decoder can return None while its worker is warming up;
+                // without this preview surface the object stays as image_id=None/0x0 and
+                // is filtered out by render submission. The stream path below replaces it.
+                let seeking = obj.movie.seeked;
+                if seeking {
+                    if let Some(id) = obj.movie.audio_id.take() {
+                        movie_mgr.stop_audio(id);
+                    }
+                } else {
+                    install_object_movie_preview_if_missing(
+                        layers, movie_mgr, images, obj, stage_idx, obj_idx, file, trace,
+                    );
                 }
-                if ids.obj_order != 0 {
-                    sprite.order = obj.lookup_int_prop(ids, ids.obj_order).unwrap_or(0) as i32;
-                }
-                sprite.blend = crate::layer::SpriteBlend::from_i64(
-                    obj.lookup_int_prop(ids, ids.obj_blend).unwrap_or(0),
-                );
-                // C++ OBJECT movie uses movie_frame() and trp_to_rp(), so OBJECT.CENTER
-                // must shift the OMV quad just like a texture object. The dynamic OMV
-                // texture itself keeps the C_d3d_texture default center of (0, 0).
-                sprite.object_anchor = true;
-                sprite.texture_center_x = 0.0;
-                sprite.texture_center_y = 0.0;
-            }
+                obj.movie.just_looped = false;
 
-            // Object movie sprites need a texture immediately after CREATE_MOVIE.
-            // The streaming decoder can return None while its worker is warming up;
-            // without this preview surface the object stays as image_id=None/0x0 and
-            // is filtered out by render submission. The stream path below replaces it.
-            install_object_movie_preview_if_missing(
-                layers, movie_mgr, images, obj, stage_idx, obj_idx, file, trace,
-            );
-
-            if obj.movie.seeked
-                && let Some(id) = obj.movie.audio_id.take()
-            {
-                movie_mgr.stop_audio(id);
-            }
-            obj.movie.seeked = false;
-            obj.movie.just_looped = false;
-
-            if let Some(id) = obj.movie.audio_id {
-                if let Some(position_ms) = movie_mgr.audio_playback_position_ms(id) {
-                    obj.movie.timer_ms = position_ms;
+                if let Some(id) = obj.movie.audio_id {
+                    if let Some(position_ms) = movie_mgr.audio_playback_position_ms(id) {
+                        obj.movie.timer_ms = position_ms;
+                    }
                     if movie_mgr.audio_playback_finished(id) {
                         obj.movie.audio_id = None;
                         if !obj.movie.loop_flag {
@@ -12802,175 +12555,166 @@ fn sync_movie_object_recursive(
                             obj.movie.just_finished = true;
                         }
                     }
-                } else {
-                    // Keep object-movie video alive if only its streaming audio
-                    // decoder failed.  This mirrors GLOBAL.MOV handling above.
-                    obj.movie.audio_id = None;
-                    obj.movie.audio_started_once = true;
                 }
-            }
 
-            // Pause/resume is edge-triggered by the OBJECT commands in
-            // forms/stage.rs. Reissuing Kira resume every native tick can
-            // continuously restart its transition state and produce choppy
-            // movie audio even while video rendering remains smooth.
+                // Pause/resume is edge-triggered by the OBJECT commands in
+                // forms/stage.rs. Reissuing Kira resume every native tick can
+                // continuously restart its transition state and produce choppy
+                // movie audio even while video rendering remains smooth.
 
-            if obj.movie.pause_flag {
-                if let globals::ObjectBackend::Movie {
-                    layer_id,
-                    sprite_id,
-                    image_id,
-                    width,
-                    height,
-                } = &mut obj.backend
-                    && image_id.is_none()
-                {
-                    match movie_mgr.ensure_preview_frame(file) {
-                        Ok(frame) => {
-                            let img_id = images.insert_image_arc(frame.clone());
-                            *image_id = Some(img_id.clone());
-                            *width = frame.width;
-                            *height = frame.height;
-                            if let Some(layer) = layers.layer_mut(*layer_id)
-                                && let Some(sprite) = layer.sprite_mut(*sprite_id)
-                            {
-                                sprite.image_id = Some(img_id);
-                                sprite.object_anchor = true;
-                                sprite.texture_center_x = 0.0;
-                                sprite.texture_center_y = 0.0;
-                            }
-                            if trace {
-                                eprintln!(
-                                    "[SG_MOVIE_TRACE] installed paused preview stage={} obj={} file={} size={}x{}",
-                                    stage_idx, obj_idx, file, frame.width, frame.height,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            if trace {
-                                eprintln!(
-                                    "[SG_MOVIE_TRACE] paused preview decode failed stage={} obj={} file={} err={:#}",
-                                    stage_idx, obj_idx, file, err,
-                                );
-                            }
-                        }
-                    }
-                }
-                for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
-                    sync_movie_object_recursive(
-                        ids,
-                        layers,
-                        movie_mgr,
-                        audio,
-                        gfx,
-                        images,
-                        stage_idx,
-                        object_runtime_slot(child_idx, child) as i64,
-                        child,
-                        _decoded_any,
-                    );
-                }
-                return;
-            }
-
-            if trace {
-                eprintln!(
-                    "[SG_MOVIE_TRACE] poll_stream stage={} obj={} file={}",
-                    stage_idx, obj_idx, file
-                );
-            }
-            let polled = match movie_mgr.poll_global_movie_frame_with_loop(
-                file,
-                obj.movie.timer_ms,
-                obj.movie.loop_flag,
-            ) {
-                Ok(Some(frame)) => frame,
-                Ok(None) => {
-                    if obj.movie.last_frame_idx.is_none() {
-                        obj.movie.timer_ms = 0;
-                        obj.movie.last_tick = Some(crate::platform_time::Instant::now());
-                    }
-                    for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
-                        sync_movie_object_recursive(
-                            ids,
-                            layers,
-                            movie_mgr,
-                            audio,
-                            gfx,
-                            images,
-                            stage_idx,
-                            object_runtime_slot(child_idx, child) as i64,
-                            child,
-                            _decoded_any,
-                        );
-                    }
-                    return;
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[SG_MOVIE] object movie error stage={} obj={} file={}: {:#}",
-                        stage_idx, obj_idx, file, err
-                    );
-                    obj.movie.playing = false;
-                    for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
-                        sync_movie_object_recursive(
-                            ids,
-                            layers,
-                            movie_mgr,
-                            audio,
-                            gfx,
-                            images,
-                            stage_idx,
-                            object_runtime_slot(child_idx, child) as i64,
-                            child,
-                            _decoded_any,
-                        );
-                    }
-                    return;
-                }
-            };
-            if obj.movie.total_ms.is_none() || polled.total_ms.is_some() {
-                obj.movie.total_ms = polled.total_ms.or(obj.movie.total_ms);
-            }
-            let frame_idx = polled.frame_idx;
-            let last_idx = obj.movie.last_frame_idx;
-            let small_rewind = last_idx
-                .is_some_and(|last| frame_idx < last && frame_idx.saturating_add(1) >= last);
-            if last_idx != Some(frame_idx) && !small_rewind {
-                obj.movie.last_frame_idx = Some(frame_idx);
-                let frame = polled.frame.clone();
-                install_object_movie_stream_frame(
-                    layers,
-                    images,
-                    obj,
-                    stage_idx,
-                    obj_idx,
-                    file,
-                    frame_idx,
-                    frame,
-                    polled.source_size,
-                    trace,
-                );
-            }
-            // Keep OBJECT movie video on the same independent media clock as
-            // GLOBAL.MOV while ASF/WMA audio is still being decoded.  The old
-            // path forced timer_ms back to zero until `polled.audio` became
-            // ready, freezing WMV video on its first/preview frame for the
-            // entire background audio decode.  When audio becomes available,
-            // start it at the current movie time; from then on the audio handle
-            // becomes the master clock through audio_playback_position_ms().
-            if obj.movie.playing && obj.movie.audio_id.is_none() {
-                if let Some(track) = polled.audio.as_ref() {
-                    if let Ok(id) =
-                        movie_mgr.start_audio(audio, track, obj.movie.timer_ms, obj.movie.loop_flag)
+                if obj.movie.pause_flag && !seeking {
+                    if let globals::ObjectBackend::Movie {
+                        layer_id,
+                        sprite_id,
+                        image_id,
+                        width,
+                        height,
+                    } = &mut obj.backend
                     {
-                        obj.movie.audio_id = Some(id);
-                        obj.movie.audio_started_once = true;
+                        if image_id.is_none() {
+                            match movie_mgr.ensure_preview_frame(file) {
+                                Ok(frame) => {
+                                    let img_id = images.insert_image_arc(frame.clone());
+                                    *image_id = Some(img_id);
+                                    *width = frame.width;
+                                    *height = frame.height;
+                                    if let Some(layer) = layers.layer_mut(*layer_id) {
+                                        if let Some(sprite) = layer.sprite_mut(*sprite_id) {
+                                            sprite.image_id = Some(img_id);
+                                            sprite.object_anchor = true;
+                                            sprite.texture_center_x = 0.0;
+                                            sprite.texture_center_y = 0.0;
+                                        }
+                                    }
+                                    if trace {
+                                        eprintln!(
+                                            "[SG_MOVIE_TRACE] installed paused preview stage={} obj={} file={} size={}x{}",
+                                            stage_idx, obj_idx, file, frame.width, frame.height,
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    if trace {
+                                        eprintln!(
+                                            "[SG_MOVIE_TRACE] paused preview decode failed stage={} obj={} file={} err={:#}",
+                                            stage_idx, obj_idx, file, err,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
-                } else if polled.audio_ready {
-                    // No soundtrack (or audio decode failed): do not retry a
-                    // completed probe forever, and never hold video at t=0.
-                    obj.movie.audio_started_once = true;
+                    for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
+                        sync_movie_object_recursive(
+                            ids,
+                            layers,
+                            movie_mgr,
+                            audio,
+                            gfx,
+                            images,
+                            stage_idx,
+                            object_runtime_slot(child_idx, child) as i64,
+                            child,
+                            decoded_any,
+                        );
+                    }
+                    return;
+                }
+
+                if trace {
+                    eprintln!(
+                        "[SG_MOVIE_TRACE] poll_stream stage={} obj={} file={}",
+                        stage_idx, obj_idx, file
+                    );
+                }
+                let polled = match movie_mgr.poll_movie_frame(
+                    file,
+                    obj.movie.timer_ms,
+                    obj.movie.loop_flag,
+                    seeking,
+                ) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => {
+                        if obj.movie.last_frame_idx.is_none() && !seeking {
+                            obj.movie.timer_ms = 0;
+                            obj.movie.last_tick = Some(crate::platform_time::Instant::now());
+                        }
+                        for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
+                            sync_movie_object_recursive(
+                                ids,
+                                layers,
+                                movie_mgr,
+                                audio,
+                                gfx,
+                                images,
+                                stage_idx,
+                                object_runtime_slot(child_idx, child) as i64,
+                                child,
+                                decoded_any,
+                            );
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[SG_MOVIE] object movie error stage={} obj={} file={}: {:#}",
+                            stage_idx, obj_idx, file, err
+                        );
+                        obj.movie.playing = false;
+                        obj.movie.seeked = false;
+                        for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
+                            sync_movie_object_recursive(
+                                ids,
+                                layers,
+                                movie_mgr,
+                                audio,
+                                gfx,
+                                images,
+                                stage_idx,
+                                object_runtime_slot(child_idx, child) as i64,
+                                child,
+                                decoded_any,
+                            );
+                        }
+                        return;
+                    }
+                };
+                obj.movie.seeked = false;
+                if obj.movie.total_ms.is_none() || polled.total_ms.is_some() {
+                    obj.movie.total_ms = polled.total_ms.or(obj.movie.total_ms);
+                }
+                let frame_idx = polled.frame_idx;
+                let last_idx = obj.movie.last_frame_idx;
+                let small_rewind = last_idx
+                    .is_some_and(|last| frame_idx < last && frame_idx.saturating_add(1) >= last);
+                if seeking || (last_idx != Some(frame_idx) && !small_rewind) {
+                    obj.movie.last_frame_idx = Some(frame_idx);
+                    let frame = polled.frame.clone();
+                    install_object_movie_stream_frame(
+                        layers, images, obj, stage_idx, obj_idx, file, frame_idx, frame, trace,
+                    );
+                }
+                let waiting_for_movie_audio_start =
+                    obj.movie.audio_id.is_none() && polled.audio.is_none() && !polled.audio_ready;
+                if obj.movie.playing && !obj.movie.pause_flag && obj.movie.audio_id.is_none() {
+                    if let Some(track) = polled.audio.as_ref() {
+                        if let Ok(id) = movie_mgr.start_audio(
+                            audio,
+                            track,
+                            obj.movie.timer_ms,
+                            obj.movie.loop_flag,
+                        ) {
+                            obj.movie.audio_id = Some(id);
+                            obj.movie.audio_started_once = true;
+                        }
+                    }
+                }
+                if waiting_for_movie_audio_start
+                    && obj.movie.audio_id.is_none()
+                    && !obj.movie.audio_started_once
+                {
+                    obj.movie.timer_ms = 0;
+                    obj.movie.last_tick = Some(crate::platform_time::Instant::now());
                 }
             }
         }
@@ -12987,7 +12731,7 @@ fn sync_movie_object_recursive(
             stage_idx,
             object_runtime_slot(child_idx, child) as i64,
             child,
-            _decoded_any,
+            decoded_any,
         );
     }
 }
@@ -13000,7 +12744,7 @@ fn apply_object_masks_recursive(
     obj_i64: i64,
     obj: &mut globals::ObjectState,
     mask_info: &[Option<(String, i32, i32)>],
-    resolved_masks: &HashMap<String, ImageHandle>,
+    resolved_masks: &HashMap<String, ImageId>,
     inherited_mask_no: i64,
 ) {
     let mask_no = if ids.obj_mask_no != 0 {
@@ -13022,7 +12766,7 @@ fn apply_object_masks_recursive(
         .and_then(|(mask_name, mask_x, mask_y)| {
             resolved_masks
                 .get(mask_name)
-                .cloned()
+                .copied()
                 .map(|mask_image_id| (mask_image_id, *mask_x, *mask_y))
         });
 
@@ -13045,7 +12789,7 @@ fn apply_object_masks_recursive(
         else {
             continue;
         };
-        if let Some((mask_image_id, mask_x, mask_y)) = mask_binding.clone() {
+        if let Some((mask_image_id, mask_x, mask_y)) = mask_binding {
             sprite.mask_image_id = Some(mask_image_id);
             sprite.mask_offset_x = mask_x;
             sprite.mask_offset_y = mask_y;
@@ -13086,25 +12830,26 @@ fn apply_object_tonecurves_recursive(
     } else {
         -1
     };
-    if tonecurve_no >= 0
-        && let Some((tonecurve_image_id, tonecurve_row, tonecurve_sat)) =
+    if tonecurve_no >= 0 {
+        if let Some((tonecurve_image_id, tonecurve_row, tonecurve_sat)) =
             tonecurve.shader_binding(images, tonecurve_no as i32)
-    {
-        let targets: Vec<(LayerId, SpriteId)> = match &obj.backend {
-            globals::ObjectBackend::Gfx => gfx
-                .object_sprite_binding(stage_i64, obj_i64)
-                .into_iter()
-                .collect(),
-            backend => layer_backed_object_sprite_bindings(backend),
-        };
-        for (layer_id, sprite_id) in targets {
-            if let Some(sprite) = layers
-                .layer_mut(layer_id)
-                .and_then(|l| l.sprite_mut(sprite_id))
-            {
-                sprite.tonecurve_image_id = Some(tonecurve_image_id.clone());
-                sprite.tonecurve_row = tonecurve_row;
-                sprite.tonecurve_sat = tonecurve_sat;
+        {
+            let targets: Vec<(LayerId, SpriteId)> = match &obj.backend {
+                globals::ObjectBackend::Gfx => gfx
+                    .object_sprite_binding(stage_i64, obj_i64)
+                    .into_iter()
+                    .collect(),
+                backend => layer_backed_object_sprite_bindings(backend),
+            };
+            for (layer_id, sprite_id) in targets {
+                if let Some(sprite) = layers
+                    .layer_mut(layer_id)
+                    .and_then(|l| l.sprite_mut(sprite_id))
+                {
+                    sprite.tonecurve_image_id = Some(tonecurve_image_id);
+                    sprite.tonecurve_row = tonecurve_row;
+                    sprite.tonecurve_sat = tonecurve_sat;
+                }
             }
         }
     }
@@ -13132,42 +12877,39 @@ fn apply_gan_effects_recursive(
     obj_i64: i64,
     obj: &mut globals::ObjectState,
 ) {
-    if let Some(pat) = obj.gan.current_pat()
-        && !(pat.pat_no == 0 && pat.x == 0 && pat.y == 0 && pat.tr == 255)
-    {
-        let keys: Vec<(LayerId, SpriteId)> = match &obj.backend {
-            globals::ObjectBackend::Gfx => gfx
-                .object_sprite_binding(stage_i64, obj_i64)
-                .into_iter()
-                .collect(),
-            backend => layer_backed_object_sprite_bindings(backend),
-        };
-        let replacement_image = if pat.pat_no != 0 {
-            gfx.object_peek_file(stage_i64, obj_i64).and_then(|file| {
-                let base_pat = gfx.object_peek_patno(stage_i64, obj_i64).unwrap_or(0);
-                let pat_no = (base_pat + pat.pat_no as i64).max(0) as u32;
-                images.load_g00(&file, pat_no).ok()
-            })
-        } else {
-            None
-        };
-        for (layer_id, sprite_id) in keys {
-            let Some(&idx) = index.get(&(Some(layer_id), Some(sprite_id))) else {
-                continue;
+    if let Some(pat) = obj.gan.current_pat() {
+        if !(pat.pat_no == 0 && pat.x == 0 && pat.y == 0 && pat.tr == 255) {
+            let keys: Vec<(LayerId, SpriteId)> = match &obj.backend {
+                globals::ObjectBackend::Gfx => gfx
+                    .object_sprite_binding(stage_i64, obj_i64)
+                    .into_iter()
+                    .collect(),
+                backend => layer_backed_object_sprite_bindings(backend),
             };
-            let sprite = &mut sprites[idx].sprite;
-            if pat.x != 0 {
-                sprite.x = sprite.x.saturating_add(pat.x);
-            }
-            if pat.y != 0 {
-                sprite.y = sprite.y.saturating_add(pat.y);
-            }
-            if pat.tr != 255 {
-                let tr = (sprite.tr as i64 * pat.tr as i64 / 255).clamp(0, 255) as u8;
-                sprite.tr = tr;
-            }
-            if let Some(id) = replacement_image.clone() {
-                sprite.image_id = Some(id);
+            let replacement_image = if pat.pat_no != 0 {
+                gfx.object_peek_file(stage_i64, obj_i64).and_then(|file| {
+                    let base_pat = gfx.object_peek_patno(stage_i64, obj_i64).unwrap_or(0);
+                    let pat_no = (base_pat + pat.pat_no as i64).max(0) as u32;
+                    images.load_g00(&file, pat_no).ok()
+                })
+            } else {
+                None
+            };
+            for (layer_id, sprite_id) in keys {
+                let Some(&idx) = index.get(&(Some(layer_id), Some(sprite_id))) else {
+                    continue;
+                };
+                let sprite = &mut sprites[idx].sprite;
+                // XY/TR already participated in the object tree transform.
+                // This pass only replaces the leaf's texture/pattern metadata.
+                if let Some(id) = replacement_image {
+                    sprite.image_id = Some(id);
+                    if let Some(img) = images.get(id) {
+                        sprite.object_anchor = true;
+                        sprite.texture_center_x = img.center_x as f32;
+                        sprite.texture_center_y = img.center_y as f32;
+                    }
+                }
             }
         }
     }
@@ -13217,10 +12959,10 @@ fn build_parent_render_state(
         color_add_b: info.color_add_b.clamp(0, 255) as i32,
         blend: info.blend,
         dst_clip: info.dst_clip,
-        mask_image_id: first_sprite.and_then(|s| s.mask_image_id.clone()),
+        mask_image_id: first_sprite.and_then(|s| s.mask_image_id),
         mask_offset_x: first_sprite.map(|s| s.mask_offset_x).unwrap_or(0),
         mask_offset_y: first_sprite.map(|s| s.mask_offset_y).unwrap_or(0),
-        tonecurve_image_id: first_sprite.and_then(|s| s.tonecurve_image_id.clone()),
+        tonecurve_image_id: first_sprite.and_then(|s| s.tonecurve_image_id),
         tonecurve_row: first_sprite.map(|s| s.tonecurve_row).unwrap_or(0.0),
         tonecurve_sat: first_sprite.map(|s| s.tonecurve_sat).unwrap_or(0.0),
     }
@@ -13284,12 +13026,12 @@ fn apply_parent_render_state_to_sprite(
         sprite.tr = 0;
     }
     if sprite.mask_image_id.is_none() {
-        sprite.mask_image_id = state.mask_image_id.clone();
+        sprite.mask_image_id = state.mask_image_id;
         sprite.mask_offset_x = state.mask_offset_x;
         sprite.mask_offset_y = state.mask_offset_y;
     }
     if sprite.tonecurve_image_id.is_none() {
-        sprite.tonecurve_image_id = state.tonecurve_image_id.clone();
+        sprite.tonecurve_image_id = state.tonecurve_image_id;
         sprite.tonecurve_row = state.tonecurve_row;
         sprite.tonecurve_sat = state.tonecurve_sat;
     }
@@ -13437,7 +13179,8 @@ fn fetch_bound_render_sprites_impl(
         if visible_only && !sprite.visible {
             return;
         }
-        if !sprite_has_render_payload(sprite) {
+        let has_emote = sprite.emote_render.is_some();
+        if sprite.image_id.is_none() && !has_emote {
             return;
         }
         out.push(RenderSprite::new(Some(lid), Some(sid), sprite.clone()));
@@ -13460,7 +13203,7 @@ fn fetch_bound_render_sprites_impl(
         } => {
             // Backend visibility may be suppressed for tree-owned sprites;
             // the number layout separately selects digits and padding.
-            for (&sprite_id, offset) in sprite_ids.iter().zip(&obj.runtime.number_sprite_offsets) {
+            for (&sprite_id, offset) in sprite_ids.iter().zip(&obj.runtime.number_sprite_layout) {
                 if offset.is_some() {
                     push_one(ctx, *layer_id, sprite_id, visible_only, &mut out);
                 }
@@ -13483,31 +13226,27 @@ fn effective_object_info(
 ) -> ObjectRenderInfo {
     let runtime_slot = object_runtime_slot(obj_idx, obj);
     let ids = &ctx.ids;
-    let base = &obj.base;
-    let ev = &obj.runtime.prop_events;
+    let extra = |id: i32, default: i64| -> i64 {
+        if id != 0 {
+            obj.lookup_int_prop(ids, id).unwrap_or(default)
+        } else {
+            default
+        }
+    };
+    let extra_str = |id: i32| -> Option<String> {
+        if id != 0 {
+            obj.lookup_str_prop(ids, id)
+        } else {
+            None
+        }
+    };
 
-    macro_rules! event_or_base {
-        ($prop_id:expr, $event_id:expr, $field:ident) => {{
-            if $prop_id != 0 || $event_id != 0 {
-                ev.$field.get_total_value() as i64
-            } else {
-                base.$field
-            }
-        }};
-    }
-
-    // C_elm_object::frame consumes the object's parameter block directly.  The
-    // scripting property dispatcher is intentionally not used here: for
-    // event-backed properties lookup_int_prop() already resolves to the same
-    // IntEvent::get_total_value(), and routing every render read through the
-    // generic form/property lookup only repeats opcode-id comparisons.
-    let dst_clip = if base.clip_use != 0 {
+    let dst_clip = if extra(ids.obj_clip_use, obj.base.clip_use) != 0 {
         Some(ClipRect {
-            left: event_or_base!(ids.obj_clip_left, ids.obj_clip_left_eve, clip_left) as i32,
-            top: event_or_base!(ids.obj_clip_top, ids.obj_clip_top_eve, clip_top) as i32,
-            right: event_or_base!(ids.obj_clip_right, ids.obj_clip_right_eve, clip_right) as i32,
-            bottom: event_or_base!(ids.obj_clip_bottom, ids.obj_clip_bottom_eve, clip_bottom)
-                as i32,
+            left: extra(ids.obj_clip_left, obj.base.clip_left) as i32,
+            top: extra(ids.obj_clip_top, obj.base.clip_top) as i32,
+            right: extra(ids.obj_clip_right, obj.base.clip_right) as i32,
+            bottom: extra(ids.obj_clip_bottom, obj.base.clip_bottom) as i32,
         })
     } else {
         None
@@ -13544,54 +13283,55 @@ fn effective_object_info(
                 .div_euclid(255)
         });
 
-    let info = ObjectRenderInfo {
+    let mut info = ObjectRenderInfo {
         runtime_slot,
         used: obj.used,
         object_type: obj.object_type,
-        disp: base.disp != 0,
-        x: event_or_base!(ids.obj_x, ids.obj_x_eve, x),
-        y: event_or_base!(ids.obj_y, ids.obj_y_eve, y),
+        disp: extra(ids.obj_disp, obj.base.disp) != 0,
+        x: extra(ids.obj_x, obj.base.x),
+        y: extra(ids.obj_y, obj.base.y),
         x_rep: x_rep_total,
         y_rep: y_rep_total,
         z_rep: z_rep_total,
-        order: base.order,
-        layer: base.layer,
-        alpha: base.alpha,
-        tr: event_or_base!(ids.obj_tr, ids.obj_tr_eve, tr),
+        order: extra(ids.obj_order, obj.base.order),
+        layer: extra(ids.obj_layer, obj.base.layer),
+        alpha: extra(ids.obj_alpha, obj.base.alpha),
+        tr: extra(ids.obj_tr, obj.base.tr),
         tr_rep: tr_rep_total,
-        mono: event_or_base!(ids.obj_mono, ids.obj_mono_eve, mono),
-        reverse: event_or_base!(ids.obj_reverse, ids.obj_reverse_eve, reverse),
-        bright: event_or_base!(ids.obj_bright, ids.obj_bright_eve, bright),
-        dark: event_or_base!(ids.obj_dark, ids.obj_dark_eve, dark),
-        color_rate: event_or_base!(ids.obj_color_rate, ids.obj_color_rate_eve, color_rate),
-        color_add_r: event_or_base!(ids.obj_color_add_r, ids.obj_color_add_r_eve, color_add_r),
-        color_add_g: event_or_base!(ids.obj_color_add_g, ids.obj_color_add_g_eve, color_add_g),
-        color_add_b: event_or_base!(ids.obj_color_add_b, ids.obj_color_add_b_eve, color_add_b),
-        color_r: event_or_base!(ids.obj_color_r, ids.obj_color_r_eve, color_r),
-        color_g: event_or_base!(ids.obj_color_g, ids.obj_color_g_eve, color_g),
-        color_b: event_or_base!(ids.obj_color_b, ids.obj_color_b_eve, color_b),
-        z: event_or_base!(ids.obj_z, ids.obj_z_eve, z),
-        world_no: base.world,
-        center_x: event_or_base!(ids.obj_center_x, ids.obj_center_x_eve, center_x),
-        center_y: event_or_base!(ids.obj_center_y, ids.obj_center_y_eve, center_y),
-        center_z: event_or_base!(ids.obj_center_z, ids.obj_center_z_eve, center_z),
-        center_rep_x: event_or_base!(ids.obj_center_rep_x, ids.obj_center_rep_x_eve, center_rep_x),
-        center_rep_y: event_or_base!(ids.obj_center_rep_y, ids.obj_center_rep_y_eve, center_rep_y),
-        center_rep_z: event_or_base!(ids.obj_center_rep_z, ids.obj_center_rep_z_eve, center_rep_z),
-        scale_x: event_or_base!(ids.obj_scale_x, ids.obj_scale_x_eve, scale_x),
-        scale_y: event_or_base!(ids.obj_scale_y, ids.obj_scale_y_eve, scale_y),
-        scale_z: event_or_base!(ids.obj_scale_z, ids.obj_scale_z_eve, scale_z),
-        rotate_x: event_or_base!(ids.obj_rotate_x, ids.obj_rotate_x_eve, rotate_x),
-        rotate_y: event_or_base!(ids.obj_rotate_y, ids.obj_rotate_y_eve, rotate_y),
-        rotate_z: event_or_base!(ids.obj_rotate_z, ids.obj_rotate_z_eve, rotate_z),
-        culling: base.culling != 0,
-        alpha_test: base.alpha_test != 0,
-        alpha_blend: base.alpha_blend != 0,
-        fog_use: base.fog_use != 0,
-        light_no: base.light_no,
-        blend: crate::layer::SpriteBlend::from_i64(base.blend),
-        child_sort_type: base.child_sort_type,
+        mono: extra(ids.obj_mono, obj.base.mono),
+        reverse: extra(ids.obj_reverse, obj.base.reverse),
+        bright: extra(ids.obj_bright, obj.base.bright),
+        dark: extra(ids.obj_dark, obj.base.dark),
+        color_rate: extra(ids.obj_color_rate, obj.base.color_rate),
+        color_add_r: extra(ids.obj_color_add_r, obj.base.color_add_r),
+        color_add_g: extra(ids.obj_color_add_g, obj.base.color_add_g),
+        color_add_b: extra(ids.obj_color_add_b, obj.base.color_add_b),
+        color_r: extra(ids.obj_color_r, obj.base.color_r),
+        color_g: extra(ids.obj_color_g, obj.base.color_g),
+        color_b: extra(ids.obj_color_b, obj.base.color_b),
+        z: extra(ids.obj_z, obj.base.z),
+        world_no: extra(ids.obj_world, obj.base.world),
+        center_x: extra(ids.obj_center_x, obj.base.center_x),
+        center_y: extra(ids.obj_center_y, obj.base.center_y),
+        center_z: extra(ids.obj_center_z, obj.base.center_z),
+        center_rep_x: extra(ids.obj_center_rep_x, obj.base.center_rep_x),
+        center_rep_y: extra(ids.obj_center_rep_y, obj.base.center_rep_y),
+        center_rep_z: extra(ids.obj_center_rep_z, obj.base.center_rep_z),
+        scale_x: extra(ids.obj_scale_x, obj.base.scale_x),
+        scale_y: extra(ids.obj_scale_y, obj.base.scale_y),
+        scale_z: extra(ids.obj_scale_z, obj.base.scale_z),
+        rotate_x: extra(ids.obj_rotate_x, obj.base.rotate_x),
+        rotate_y: extra(ids.obj_rotate_y, obj.base.rotate_y),
+        rotate_z: extra(ids.obj_rotate_z, obj.base.rotate_z),
+        culling: extra(ids.obj_culling, obj.base.culling) != 0,
+        alpha_test: extra(ids.obj_alpha_test, obj.base.alpha_test) != 0,
+        alpha_blend: extra(ids.obj_alpha_blend, obj.base.alpha_blend) != 0,
+        fog_use: extra(ids.obj_fog_use, obj.base.fog_use) != 0,
+        light_no: extra(ids.obj_light_no, obj.base.light_no),
+        blend: crate::layer::SpriteBlend::from_i64(extra(ids.obj_blend, obj.base.blend)),
+        child_sort_type: obj.base.child_sort_type,
         dst_clip,
+        src_clip: forms::stage::object_src_clip_from_props(ids, obj),
         billboard: obj.object_type == 7,
         file_name: obj.file_name.clone(),
         mesh_animation: obj.mesh_animation_state.clone(),
@@ -13600,10 +13340,72 @@ fn effective_object_info(
     // The original C_elm_object keeps render parameters exclusively in m_op.obp.
     // copy() may rebuild the type-owned resource first, but it then copies the
     // complete parameter block from the source object; create_trp() reads that
-    // block directly every frame.  GfxRuntime is therefore only backing storage
+    // block directly every frame. GfxRuntime is therefore only backing storage
     // for the leaf resource and must never override the copied logical state.
     // In particular, OBJECT stage-copy reconstruction calls object_create(),
     // whose backing layer/order defaults are not the script-visible sorter.
+    if matches!(&obj.backend, globals::ObjectBackend::None) {
+        if let Some(v) = obj.lookup_int_prop(ids, ids.obj_disp) {
+            info.disp = v != 0;
+        } else if obj.object_type == 0 && !obj.runtime.child_objects.is_empty() {
+            info.disp = true;
+        }
+    }
+
+    let event_total = |event_op: i32, current: i64| -> i64 {
+        if event_op != 0 {
+            obj.int_event_by_op(ids, event_op)
+                .map(|ev| ev.get_total_value() as i64)
+                .unwrap_or(current)
+        } else {
+            current
+        }
+    };
+
+    info.x = event_total(ids.obj_x_eve, info.x);
+    info.y = event_total(ids.obj_y_eve, info.y);
+    info.z = event_total(ids.obj_z_eve, info.z);
+    info.tr = event_total(ids.obj_tr_eve, info.tr);
+    info.mono = event_total(ids.obj_mono_eve, info.mono);
+    info.reverse = event_total(ids.obj_reverse_eve, info.reverse);
+    info.bright = event_total(ids.obj_bright_eve, info.bright);
+    info.dark = event_total(ids.obj_dark_eve, info.dark);
+    info.color_rate = event_total(ids.obj_color_rate_eve, info.color_rate);
+    info.color_add_r = event_total(ids.obj_color_add_r_eve, info.color_add_r);
+    info.color_add_g = event_total(ids.obj_color_add_g_eve, info.color_add_g);
+    info.color_add_b = event_total(ids.obj_color_add_b_eve, info.color_add_b);
+    info.color_r = event_total(ids.obj_color_r_eve, info.color_r);
+    info.color_g = event_total(ids.obj_color_g_eve, info.color_g);
+    info.color_b = event_total(ids.obj_color_b_eve, info.color_b);
+    info.center_x = event_total(ids.obj_center_x_eve, info.center_x);
+    info.center_y = event_total(ids.obj_center_y_eve, info.center_y);
+    info.center_z = event_total(ids.obj_center_z_eve, info.center_z);
+    info.center_rep_x = event_total(ids.obj_center_rep_x_eve, info.center_rep_x);
+    info.center_rep_y = event_total(ids.obj_center_rep_y_eve, info.center_rep_y);
+    info.center_rep_z = event_total(ids.obj_center_rep_z_eve, info.center_rep_z);
+    info.scale_x = event_total(ids.obj_scale_x_eve, info.scale_x);
+    info.scale_y = event_total(ids.obj_scale_y_eve, info.scale_y);
+    info.scale_z = event_total(ids.obj_scale_z_eve, info.scale_z);
+    info.rotate_x = event_total(ids.obj_rotate_x_eve, info.rotate_x);
+    info.rotate_y = event_total(ids.obj_rotate_y_eve, info.rotate_y);
+    info.rotate_z = event_total(ids.obj_rotate_z_eve, info.rotate_z);
+
+    if extra(ids.obj_clip_use, 0) != 0 {
+        info.dst_clip = Some(ClipRect {
+            left: event_total(ids.obj_clip_left_eve, extra(ids.obj_clip_left, 0)) as i32,
+            top: event_total(ids.obj_clip_top_eve, extra(ids.obj_clip_top, 0)) as i32,
+            right: event_total(ids.obj_clip_right_eve, extra(ids.obj_clip_right, 0)) as i32,
+            bottom: event_total(ids.obj_clip_bottom_eve, extra(ids.obj_clip_bottom, 0)) as i32,
+        });
+    }
+
+    // C_elm_object::create_trp applies GAN before parent inheritance and
+    // world/camera projection. Doing this on flattened sprites loses both.
+    if let Some(pat) = obj.gan.current_pat() {
+        info.x = info.x.saturating_add(pat.x as i64);
+        info.y = info.y.saturating_add(pat.y as i64);
+        info.tr = info.tr.clamp(0, 255) * pat.tr as i64 / 255;
+    }
     info
 }
 
@@ -13621,10 +13423,7 @@ fn configure_sprite_3d(
     sprite.rotate_y = info.rotate_y as f32 * std::f32::consts::PI / 1800.0;
     sprite.culling = info.culling;
     sprite.alpha_test = info.alpha_test;
-    // C_elm_object::restruct_type overrides the generic object flag for MESH:
-    // mesh subsets own their material pass and the object sprite itself is
-    // always submitted as opaque.
-    sprite.alpha_blend = object_alpha_blend_for_render(info.object_type, info.alpha_blend);
+    sprite.alpha_blend = info.alpha_blend;
     sprite.fog_use = info.fog_use;
     sprite.light_no = info.light_no as i32;
     sprite.world_no = info.world_no as i32;
@@ -13646,10 +13445,6 @@ fn configure_sprite_3d(
     sprite.camera_target = [0.0, 0.0, 0.0];
     sprite.camera_up = [0.0, 1.0, 0.0];
     sprite.camera_view_angle_deg = 45.0;
-}
-
-fn object_alpha_blend_for_render(object_type: i64, requested: bool) -> bool {
-    object_type != 6 && requested
 }
 
 #[derive(Debug)]
@@ -13772,7 +13567,7 @@ fn object_motion_trace_emit(
     let sprite_desc = sprite
         .map(|s| {
             format!(
-                "sprite_pos=({}, {}, {:.3}) sprite_order={} sprite_sorter=({}, {}) sprite_alpha={} sprite_tr={} image={:?}",
+                "sprite_pos=({}, {}, {:.3}) sprite_order={} sprite_sorter=({}, {}) sprite_alpha={} sprite_tr={} image={:?} src_clip={:?} scale=({}, {}) rotation={}",
                 s.x,
                 s.y,
                 s.z,
@@ -13781,7 +13576,11 @@ fn object_motion_trace_emit(
                 unpack_legacy_sorter_key(s.order).1,
                 s.alpha,
                 s.tr,
-                s.image_id
+                s.image_id,
+                s.src_clip,
+                s.scale_x,
+                s.scale_y,
+                s.rotate
             )
         })
         .unwrap_or_else(|| "sprite_pos=(none) sprite_order=(none) sprite_sorter=(none) sprite_alpha=(none) sprite_tr=(none) image=None".to_string());
@@ -13851,8 +13650,8 @@ fn object_tree_texture_key(
     let slot = object_runtime_slot(obj_idx, obj);
     let image = fetch_bound_render_sprites_any(ctx, stage_idx, slot, obj)
         .first()
-        .and_then(|rs| rs.sprite.image_id.clone());
-    (image.is_some(), image.map(|id| id.key().0).unwrap_or(0))
+        .and_then(|rs| rs.sprite.image_id);
+    (image.is_some(), image.map(|id| id.0).unwrap_or(0))
 }
 
 fn object_tree_stored_axis(obj: &globals::ObjectState, axis: u8) -> i32 {
@@ -13872,7 +13671,6 @@ fn append_object_tree_nodes(
     stage_idx: i64,
     obj_idx: usize,
     obj: &globals::ObjectState,
-    precomputed_info: Option<ObjectRenderInfo>,
     parent_visible: bool,
     parent_order: i64,
     parent_layer: i64,
@@ -13900,8 +13698,7 @@ fn append_object_tree_nodes(
     });
 
     let debug_enabled = sg_render_tree_debug_enabled();
-    let info =
-        precomputed_info.unwrap_or_else(|| effective_object_info(ctx, stage_idx, obj_idx, obj));
+    let info = effective_object_info(ctx, stage_idx, obj_idx, obj);
     let local_tr = ((info.tr.clamp(0, 255) * info.tr_rep.clamp(0, 255)) / 255).clamp(0, 255);
     let visible = parent_visible
         && info.disp
@@ -14153,7 +13950,7 @@ fn append_object_tree_nodes(
             obj.button.action_no,
             obj.button.hit,
             obj.button.pushed,
-            button_disabled_reason(&ctx.globals.syscom, obj, None, ctx.menu_conditions()),
+            button_disabled_reason(&ctx.globals.syscom, obj, None),
             parent_state.is_some()
         ));
     }
@@ -14163,7 +13960,7 @@ fn append_object_tree_nodes(
         }
     }
     let mut cur_parent_state = build_parent_render_state(&info, bound.first().map(|rs| &rs.sprite));
-    if let Some(parent) = parent_state.clone() {
+    if let Some(parent) = parent_state {
         cur_parent_state = compose_parent_render_state(parent, cur_parent_state);
     }
 
@@ -14181,7 +13978,7 @@ fn append_object_tree_nodes(
                 &mut own_sprites,
             );
             for rs in own_sprites[out_len_before..].iter_mut() {
-                if let Some(parent) = parent_state.clone() {
+                if let Some(parent) = parent_state {
                     apply_parent_render_state_to_sprite(&mut rs.sprite, &info, &parent);
                 }
                 finalize_object_center_rep_to_sprite(&mut rs.sprite, &info);
@@ -14219,7 +14016,7 @@ fn append_object_tree_nodes(
                 rs.set_sorter(total_order, sprite_layer);
                 rs.sprite.order = legacy_packed_sorter_key(total_order, sprite_layer);
                 configure_sprite_3d(&mut rs.sprite, &info, worlds, ctx.screen_w, ctx.screen_h);
-                if let Some(parent) = parent_state.clone() {
+                if let Some(parent) = parent_state {
                     apply_parent_render_state_to_sprite(&mut rs.sprite, &info, &parent);
                 }
                 finalize_object_center_rep_to_sprite(&mut rs.sprite, &info);
@@ -14343,44 +14140,44 @@ fn append_object_tree_nodes(
         .filter(|(_, child)| object_participates_in_tree(child))
         .collect();
 
-    let tree_sort_type = if matches!(obj.object_type, 3..=5) {
+    let tree_sort_type = if matches!(obj.object_type, 3 | 4 | 5) {
         // STRING/NUMBER/WEATHER create a fresh dummy sprite for CHILD, whose
         // child-sort mode remains DEFAULT regardless of the owning object.
         0
     } else {
         info.child_sort_type
     };
-    match (tree_sort_type, obj.object_type) {
-        (0 | 1, _) => {
+    match tree_sort_type {
+        0 | 1 => {
             // DEFAULT is sorted at tree-flatten time because one child object
             // may expand to several sibling nodes (STRING/NUMBER/WEATHER).
             // NONE preserves insertion order.
         }
-        (2, _) => {
+        2 => {
             children.sort_by(|(lhs_idx, lhs), (rhs_idx, rhs)| {
                 object_tree_texture_key(ctx, stage_idx, *lhs_idx, lhs)
                     .cmp(&object_tree_texture_key(ctx, stage_idx, *rhs_idx, rhs))
             });
         }
-        (3, 0) => {
+        3 if obj.object_type == 0 => {
             children.sort_by_key(|(_, child)| object_tree_stored_axis(child, 0));
         }
-        (4, 0) => {
+        4 if obj.object_type == 0 => {
             children.sort_by_key(|(_, child)| std::cmp::Reverse(object_tree_stored_axis(child, 0)));
         }
-        (5, 0) => {
+        5 if obj.object_type == 0 => {
             children.sort_by_key(|(_, child)| object_tree_stored_axis(child, 1));
         }
-        (6, 0) => {
+        6 if obj.object_type == 0 => {
             children.sort_by_key(|(_, child)| std::cmp::Reverse(object_tree_stored_axis(child, 1)));
         }
-        (7, 0) => {
+        7 if obj.object_type == 0 => {
             children.sort_by_key(|(_, child)| object_tree_stored_axis(child, 2));
         }
-        (8, 0) => {
+        8 if obj.object_type == 0 => {
             children.sort_by_key(|(_, child)| std::cmp::Reverse(object_tree_stored_axis(child, 2)));
         }
-        (3..=8, _) => {
+        3..=8 => {
             // In the original source, X/Y/Z child sorting is implemented only
             // for TYPE_NONE. Other object types append no children for these
             // modes.
@@ -14401,11 +14198,10 @@ fn append_object_tree_nodes(
             stage_idx,
             child_idx,
             child,
-            None,
             recurse_children,
             total_order,
             total_layer,
-            Some(cur_parent_state.clone()),
+            Some(cur_parent_state),
             &mut child_nodes,
             object_keys,
             debug_lines,
@@ -14417,7 +14213,7 @@ fn append_object_tree_nodes(
     }
 
     match obj.object_type {
-        3..=5 => {
+        3 | 4 | 5 => {
             // STRING/NUMBER/WEATHER add every generated sprite directly to the
             // current parent, then add a separate dummy node for CHILD. This is
             // why they must not be collapsed into one contiguous object group.
@@ -14537,6 +14333,7 @@ fn apply_object_render_info_to_sprite(sprite: &mut Sprite, info: &ObjectRenderIn
     sprite.color_b = info.color_b.clamp(0, 255) as u8;
     sprite.blend = info.blend;
     sprite.dst_clip = info.dst_clip;
+    sprite.src_clip = info.src_clip;
 }
 
 fn finalize_object_center_rep_to_sprite(sprite: &mut Sprite, info: &ObjectRenderInfo) {
@@ -14568,59 +14365,9 @@ fn mark_object_tree_sprite_keys(
     object_keys: &mut HashSet<(LayerId, SpriteId)>,
 ) {
     let runtime_slot = object_runtime_slot(obj_idx, obj);
-    match &obj.backend {
-        globals::ObjectBackend::Gfx => {
-            if let Some(binding) = ctx
-                .gfx
-                .object_sprite_binding(stage_idx, runtime_slot as i64)
-            {
-                object_keys.insert(binding);
-            }
-        }
-        globals::ObjectBackend::None => {}
-        globals::ObjectBackend::Rect {
-            layer_id,
-            sprite_id,
-            ..
-        }
-        | globals::ObjectBackend::Movie {
-            layer_id,
-            sprite_id,
-            ..
-        } => {
-            object_keys.insert((*layer_id, *sprite_id));
-        }
-        globals::ObjectBackend::String {
-            layer_id,
-            shadow_sprite_id,
-            fuchi_sprite_id,
-            sprite_id,
-            glyphs,
-            ..
-        } => {
-            if glyphs.is_empty() {
-                object_keys.insert((*layer_id, *shadow_sprite_id));
-                object_keys.insert((*layer_id, *fuchi_sprite_id));
-                object_keys.insert((*layer_id, *sprite_id));
-            } else {
-                for glyph in glyphs {
-                    object_keys.insert((*layer_id, glyph.shadow_sprite_id));
-                    object_keys.insert((*layer_id, glyph.fuchi_sprite_id));
-                    object_keys.insert((*layer_id, glyph.body_sprite_id));
-                }
-            }
-        }
-        globals::ObjectBackend::Number {
-            layer_id,
-            sprite_ids,
-        }
-        | globals::ObjectBackend::Weather {
-            layer_id,
-            sprite_ids,
-        } => {
-            for &sprite_id in sprite_ids {
-                object_keys.insert((*layer_id, sprite_id));
-            }
+    for rs in fetch_bound_render_sprites_any(ctx, stage_idx, runtime_slot, obj) {
+        if let (Some(lid), Some(sid)) = (rs.layer_id, rs.sprite_id) {
+            object_keys.insert((lid, sid));
         }
     }
     for (child_idx, child) in obj.runtime.child_objects.iter().enumerate() {
@@ -14721,7 +14468,6 @@ fn collect_object_render_nodes(
     stage_idx: i64,
     obj_idx: usize,
     obj: &globals::ObjectState,
-    precomputed_info: Option<ObjectRenderInfo>,
     parent_visible: bool,
     parent_order: i64,
     parent_layer: i64,
@@ -14742,7 +14488,6 @@ fn collect_object_render_nodes(
         stage_idx,
         obj_idx,
         obj,
-        precomputed_info,
         parent_visible,
         parent_order,
         parent_layer,
@@ -14882,11 +14627,10 @@ fn append_mwnd_embedded_object_list_groups(
             stage_idx,
             obj_idx,
             obj,
-            None,
             true,
             parent_order,
             parent_layer,
-            Some(parent.clone()),
+            Some(parent),
             wipe_order,
             wipe_layer,
             object_keys,
@@ -15009,11 +14753,10 @@ fn append_btnselitem_groups(
                 stage_idx,
                 obj_idx,
                 obj,
-                None,
                 true,
                 wipe_order,
                 0,
-                Some(parent.clone()),
+                Some(parent),
                 wipe_order,
                 wipe_layer,
                 object_keys,
@@ -15028,11 +14771,10 @@ fn append_btnselitem_groups(
                 stage_idx,
                 obj_idx,
                 obj,
-                None,
                 true,
                 wipe_order,
                 0,
-                Some(parent.clone()),
+                Some(parent),
                 wipe_order,
                 wipe_layer,
                 object_keys,
@@ -15073,19 +14815,16 @@ fn collect_selbtn_sprite_visuals_recursive(
     text_color: Option<(u8, u8, u8)>,
     map: &mut HashMap<(LayerId, SpriteId), SelBtnSpriteVisual>,
 ) {
-    match (&obj.backend, component) {
-        (globals::ObjectBackend::Gfx | globals::ObjectBackend::None, _) => {}
-        (
-            globals::ObjectBackend::String {
-                layer_id,
-                shadow_sprite_id,
-                fuchi_sprite_id,
-                sprite_id,
-                glyphs,
-                ..
-            },
-            2,
-        ) => {
+    match &obj.backend {
+        globals::ObjectBackend::Gfx | globals::ObjectBackend::None => {}
+        globals::ObjectBackend::String {
+            layer_id,
+            shadow_sprite_id,
+            fuchi_sprite_id,
+            sprite_id,
+            glyphs,
+            ..
+        } if component == 2 => {
             // The original text item owns three sprites per glyph.  Only body
             // sprites switch between normal/hit colours; shadow and fuchi
             // retain their configured colours.
@@ -15154,7 +14893,7 @@ fn collect_selbtn_sprite_visuals_recursive(
 }
 
 fn apply_selbtn_item_visuals(ctx: &mut CommandContext, sprites: &mut [RenderSprite]) {
-    let mut map: HashMap<(LayerId, SpriteId), SelBtnSpriteVisual> = HashMap::default();
+    let mut map: HashMap<(LayerId, SpriteId), SelBtnSpriteVisual> = HashMap::new();
     let template_no = ctx.globals.selbtn.template_no.max(0) as usize;
     let hit_color_no = ctx
         .globals
@@ -15242,8 +14981,8 @@ fn apply_selbtn_item_visuals(ctx: &mut CommandContext, sprites: &mut [RenderSpri
                         Err(_) => ctx.images.load_bg_frame(file_name, patno as usize).ok(),
                     };
                     if let Some(image_id) = image_id {
-                        rs.sprite.image_id = Some(image_id.clone());
-                        if let Some(img) = ctx.images.get(&image_id) {
+                        rs.sprite.image_id = Some(image_id);
+                        if let Some(img) = ctx.images.get(image_id) {
                             rs.sprite.object_anchor = true;
                             rs.sprite.texture_center_x = img.center_x as f32;
                             rs.sprite.texture_center_y = img.center_y as f32;
@@ -15402,7 +15141,7 @@ fn append_mwnd_embedded_groups(
         }
         let local_parent =
             mwnd_button_parent_render_state(m, button_idx, window_x, window_y, window_w, window_h);
-        let parent = apply_mwnd_window_anim_parent(local_parent, anim_parent.clone());
+        let parent = apply_mwnd_window_anim_parent(local_parent, anim_parent);
         if sg_render_tree_debug_enabled() {
             debug.push(format!(
                 "[SG_DEBUG]       mwnd_button_parent[{}] file={} pos=({}, {}) local_base={:?} order={} layer={}",
@@ -15422,7 +15161,6 @@ fn append_mwnd_embedded_groups(
             stage_idx,
             button_idx,
             obj,
-            None,
             true,
             mwnd_order,
             mwnd_layer.saturating_add(ctx.tables.mwnd_render.waku_layer_rep),
@@ -15439,7 +15177,7 @@ fn append_mwnd_embedded_groups(
         }
         let parent = apply_mwnd_window_anim_parent(
             mwnd_face_parent_render_state(m, face_idx, window_x, window_y),
-            anim_parent.clone(),
+            anim_parent,
         );
         groups.extend(collect_object_render_nodes(
             ctx,
@@ -15448,7 +15186,6 @@ fn append_mwnd_embedded_groups(
             stage_idx,
             face_idx,
             obj,
-            None,
             true,
             mwnd_order,
             mwnd_layer.saturating_add(ctx.tables.mwnd_render.face_layer_rep),
@@ -15490,16 +15227,17 @@ fn mwnd_sort_base(ctx: &CommandContext, m: &globals::MwndState) -> (i64, i64) {
 }
 
 fn selected_mwnd_sort_base(ctx: &CommandContext) -> Option<(i64, i64)> {
-    if let Some((focused_form, focused_stage, focused_idx)) = ctx.globals.focused_stage_mwnd
-        && let Some(m) = ctx
+    if let Some((focused_form, focused_stage, focused_idx)) = ctx.globals.focused_stage_mwnd {
+        if let Some(m) = ctx
             .globals
             .stage_forms
             .get(&focused_form)
             .and_then(|st| st.mwnd_lists.get(&focused_stage))
             .and_then(|list| list.get(focused_idx))
             .filter(|m| m.open)
-    {
-        return Some(mwnd_sort_base(ctx, m));
+        {
+            return Some(mwnd_sort_base(ctx, m));
+        }
     }
 
     let mut form_ids: Vec<u32> = ctx.globals.stage_forms.keys().copied().collect();
@@ -15545,17 +15283,16 @@ fn normalize_mwnd_ui_sprite_sorter(
         return unpack_legacy_sorter_key(order);
     };
     let layer = match order {
-        1_000_000 | 1_000_030 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.waku_layer_rep),
-        1_000_005 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.filter_layer_rep),
+        1_000_000 | 1_000_018 | 1_000_030 => {
+            mwnd_layer.saturating_add(ctx.tables.mwnd_render.waku_layer_rep)
+        }
+        1_000_005 | 1_000_017 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.filter_layer_rep),
         1_000_008 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.face_layer_rep),
         1_000_010 | 1_000_020 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.shadow_layer_rep),
         1_000_011 | 1_000_021 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.fuchi_layer_rep),
         1_000_012 | 1_000_013 | 1_000_022 => {
             mwnd_layer.saturating_add(ctx.tables.mwnd_render.moji_layer_rep)
         }
-        // The name-window backing filter precedes the main name frame, both at
-        // the textbox waku layer so the name waku draws above the textbox waku.
-        1_000_018 | 1_000_017 => mwnd_layer.saturating_add(ctx.tables.mwnd_render.waku_layer_rep),
         _ => return unpack_legacy_sorter_key(order),
     };
     (
@@ -15599,26 +15336,42 @@ fn mark_all_stage_owned_sprite_keys(
     ctx: &CommandContext,
     object_keys: &mut HashSet<(LayerId, SpriteId)>,
 ) {
-    // Ownership collection has no ordering semantics.  Walk each backing map
-    // directly instead of allocating/sorting temporary form/stage id vectors.
-    for st in ctx.globals.stage_forms.values() {
-        for (&stage_idx, list) in &st.object_lists {
-            for (obj_idx, obj) in list.iter().enumerate() {
-                mark_object_tree_sprite_keys(ctx, stage_idx, obj_idx, obj, object_keys);
-            }
-        }
-        for (&stage_idx, mwnds) in &st.mwnd_lists {
-            for m in mwnds {
-                mark_mwnd_owned_sprite_keys(ctx, stage_idx, m, object_keys);
-            }
-        }
-        for (&stage_idx, items) in &st.btnselitem_lists {
-            for item in items {
-                for (obj_idx, obj) in item.generated_objects.iter().enumerate() {
+    let mut form_ids: Vec<u32> = ctx.globals.stage_forms.keys().copied().collect();
+    form_ids.sort_unstable();
+    for form_id in form_ids {
+        let Some(st) = ctx.globals.stage_forms.get(&form_id) else {
+            continue;
+        };
+
+        let mut stage_ids: Vec<i64> = st
+            .object_lists
+            .keys()
+            .chain(st.mwnd_lists.keys())
+            .chain(st.btnselitem_lists.keys())
+            .copied()
+            .collect();
+        stage_ids.sort_unstable();
+        stage_ids.dedup();
+
+        for stage_idx in stage_ids {
+            if let Some(list) = st.object_lists.get(&stage_idx) {
+                for (obj_idx, obj) in list.iter().enumerate() {
                     mark_object_tree_sprite_keys(ctx, stage_idx, obj_idx, obj, object_keys);
                 }
-                for (obj_idx, obj) in item.object_list.iter().enumerate() {
-                    mark_object_tree_sprite_keys(ctx, stage_idx, obj_idx, obj, object_keys);
+            }
+            if let Some(mwnds) = st.mwnd_lists.get(&stage_idx) {
+                for m in mwnds {
+                    mark_mwnd_owned_sprite_keys(ctx, stage_idx, m, object_keys);
+                }
+            }
+            if let Some(items) = st.btnselitem_lists.get(&stage_idx) {
+                for item in items {
+                    for (obj_idx, obj) in item.generated_objects.iter().enumerate() {
+                        mark_object_tree_sprite_keys(ctx, stage_idx, obj_idx, obj, object_keys);
+                    }
+                    for (obj_idx, obj) in item.object_list.iter().enumerate() {
+                        mark_object_tree_sprite_keys(ctx, stage_idx, obj_idx, obj, object_keys);
+                    }
                 }
             }
         }
@@ -15629,9 +15382,14 @@ fn build_siglus_object_render_list(
     ctx: &CommandContext,
     base: &[RenderSprite],
     selected_stage: i64,
-    object_keys: &mut HashSet<(LayerId, SpriteId)>,
 ) -> (Vec<RenderSprite>, Vec<String>) {
     let debug_enabled = sg_render_tree_debug_enabled();
+    let mut object_keys: HashSet<(LayerId, SpriteId)> = HashSet::new();
+    // Original Siglus builds the draw list from C_elm_stage::get_sprite_tree()
+    // for the selected stage. LayerManager is only a backend storage cache here;
+    // object-owned backing sprites from BACK/NEXT or hidden objects must not leak
+    // through the generic layer render list.
+    mark_all_stage_owned_sprite_keys(ctx, &mut object_keys);
     let focused_mwnd = ctx.globals.focused_stage_mwnd;
     let mut render_nodes: Vec<SiglusRenderNode> = Vec::new();
     let mut debug = Vec::new();
@@ -15671,7 +15429,7 @@ fn build_siglus_object_render_list(
             let worlds = st.world_lists.get(&stage_idx);
             if let Some(mwnds) = st.mwnd_lists.get(&stage_idx) {
                 for m in mwnds {
-                    mark_mwnd_owned_sprite_keys(ctx, stage_idx, m, object_keys);
+                    mark_mwnd_owned_sprite_keys(ctx, stage_idx, m, &mut object_keys);
                 }
             }
 
@@ -15817,12 +15575,10 @@ fn build_siglus_object_render_list(
                         continue;
                     }
                     let mut info = effective_object_info(ctx, stage_idx, obj_idx, obj);
-                    // Only ordinary top-level stage lists use #OBJECT defaults.
                     if st.backend_slot_base == 0 {
                         info.disp &= ctx.object_slot_visible(obj_idx);
                     }
                     let top_order = stage_parent_order.saturating_add(info.order);
-                    let top_layer = info.layer;
                     render_nodes.extend(collect_object_render_nodes(
                         ctx,
                         form_id,
@@ -15830,14 +15586,13 @@ fn build_siglus_object_render_list(
                         stage_idx,
                         obj_idx,
                         obj,
-                        Some(info),
                         true,
                         stage_parent_order,
                         0,
                         None,
                         top_order,
-                        top_layer,
-                        object_keys,
+                        info.layer,
+                        &mut object_keys,
                         &mut debug,
                     ));
                 }
@@ -15885,7 +15640,7 @@ fn build_siglus_object_render_list(
                         stage_idx,
                         m,
                         &mut render_nodes,
-                        object_keys,
+                        &mut object_keys,
                         &mut debug,
                     );
                 }
@@ -15898,7 +15653,7 @@ fn build_siglus_object_render_list(
                     stage_idx,
                     items,
                     &mut render_nodes,
-                    object_keys,
+                    &mut object_keys,
                     &mut debug,
                 );
             }
@@ -15908,10 +15663,10 @@ fn build_siglus_object_render_list(
     let mut bg = Vec::new();
     let mut rest = Vec::new();
     for rs in base {
-        if let Some(mwnd_stage) = ctx.ui.mwnd_stage_for_ui_layer(rs.layer_id)
-            && mwnd_stage != selected_stage
-        {
-            continue;
+        if let Some(mwnd_stage) = ctx.ui.mwnd_stage_for_ui_layer(rs.layer_id) {
+            if mwnd_stage != selected_stage {
+                continue;
+            }
         }
         match (rs.layer_id, rs.sprite_id) {
             (Some(lid), Some(sid)) if object_keys.contains(&(lid, sid)) => {}
@@ -15957,16 +15712,16 @@ fn build_siglus_object_render_list(
 }
 
 fn trace_codes_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| env_is_set!("SIGLUS_TRACE_CODES"))
+    crate::perf_flags::is_set("SIGLUS_TRACE_CODES")
 }
 
 pub fn dispatch_form_code(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Result<bool> {
-    ctx.prepare_text_font();
-    let append_dir = ctx.globals.append_dir.as_str();
-    ctx.images.set_current_append_dir_ref(append_dir);
-    ctx.movie.set_current_append_dir_ref(append_dir);
-    ctx.bgm.set_current_append_dir_ref(append_dir);
+    ctx.images
+        .set_current_append_dir(ctx.globals.append_dir.clone());
+    ctx.movie
+        .set_current_append_dir(ctx.globals.append_dir.clone());
+    ctx.bgm
+        .set_current_append_dir(ctx.globals.append_dir.clone());
 
     let code = opcode::OpCode::form(form_id);
     if trace_codes_enabled() {
@@ -16001,7 +15756,7 @@ pub fn dispatch(ctx: &mut CommandContext, cmd: &Command) -> Result<()> {
 }
 
 fn apply_button_visuals(ctx: &mut CommandContext, sprites: &mut [RenderSprite]) {
-    let mut map: HashMap<(LayerId, SpriteId), ButtonVisualState> = HashMap::default();
+    let mut map: HashMap<(LayerId, SpriteId), ButtonVisualState> = HashMap::new();
 
     let mut form_ids: Vec<u32> = ctx.globals.stage_forms.keys().copied().collect();
     form_ids.sort_unstable();
@@ -16022,7 +15777,7 @@ fn apply_button_visuals(ctx: &mut CommandContext, sprites: &mut [RenderSprite]) 
             if let Some(objs) = st.object_lists.get(&stage_idx) {
                 for (obj_idx, obj) in objs.iter().enumerate() {
                     collect_button_visuals_recursive(
-                        ctx, st, stage_idx, obj_idx, obj, &mut map, None,
+                        ctx, st, stage_idx, obj_idx, obj, &mut map, None, None,
                     );
                 }
             }
@@ -16036,17 +15791,18 @@ fn apply_button_visuals(ctx: &mut CommandContext, sprites: &mut [RenderSprite]) 
                             obj_idx,
                             obj,
                             &mut map,
+                            None,
                             Some(obj_idx),
                         );
                     }
                     for (obj_idx, obj) in m.face_list.iter().enumerate() {
                         collect_button_visuals_recursive(
-                            ctx, st, stage_idx, obj_idx, obj, &mut map, None,
+                            ctx, st, stage_idx, obj_idx, obj, &mut map, None, None,
                         );
                     }
                     for (obj_idx, obj) in m.object_list.iter().enumerate() {
                         collect_button_visuals_recursive(
-                            ctx, st, stage_idx, obj_idx, obj, &mut map, None,
+                            ctx, st, stage_idx, obj_idx, obj, &mut map, None, None,
                         );
                     }
                 }
@@ -16055,12 +15811,12 @@ fn apply_button_visuals(ctx: &mut CommandContext, sprites: &mut [RenderSprite]) 
                 for item in items {
                     for (obj_idx, obj) in item.generated_objects.iter().enumerate() {
                         collect_button_visuals_recursive(
-                            ctx, st, stage_idx, obj_idx, obj, &mut map, None,
+                            ctx, st, stage_idx, obj_idx, obj, &mut map, None, None,
                         );
                     }
                     for (obj_idx, obj) in item.object_list.iter().enumerate() {
                         collect_button_visuals_recursive(
-                            ctx, st, stage_idx, obj_idx, obj, &mut map, None,
+                            ctx, st, stage_idx, obj_idx, obj, &mut map, None, None,
                         );
                     }
                 }
@@ -16090,73 +15846,84 @@ fn collect_button_visuals_recursive(
     obj_idx: usize,
     obj: &globals::ObjectState,
     map: &mut HashMap<(LayerId, SpriteId), ButtonVisualState>,
+    inherited_visual: Option<ButtonVisualState>,
     mwnd_button_idx: Option<usize>,
 ) {
     use globals::ObjectBackend;
 
-    // C_elm_object::frame() processes children before applying this object's
-    // button action. Its texture, cut and action corrections belong only to
-    // its own sprites; passing them to children replaces glyphs and icons
-    // with copies of the parent button's image.
+    // Original C_elm_object::frame() submits `obp.pat_no + button.cut_no` for
+    // every object in the tree, independent of whether that object owns button
+    // parameters of its own. The submitted pattern always comes from the object
+    // itself; only the button state propagates down the tree.
+    let own_base_patno = obj
+        .lookup_int_prop(&ctx.ids, ctx.ids.obj_patno)
+        .unwrap_or(obj.base.patno)
+        .saturating_add(obj.gan.current_pat().map(|p| p.pat_no as i64).unwrap_or(0));
+
+    // C_elm_object::frame() only inherits TNM_BTN_STATE_SELECT and
+    // TNM_BTN_STATE_DISABLE from the parent; every other state is resolved from
+    // the object's own button parameters. An inherited album / pattern / cut
+    // must never be applied to a child: doing so repainted child sprites with
+    // the parent button's cut (save thumbnails and card text disappeared behind
+    // the button art, and stray checked-box cuts leaked into child labels).
+    let parent_state = inherited_visual.as_ref().map(|visual| visual.state);
+    let inherited_selected = matches!(parent_state, Some(TNM_BTN_STATE_SELECT));
+    let inherited_disabled = matches!(parent_state, Some(TNM_BTN_STATE_DISABLE));
+    let owns_button = obj.button.enabled || obj.button.state == TNM_BTN_STATE_DISABLE;
+
     let mut effective_visual = None;
-    if obj.button.enabled || obj.button.state == TNM_BTN_STATE_DISABLE {
-        if !button_syscom_mode_visible(&ctx.globals.syscom, &obj.button) {
-            effective_visual = None;
+    if button_syscom_mode_visible(&ctx.globals.syscom, &obj.button)
+        && (owns_button || inherited_selected || inherited_disabled)
+    {
+        let own_state = if owns_button {
+            button_real_state(&ctx.globals.syscom, st, stage_idx, obj, mwnd_button_idx)
         } else {
-            let state = button_real_state_for_visual(
-                &ctx.globals.syscom,
-                st,
+            obj.button.state
+        };
+        let state = if inherited_selected {
+            TNM_BTN_STATE_SELECT
+        } else if inherited_disabled {
+            TNM_BTN_STATE_DISABLE
+        } else {
+            own_state
+        };
+        if sg_debug_enabled() {
+            let runtime_slot = object_runtime_slot(obj_idx, obj);
+            eprintln!(
+                "[SG_DEBUG][BUTTON_TRACE][VISUAL] collect stage={} obj_idx={} runtime_slot={} file={:?} mwnd_button_idx={:?} state={}({}) raw_state={} enabled={} visible={} disabled_reason={:?} button_no={} group_no={} group_idx={:?} action_no={} cut_no={} hit={} pushed={} sys_type={} sys_opt={} mode={} call={}::{}/{}",
                 stage_idx,
-                obj,
+                obj_idx,
+                runtime_slot,
+                obj.file_name,
                 mwnd_button_idx,
-                ctx.menu_conditions(),
-            );
-            if sg_debug_enabled() {
-                let runtime_slot = object_runtime_slot(obj_idx, obj);
-                eprintln!(
-                    "[SG_DEBUG][BUTTON_TRACE][VISUAL] collect stage={} obj_idx={} runtime_slot={} file={:?} mwnd_button_idx={:?} state={}({}) raw_state={} enabled={} visible={} disabled_reason={:?} button_no={} group_no={} group_idx={:?} action_no={} cut_no={} hit={} pushed={} sys_type={} sys_opt={} mode={} call={}::{}/{}",
-                    stage_idx,
-                    obj_idx,
-                    runtime_slot,
-                    obj.file_name,
-                    mwnd_button_idx,
-                    state,
-                    button_state_name(state),
-                    obj.button.state,
-                    obj.button.enabled,
-                    button_syscom_mode_visible(&ctx.globals.syscom, &obj.button),
-                    button_disabled_reason(
-                        &ctx.globals.syscom,
-                        obj,
-                        mwnd_button_idx,
-                        ctx.menu_conditions()
-                    ),
-                    obj.button.button_no,
-                    obj.button.group_no,
-                    obj.button.group_idx(),
-                    obj.button.action_no,
-                    obj.button.cut_no,
-                    obj.button.hit,
-                    obj.button.pushed,
-                    obj.button.sys_type,
-                    obj.button.sys_type_opt,
-                    obj.button.mode,
-                    obj.button.decided_action_scn_name,
-                    obj.button.decided_action_cmd_name,
-                    obj.button.decided_action_z_no
-                );
-            }
-            let base_patno = obj
-                .lookup_int_prop(&ctx.ids, ctx.ids.obj_patno)
-                .unwrap_or(obj.base.patno);
-            effective_visual = Some(ButtonVisualState {
                 state,
-                action_no: obj.button.action_no,
-                file_name: obj.file_name.clone(),
-                base_patno,
-                cut_no: obj.button.cut_no,
-            });
+                button_state_name(state),
+                obj.button.state,
+                obj.button.enabled,
+                button_syscom_mode_visible(&ctx.globals.syscom, &obj.button),
+                button_disabled_reason(&ctx.globals.syscom, obj, mwnd_button_idx),
+                obj.button.button_no,
+                obj.button.group_no,
+                obj.button.group_idx(),
+                obj.button.action_no,
+                obj.button.cut_no,
+                obj.button.hit,
+                obj.button.pushed,
+                obj.button.sys_type,
+                obj.button.sys_type_opt,
+                obj.button.mode,
+                obj.button.decided_action_scn_name,
+                obj.button.decided_action_cmd_name,
+                obj.button.decided_action_z_no
+            );
         }
+        effective_visual = Some(ButtonVisualState {
+            state,
+            action_no: obj.button.action_no,
+            file_name: obj.file_name.clone(),
+            base_patno: own_base_patno,
+            cut_no: obj.button.cut_no,
+        });
     }
 
     if let Some(visual) = effective_visual.clone() {
@@ -16192,8 +15959,18 @@ fn collect_button_visuals_recursive(
             ObjectBackend::Number {
                 layer_id,
                 sprite_ids,
+            } => {
+                // The action pattern is an offset to each digit's own cut.
+                for (&sid, layout) in sprite_ids.iter().zip(&obj.runtime.number_sprite_layout) {
+                    if let Some(layout) = layout {
+                        let mut digit_visual = visual.clone();
+                        digit_visual.base_patno =
+                            digit_visual.base_patno.saturating_add(layout.pattern_offset);
+                        map.insert((*layer_id, sid), digit_visual);
+                    }
+                }
             }
-            | ObjectBackend::Weather {
+            ObjectBackend::Weather {
                 layer_id,
                 sprite_ids,
             } => {
@@ -16206,404 +15983,16 @@ fn collect_button_visuals_recursive(
     }
 
     for (child_idx, child) in obj.runtime.child_objects.iter().enumerate() {
-        collect_button_visuals_recursive(ctx, st, stage_idx, child_idx, child, map, None);
-    }
-}
-
-#[cfg(test)]
-mod rectangle_button_tests {
-    use super::*;
-
-    fn gallery_buttons() -> CommandContext {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        let layer_id = ctx.layers.create_layer();
-        let image_id = ctx.images.solid_rgba((255, 255, 255, 0));
-        let mut parent = globals::ObjectState::default();
-        parent.init_param_like();
-        parent.used = true;
-        parent.set_int_prop(&ctx.ids, ctx.ids.obj_disp, 1);
-        for (i, button_no) in [14, 13, 11, 12, 15, 16].into_iter().enumerate() {
-            let sprite_id = ctx.layers.layer_mut(layer_id).unwrap().create_sprite();
-            let sprite = ctx
-                .layers
-                .layer_mut(layer_id)
-                .unwrap()
-                .sprite_mut(sprite_id)
-                .unwrap();
-            sprite.image_id = Some(image_id.clone());
-            sprite.size_mode = SpriteSizeMode::Explicit {
-                width: 100,
-                height: 570,
-            };
-            let mut obj = globals::ObjectState::default();
-            obj.init_param_like();
-            obj.used = true;
-            obj.object_type = 1;
-            obj.nested_runtime_slot = Some(100_000 + i);
-            obj.backend = globals::ObjectBackend::Rect {
-                layer_id,
-                sprite_id,
-                width: 100,
-                height: 570,
-            };
-            obj.rect_param.left = 43 + i as i64 * 100;
-            obj.rect_param.top = 88;
-            obj.rect_param.right = obj.rect_param.left + 100;
-            obj.rect_param.bottom = 658;
-            obj.set_int_prop(&ctx.ids, ctx.ids.obj_disp, 1);
-            obj.button.enabled = true;
-            obj.button.button_no = button_no;
-            obj.button.group_no = 0;
-            obj.button.action_no = 0;
-            parent.runtime.child_objects.push(obj);
-        }
-        let stage = ctx
-            .globals
-            .stage_forms
-            .entry(ctx.ids.form_global_stage)
-            .or_default();
-        stage.object_lists.insert(1, vec![parent]);
-        stage.ensure_group_list(1, 1);
-        stage.group_lists.get_mut(&1).unwrap()[0].start();
-        ctx
-    }
-
-    #[test]
-    fn transparent_gallery_rectangles_select_the_character_under_the_mouse() {
-        let mut ctx = gallery_buttons();
-        let form = ctx.ids.form_global_stage;
-        for (i, expected) in [14, 13, 11, 12, 15, 16].into_iter().enumerate() {
-            for y in [88, 300, 657] {
-                ctx.globals
-                    .stage_forms
-                    .get_mut(&form)
-                    .unwrap()
-                    .group_lists
-                    .get_mut(&1)
-                    .unwrap()[0]
-                    .start();
-                ctx.on_mouse_move(93 + i as i32 * 100, y);
-                assert_eq!(
-                    ctx.globals.stage_forms[&form].group_lists[&1][0].hit_button_no,
-                    expected
-                );
-                ctx.on_mouse_down(input::VmMouseButton::Left);
-                ctx.on_mouse_up(input::VmMouseButton::Left);
-                assert_eq!(
-                    ctx.globals.stage_forms[&form].group_lists[&1][0].decided_button_no,
-                    expected
-                );
-            }
-        }
-        ctx.globals
-            .stage_forms
-            .get_mut(&form)
-            .unwrap()
-            .group_lists
-            .get_mut(&1)
-            .unwrap()[0]
-            .start();
-        for (x, y) in [(42, 300), (643, 300), (93, 87), (93, 658)] {
-            ctx.on_mouse_move(x, y);
-            assert_eq!(
-                ctx.globals.stage_forms[&form].group_lists[&1][0].hit_button_no,
-                -1
-            );
-        }
-    }
-
-    #[test]
-    fn rectangle_edges_use_the_same_transform_for_rendering_and_hit_testing() {
-        let mut ctx = gallery_buttons();
-        let form = ctx.ids.form_global_stage;
-        let parent = &mut ctx
-            .globals
-            .stage_forms
-            .get_mut(&form)
-            .unwrap()
-            .object_lists
-            .get_mut(&1)
-            .unwrap()[0];
-        parent.runtime.child_objects.truncate(1);
-        parent.set_int_prop(&ctx.ids, ctx.ids.obj_x, 200);
-        parent.set_int_prop(&ctx.ids, ctx.ids.obj_y, 100);
-        let child = &mut parent.runtime.child_objects[0];
-        child.set_int_prop(&ctx.ids, ctx.ids.obj_x, 10);
-        child.set_int_prop(&ctx.ids, ctx.ids.obj_y, 20);
-        child.set_int_prop(&ctx.ids, ctx.ids.obj_scale_x, 2000);
-        child.set_int_prop(&ctx.ids, ctx.ids.obj_scale_y, 500);
-        let frame = ctx.render_frame_with_effects();
-        let sprite = &frame
-            .sprites
-            .iter()
-            .find(|rs| {
-                rs.sprite.size_mode
-                    == SpriteSizeMode::Explicit {
-                        width: 100,
-                        height: 570,
-                    }
-            })
-            .unwrap()
-            .sprite;
-        let quad = crate::render_math::sprite_quad_points(
-            sprite,
-            sprite.x as f32,
-            sprite.y as f32,
-            100.0,
-            570.0,
-            1280.0,
-            720.0,
-        )
-        .unwrap();
-        assert_eq!((quad[0].x, quad[0].y), (296.0, 164.0));
-        assert_eq!((quad[2].x, quad[2].y), (496.0, 449.0));
-        for (x, y, expected) in [
-            (296, 164, 14),
-            (495, 448, 14),
-            (295, 164, -1),
-            (496, 449, -1),
-        ] {
-            ctx.on_mouse_move(x, y);
-            assert_eq!(
-                ctx.globals.stage_forms[&form].group_lists[&1][0].hit_button_no,
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn selected_state_group_button_keeps_select_visual_but_ignores_hover_and_click() {
-        let mut ctx = gallery_buttons();
-        let form = ctx.ids.form_global_stage;
-        {
-            let stage = ctx.globals.stage_forms.get_mut(&form).unwrap();
-            let parent = &mut stage.object_lists.get_mut(&1).unwrap()[0];
-            // Mark the first button (button_no = 14) as SELECT, leave the second (13) NORMAL.
-            parent.runtime.child_objects[0].button.state = TNM_BTN_STATE_SELECT;
-        }
-
-        // Visual state stays SELECT (not DISABLE).
-        let stage_ref = &ctx.globals.stage_forms[&form];
-        let first_btn = &stage_ref.object_lists[&1][0].runtime.child_objects[0];
-        assert_eq!(
-            button_real_state_for_visual(
-                &ctx.globals.syscom,
-                stage_ref,
-                1,
-                first_btn,
-                None,
-                ctx.menu_conditions(),
-            ),
-            TNM_BTN_STATE_SELECT
+        collect_button_visuals_recursive(
+            ctx,
+            st,
+            stage_idx,
+            child_idx,
+            child,
+            map,
+            effective_visual.clone(),
+            None,
         );
-
-        // Hovering and clicking the SELECT button must not report hit/push/decide to the group,
-        // while still capturing the click so it cannot leak to underlying script input.
-        ctx.on_mouse_move(93, 300);
-        assert_eq!(
-            ctx.globals.stage_forms[&form].group_lists[&1][0].hit_button_no,
-            -1
-        );
-        ctx.on_mouse_down(input::VmMouseButton::Left);
-        assert_eq!(
-            ctx.globals.stage_forms[&form].group_lists[&1][0].pushed_button_no,
-            -1
-        );
-        assert!(ctx.button_decide_capture);
-        ctx.on_mouse_up(input::VmMouseButton::Left);
-        assert_eq!(
-            ctx.globals.stage_forms[&form].group_lists[&1][0].decided_button_no,
-            globals::TNM_GROUP_NOT_DECIDED
-        );
-        assert!(!ctx.button_decide_capture);
-
-        // A sibling NORMAL button in the same group still hovers and decides normally.
-        ctx.on_mouse_move(193, 300);
-        assert_eq!(
-            ctx.globals.stage_forms[&form].group_lists[&1][0].hit_button_no,
-            13
-        );
-        ctx.on_mouse_down(input::VmMouseButton::Left);
-        ctx.on_mouse_up(input::VmMouseButton::Left);
-        assert_eq!(
-            ctx.globals.stage_forms[&form].group_lists[&1][0].decided_button_no,
-            13
-        );
-    }
-
-    #[test]
-    fn selected_state_standalone_button_ignores_decided_action_and_captures_click() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        let form = ctx.ids.form_global_stage;
-        let layer_id = ctx.layers.create_layer();
-        let image_id = ctx.images.solid_rgba((255, 255, 255, 255));
-        let sprite_id = ctx.layers.layer_mut(layer_id).unwrap().create_sprite();
-        let sprite = ctx
-            .layers
-            .layer_mut(layer_id)
-            .unwrap()
-            .sprite_mut(sprite_id)
-            .unwrap();
-        sprite.image_id = Some(image_id);
-        sprite.x = 40;
-        sprite.y = 40;
-        sprite.size_mode = SpriteSizeMode::Explicit {
-            width: 120,
-            height: 40,
-        };
-
-        let mut btn = globals::ObjectState::default();
-        btn.init_param_like();
-        btn.used = true;
-        btn.object_type = 1;
-        btn.backend = globals::ObjectBackend::Rect {
-            layer_id,
-            sprite_id,
-            width: 120,
-            height: 40,
-        };
-        btn.rect_param.left = 40;
-        btn.rect_param.top = 40;
-        btn.rect_param.right = 160;
-        btn.rect_param.bottom = 80;
-        btn.set_int_prop(&ctx.ids, ctx.ids.obj_disp, 1);
-        btn.button.enabled = true;
-        btn.button.button_no = 1;
-        btn.button.group_no = -1;
-        btn.button.action_no = 1;
-        btn.button.state = TNM_BTN_STATE_SELECT;
-        btn.button.decided_action_scn_name = "test_scn".to_string();
-        btn.button.decided_action_cmd_name = "test_cmd".to_string();
-
-        ctx.globals
-            .stage_forms
-            .entry(form)
-            .or_default()
-            .object_lists
-            .insert(1, vec![btn]);
-
-        ctx.on_mouse_move(60, 50);
-        ctx.on_mouse_down(input::VmMouseButton::Left);
-        assert!(ctx.button_decide_capture);
-        ctx.on_mouse_up(input::VmMouseButton::Left);
-        assert!(ctx.globals.pending_button_actions.is_empty());
-        assert!(!ctx.button_decide_capture);
-
-        // Switching back to NORMAL restores decided action execution.
-        ctx.globals
-            .stage_forms
-            .get_mut(&form)
-            .unwrap()
-            .object_lists
-            .get_mut(&1)
-            .unwrap()[0]
-            .button
-            .state = TNM_BTN_STATE_NORMAL;
-        ctx.on_mouse_move(60, 50);
-        ctx.on_mouse_down(input::VmMouseButton::Left);
-        ctx.on_mouse_up(input::VmMouseButton::Left);
-        assert_eq!(ctx.globals.pending_button_actions.len(), 1);
-    }
-}
-
-#[cfg(test)]
-mod button_visual_ownership_tests {
-    use super::*;
-
-    fn picture(sprite_id: SpriteId, file: &str) -> globals::ObjectState {
-        globals::ObjectState {
-            used: true,
-            file_name: Some(file.to_owned()),
-            backend: globals::ObjectBackend::Rect {
-                layer_id: 0,
-                sprite_id,
-                width: 360,
-                height: 48,
-            },
-            ..Default::default()
-        }
-    }
-
-    fn visuals(obj: &globals::ObjectState) -> HashMap<(LayerId, SpriteId), ButtonVisualState> {
-        let ctx = CommandContext::new(PathBuf::from("."));
-        let stage = globals::StageFormState::default();
-        let mut map = HashMap::default();
-        collect_button_visuals_recursive(&ctx, &stage, 0, 0, obj, &mut map, None);
-        map
-    }
-
-    #[test]
-    fn save_slot_button_does_not_replace_child_text_digits_or_icons() {
-        let mut slot = picture(0, "_s_data");
-        slot.button.enabled = true;
-        slot.button.action_no = 9;
-
-        let mut text = globals::ObjectState {
-            used: true,
-            backend: globals::ObjectBackend::String {
-                layer_id: 0,
-                shadow_sprite_id: 1,
-                fuchi_sprite_id: 2,
-                sprite_id: 3,
-                shadow_image_id: None,
-                fuchi_image_id: None,
-                image_id: None,
-                glyphs: Vec::new(),
-                mwnd_layer_reps: false,
-                width: 200,
-                height: 22,
-            },
-            ..Default::default()
-        };
-
-        let mut number = globals::ObjectState {
-            used: true,
-            backend: globals::ObjectBackend::Number {
-                layer_id: 0,
-                sprite_ids: vec![4, 5],
-            },
-            ..Default::default()
-        };
-
-        let mut container = globals::ObjectState::default();
-        container.runtime.child_objects.push(picture(6, "_sl_new"));
-        slot.runtime.child_objects = vec![text, number, container];
-
-        for state in 0..=TNM_BTN_STATE_DISABLE {
-            slot.button.state = state;
-            slot.button.hit = state == TNM_BTN_STATE_HIT;
-            slot.button.pushed = state == TNM_BTN_STATE_PUSH;
-            let map = visuals(&slot);
-            assert_eq!(map.len(), 1, "parent button state {state}");
-            assert_eq!(map[&(0, 0)].file_name.as_deref(), Some("_s_data"));
-        }
-    }
-
-    #[test]
-    fn nested_button_keeps_its_own_action_texture_and_cut() {
-        let ctx = CommandContext::new(PathBuf::from("."));
-        let mut slot = picture(0, "_l_data");
-        slot.button.enabled = true;
-        slot.button.action_no = 9;
-        slot.button.state = TNM_BTN_STATE_DISABLE;
-
-        let mut icon = picture(1, "_sl_new");
-        icon.button.enabled = true;
-        icon.button.action_no = 2;
-        icon.button.hit = true;
-        icon.button.cut_no = 3;
-        icon.set_int_prop(&ctx.ids, ctx.ids.obj_patno, 4);
-        icon.runtime.child_objects.push(picture(2, "child_label"));
-        slot.runtime.child_objects.push(icon);
-
-        let map = visuals(&slot);
-        assert_eq!(map.len(), 2);
-        let icon_visual = &map[&(0, 1)];
-        assert_eq!(icon_visual.state, TNM_BTN_STATE_HIT);
-        assert_eq!(icon_visual.action_no, 2);
-        assert_eq!(icon_visual.file_name.as_deref(), Some("_sl_new"));
-        assert_eq!(icon_visual.base_patno, 4);
-        assert_eq!(icon_visual.cut_no, 3);
     }
 }
 
@@ -16613,10 +16002,10 @@ fn button_action_pattern(
     state: i64,
 ) -> tables::ButtonActionPattern {
     let state_idx = state.clamp(0, 4) as usize;
-    if action_no >= 0
-        && let Some(tpl) = tables.button_action_templates.get(action_no as usize)
-    {
-        return tpl.state[state_idx];
+    if action_no >= 0 {
+        if let Some(tpl) = tables.button_action_templates.get(action_no as usize) {
+            return tpl.state[state_idx];
+        }
     }
     tables::ButtonActionTemplate::default().state[state_idx]
 }
@@ -16640,8 +16029,8 @@ fn apply_button_state_visual(
             Err(_) => images.load_bg_frame(file_name, patno as usize).ok(),
         };
         if let Some(image_id) = image_id {
-            sprite.image_id = Some(image_id.clone());
-            if let Some(img) = images.get(&image_id) {
+            sprite.image_id = Some(image_id);
+            if let Some(img) = images.get(image_id) {
                 sprite.object_anchor = true;
                 sprite.texture_center_x = img.center_x as f32;
                 sprite.texture_center_y = img.center_y as f32;
@@ -16816,7 +16205,7 @@ fn apply_effects_to_owner(
 }
 
 fn read_effect_event(ev: &crate::runtime::int_event::IntEvent) -> i32 {
-    ev.get_total_value()
+    ev.get_total_value() as i32
 }
 
 fn effect_param_from_state(effect: &globals::ScreenEffectState) -> EffectParam {
@@ -17002,13 +16391,13 @@ enum WipePartition {
     Over,
 }
 
-fn compose_basic_wipe_scene_inputs<T: Clone>(
+fn compose_wipe_scene_inputs<T: Clone>(
     wipe_type: i32,
     under: &mut Vec<T>,
     front: &mut Vec<T>,
     next: &mut Vec<T>,
 ) {
-    if !matches!(wipe_type, 0..=2) {
+    if !matches!(wipe_type, 0..=2 | 240..=243) {
         return;
     }
 
@@ -17088,15 +16477,9 @@ fn classify_wipe_partition(
 fn sprite_forward_dir(sprite: &Sprite) -> [f32; 3] {
     let (sx, cx) = sprite.rotate_x.sin_cos();
     let (sy, cy) = sprite.rotate_y.sin_cos();
-
-    // tona3 C_d3d_sprite::set_d2_vertex_param() writes a d3-rect/PCT quad's
-    // local normal as (0, 0, +1). D3DXMatrixRotationYawPitchRoll then applies
-    // roll, pitch and yaw; roll does not change this local +Z normal. The old
-    // expression was the exact negation and therefore made lit wall quads face
-    // away from the camera light.
-    let x = sy * cx;
-    let y = -sx;
-    let z = cy * cx;
+    let x = -sy * cx;
+    let y = sx;
+    let z = -cy * cx;
     let len = (x * x + y * y + z * z).sqrt().max(1e-6);
     [x / len, y / len, z / len]
 }
@@ -17301,7 +16684,7 @@ fn apply_runtime_light_and_fog(ctx: &CommandContext, sprite: &mut Sprite) {
         sprite.fog_near = fog.near;
         sprite.fog_far = fog.far;
         sprite.fog_scroll_x = fog.scroll_x;
-        sprite.fog_texture_image_id = fog.texture_image_id.clone();
+        sprite.fog_texture_image_id = fog.texture_image_id;
     }
 }
 
@@ -17315,16 +16698,9 @@ fn siglus_default_camera_light(sprite: &Sprite) -> globals::LightState {
 }
 
 fn render_sprite_visible_for_submit(rs: &RenderSprite) -> bool {
-    rs.sprite.visible
-        && sprite_has_render_payload(&rs.sprite)
-        && rs.sprite.alpha > 0
-        && rs.sprite.tr > 0
-}
-
-fn sprite_has_render_payload(sprite: &Sprite) -> bool {
-    sprite.image_id.is_some()
-        || sprite.emote_render.is_some()
-        || (sprite.mesh_kind != 0 && sprite.mesh_file_name.is_some())
+    let has_payload = rs.sprite.image_id.is_some()
+        || (rs.sprite.mesh_kind != 0 && rs.sprite.mesh_file_name.is_some());
+    rs.sprite.visible && has_payload && rs.sprite.alpha > 0 && rs.sprite.tr > 0
 }
 
 fn resolve_mask_path(project_dir: &Path, raw: &str) -> Option<PathBuf> {
@@ -17356,7 +16732,7 @@ fn ensure_font_list(syscom: &mut globals::SyscomRuntimeState, project_dir: &Path
         return;
     }
 
-    let mut seen = HashSet::default();
+    let mut seen = HashSet::new();
     for dir in [project_dir.join("font"), project_dir.join("fonts")] {
         let Some(dir) = crate::resource::resolve_game_path(&dir).ok().flatten() else {
             continue;
@@ -17374,11 +16750,12 @@ fn ensure_font_list(syscom: &mut globals::SyscomRuntimeState, project_dir: &Path
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if (ext == "ttf" || ext == "otf" || ext == "ttc")
-                && let Some(name) = path.file_stem().and_then(|s| s.to_str())
-                && seen.insert(name.to_string())
-            {
-                syscom.font_list.push(name.to_string());
+            if ext == "ttf" || ext == "otf" || ext == "ttc" {
+                if let Some(name) = path.file_stem().and_then(|s| s.to_str()) {
+                    if seen.insert(name.to_string()) {
+                        syscom.font_list.push(name.to_string());
+                    }
+                }
             }
         }
     }
@@ -17392,166 +16769,71 @@ fn ensure_font_list(syscom: &mut globals::SyscomRuntimeState, project_dir: &Path
 }
 
 #[cfg(test)]
-mod skip_state_parity_tests {
+mod scene_restart_tests {
     use super::*;
 
     #[test]
-    fn read_skip_and_script_trigger_obey_local_skip_disable() {
-        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+    fn restart_keeps_configuration_and_append_but_discards_scene_state() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.globals
+            .int_lists
+            .get_mut(&(forms::codes::ELM_GLOBAL_A as u32))
+            .unwrap()[0] = 99;
+        ctx.globals
+            .str_lists
+            .get_mut(&(forms::codes::ELM_GLOBAL_S as u32))
+            .unwrap()[0] = "local".into();
+        ctx.globals.local_flag_h.push(42);
+        ctx.globals
+            .stage_forms
+            .insert(49, globals::StageFormState::default());
+        ctx.globals.syscom.menu_open = true;
+        ctx.globals.syscom.original_config.all_sound_user_volume = 91;
+        ctx.globals.syscom.config_int.insert(123456, 73);
+        ctx.globals
+            .syscom
+            .config_str
+            .insert(123457, "setting".into());
+        ctx.globals.append_dir = "append".into();
+        ctx.globals.append_name = "append name".into();
+        ctx.globals.bgm_table_listened.insert("track".into(), true);
 
-        ctx.globals.syscom.read_skip.onoff = true;
-        assert!(ctx.runtime_is_skipping());
+        ctx.reset_for_scene_restart();
 
-        ctx.globals.script.skip_disable = true;
-        assert!(!ctx.runtime_is_skipping());
-
-        ctx.globals.syscom.read_skip.onoff = false;
-        ctx.skip_because_skip_trigger = true;
-        assert!(!ctx.runtime_is_skipping());
-
-        ctx.globals.script.skip_disable = false;
-        assert!(ctx.runtime_is_skipping());
-    }
-
-    #[test]
-    fn decide_down_that_stops_read_skip_cannot_advance_message_on_release() {
-        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
-        ctx.globals.syscom.read_skip.onoff = true;
-        ctx.ui.begin_wait_message();
-        ctx.wait.wait_message_reveal_then_key();
-        assert!(ctx.wait.finish_message_reveal());
-        assert!(ctx.wait.message_key_waiting());
-
-        ctx.on_mouse_down(input::VmMouseButton::Left);
-        assert!(!ctx.globals.syscom.read_skip.onoff);
-        ctx.on_mouse_up(input::VmMouseButton::Left);
-
-        // eng_frame.cpp consumed DECIDE-DOWN while stopping read-skip, so the
-        // release is not a MESSAGE_KEY_WAIT decision.
-        assert!(ctx.wait.message_key_waiting());
-        assert!(ctx.ui.message_waiting());
-    }
-
-    #[test]
-    fn active_read_skip_releases_message_key_wait_without_another_click() {
-        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
-        ctx.ui.begin_wait_message();
-        ctx.wait.wait_message_reveal_then_key();
-        assert!(ctx.wait.finish_message_reveal());
-        ctx.globals.syscom.read_skip.onoff = true;
-
-        let generation = ctx.proc_generation();
-        assert!(!ctx.wait_poll());
-        assert!(!ctx.wait.message_key_waiting());
-        assert!(!ctx.ui.message_waiting());
-        // flow_proc.cpp::tnm_message_key_wait_proc() initially returns false
-        // after each skipped message so frame_main_proc reaches drawing instead
-        // of draining the whole scene to the next selection.
-        assert_ne!(ctx.proc_generation(), generation);
-        assert_eq!(ctx.last_proc_kind(), ProcKind::Disp);
-    }
-
-    #[test]
-    fn message_skip_without_vsync_wait_always_requests_a_draw() {
-        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
-        ctx.globals.script.wait_display_vsync_off_flag = true;
-        ctx.globals.syscom.read_skip.onoff = true;
-        // A high adaptive maximum must not suppress drawing when script-level
-        // vsync waiting is disabled; this is the explicit else branch in
-        // tnm_message_key_wait_proc().
-        ctx.disp_because_msg_wait_cnt_max = 3000;
-        ctx.ui.begin_wait_message();
-        ctx.wait.wait_message_reveal_then_key();
-        assert!(ctx.wait.finish_message_reveal());
-
-        let generation = ctx.proc_generation();
-        assert!(!ctx.wait_poll());
-        assert_ne!(ctx.proc_generation(), generation);
-        assert_eq!(ctx.last_proc_kind(), ProcKind::Disp);
-    }
-
-    #[test]
-    fn skip_draw_throttle_matches_original_adaptive_bounds() {
-        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
-        ctx.frame_rate_100msec_total = 60;
-        ctx.disp_because_msg_wait_cnt = 0;
-        ctx.disp_because_msg_wait_cnt_max = 0;
-
-        assert!(ctx.should_draw_after_message_key_wait_advance());
-        assert_eq!(ctx.disp_because_msg_wait_cnt, 0);
-        assert_eq!(ctx.disp_because_msg_wait_cnt_max, 31);
-
-        ctx.disp_because_msg_wait_cnt_max = 3000;
-        ctx.disp_because_msg_wait_cnt = 29;
-        assert!(ctx.should_draw_after_message_key_wait_advance());
-        assert_eq!(ctx.disp_because_msg_wait_cnt, 0);
-        assert_eq!(ctx.disp_because_msg_wait_cnt_max, 3000);
-
-        ctx.frame_rate_100msec_total = 20;
-        ctx.disp_because_msg_wait_cnt_max = 50;
-        assert!(ctx.should_draw_after_message_key_wait_advance());
-        assert_eq!(ctx.disp_because_msg_wait_cnt_max, 0);
-    }
-
-    #[test]
-    fn read_skip_button_uses_full_runtime_eligibility() {
-        let mut syscom = globals::SyscomRuntimeState::default();
-        syscom.read_skip.enable = true;
-        syscom.read_skip.exist = true;
-        let mut button = globals::ObjectButtonState {
-            sys_type: TNM_SYSCOM_TYPE_READ_SKIP,
-            ..Default::default()
-        };
-
-        assert!(!syscom_feature_enabled_for_button(
-            &syscom,
-            &button,
-            Default::default()
-        ));
-        assert!(syscom_feature_enabled_for_button(
-            &syscom,
-            &button,
-            super::MenuConditions {
-                read_skip: true,
-                ..Default::default()
-            }
-        ));
-    }
-
-    #[test]
-    fn ctrl_precedes_skip_disable_but_ctrl_shift_is_message_only() {
-        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
-        ctx.globals.script.skip_disable = true;
-
-        ctx.input.on_key_down(input::VmKey::Control);
-        assert!(ctx.runtime_is_skipping());
-        assert!(ctx.runtime_is_skipping_msg());
-
-        ctx.input.on_key_down(input::VmKey::Shift);
-        assert!(!ctx.runtime_is_skipping());
-        assert!(ctx.runtime_is_skipping_msg());
-
-        ctx.globals.script.ctrl_disable = true;
-        assert!(!ctx.runtime_is_skipping());
-        assert!(!ctx.runtime_is_skipping_msg());
+        assert_eq!(
+            ctx.globals.int_lists[&(forms::codes::ELM_GLOBAL_A as u32)][0],
+            0
+        );
+        assert!(ctx.globals.str_lists[&(forms::codes::ELM_GLOBAL_S as u32)][0].is_empty());
+        assert!(ctx.globals.local_flag_h.is_empty());
+        assert!(ctx.globals.stage_forms.is_empty());
+        assert!(!ctx.globals.syscom.menu_open);
+        assert_eq!(ctx.globals.syscom.original_config.all_sound_user_volume, 91);
+        assert_eq!(ctx.globals.syscom.config_int[&123456], 73);
+        assert_eq!(ctx.globals.syscom.config_str[&123457], "setting");
+        assert_eq!(ctx.globals.append_dir, "append");
+        assert_eq!(ctx.globals.append_name, "append name");
+        assert!(ctx.globals.bgm_table_listened["track"]);
     }
 }
 
 #[cfg(test)]
 mod basic_wipe_scene_input_tests {
-    use super::compose_basic_wipe_scene_inputs;
+    use super::{CommandContext, compose_wipe_scene_inputs, globals::GameWipe};
 
     #[test]
-    fn cross_fade_inputs_are_complete_front_and_next_scenes() {
-        let mut under = vec![1, 2];
-        let mut front = vec![3];
-        let mut next = vec![4];
+    fn complete_scene_wipes_include_lower_orders_in_both_inputs() {
+        for kind in [0, 1, 2, 240, 241, 242, 243] {
+            let mut under = vec![1, 2];
+            let mut front = vec![3];
+            let mut next = vec![4];
 
-        compose_basic_wipe_scene_inputs(0, &mut under, &mut front, &mut next);
+            compose_wipe_scene_inputs(kind, &mut under, &mut front, &mut next);
 
-        assert!(under.is_empty());
-        assert_eq!(front, vec![1, 2, 3]);
-        assert_eq!(next, vec![1, 2, 4]);
+            assert!(under.is_empty());
+            assert_eq!(front, vec![1, 2, 3]);
+            assert_eq!(next, vec![1, 2, 4]);
+        }
     }
 
     #[test]
@@ -17560,11 +16842,539 @@ mod basic_wipe_scene_input_tests {
         let mut front = vec![3];
         let mut next = vec![4];
 
-        compose_basic_wipe_scene_inputs(50, &mut under, &mut front, &mut next);
+        compose_wipe_scene_inputs(50, &mut under, &mut front, &mut next);
 
         assert_eq!(under, vec![1, 2]);
         assert_eq!(front, vec![3]);
         assert_eq!(next, vec![4]);
+    }
+
+    #[test]
+    fn game_wipes_fade_to_black_and_restore_from_black() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        let image = ctx.images.solid_rgba((255, 255, 255, 255));
+        let layer = ctx.layers.create_layer();
+        let layer = ctx.layers.layer_mut(layer).unwrap();
+        let sprite = layer.create_sprite();
+        let sprite = layer.sprite_mut(sprite).unwrap();
+        sprite.image_id = Some(image);
+        sprite.visible = true;
+        ctx.start_game_wipe(GameWipe::Out);
+        let plan = ctx.render_frame_with_effects_inner(false).wipe.unwrap();
+        assert!(plan.current.is_empty());
+        assert_eq!(plan.next[0].sprite.image_id, Some(image));
+
+        let wipe = ctx.globals.wipe.as_mut().unwrap();
+        wipe.advance(16);
+        wipe.advance(16);
+        wipe.advance(1000);
+        ctx.tick_frame();
+        let frame = ctx.render_frame_with_effects_inner(false);
+        assert!(ctx.globals.wipe_done());
+        assert!(frame.wipe.is_none());
+        assert!(frame.sprites.is_empty());
+
+        ctx.start_game_wipe(GameWipe::In);
+        let plan = ctx.render_frame_with_effects_inner(false).wipe.unwrap();
+        assert_eq!(plan.current[0].sprite.image_id, Some(image));
+        assert!(plan.next.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod mouse_input_sync_tests {
+    use super::CommandContext;
+
+    #[test]
+    fn mouse_move_updates_script_visible_position_while_vm_is_waiting() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        ctx.on_mouse_move(640, 710);
+
+        assert_eq!(ctx.input.mouse_x, 640);
+        assert_eq!(ctx.input.mouse_y, 710);
+        assert_eq!(ctx.script_input.mouse_x, 640);
+        assert_eq!(ctx.script_input.mouse_y, 710);
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::{
+        CommandContext, LocalSaveSnapshot, globals,
+        input::{VmKey, VmMouseButton},
+    };
+    use std::path::PathBuf;
+
+    fn waiting_on_selection(message_window: bool) -> CommandContext {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        if message_window {
+            let mut stage = globals::StageFormState::default();
+            stage.mwnd_lists.insert(
+                1,
+                vec![globals::MwndState {
+                    selection: Some(globals::MwndSelectionState {
+                        cancel_enable: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            );
+            ctx.globals.stage_forms.insert(7, stage);
+            ctx.globals.focused_stage_mwnd = Some((7, 1, 0));
+        } else {
+            ctx.globals.selbtn.started = true;
+            ctx.globals.selbtn.appear_flag = true;
+            ctx.globals.selbtn.cancel_enable = true;
+        }
+        ctx.wait.wait_key();
+        ctx
+    }
+
+    #[test]
+    fn active_selection_lets_cancel_open_syscom_before_deciding() {
+        for message_window in [false, true] {
+            for key in [None, Some(VmKey::Escape), Some(VmKey::Letter('Z'))] {
+                let mut ctx = waiting_on_selection(message_window);
+                if let Some(key) = key {
+                    ctx.on_key_down(key);
+                    ctx.on_key_up(key);
+                } else {
+                    ctx.on_mouse_down(VmMouseButton::Right);
+                    ctx.on_mouse_up(VmMouseButton::Right);
+                }
+                assert!(ctx.wait.waiting_for_key());
+                assert!(ctx.stack.is_empty());
+                assert!(ctx.selbtn_owns_input() || ctx.mwnd_selection_owns_input());
+                assert_eq!(
+                    ctx.globals.syscom.pending_proc.unwrap().kind,
+                    globals::SyscomPendingProcKind::OpenSyscomMenu,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cancelable_selection_with_syscom_disabled_returns_cancel() {
+        for message_window in [false, true] {
+            let mut ctx = waiting_on_selection(message_window);
+            ctx.globals.syscom.syscom_menu_disable = true;
+            ctx.on_mouse_down(VmMouseButton::Right);
+            ctx.on_mouse_up(VmMouseButton::Right);
+            assert!(ctx.globals.syscom.pending_proc.is_none());
+            if message_window {
+                assert!(ctx.globals.focused_stage_mwnd.is_none());
+            } else {
+                assert_eq!(ctx.globals.selbtn.decide_sel_no, -1);
+            }
+        }
+    }
+
+    #[test]
+    fn selection_history_uses_the_preexisting_savepoint() {
+        let mut ctx = waiting_on_selection(false);
+        assert!(ctx.last_selection_save().is_none());
+        let checkpoint = LocalSaveSnapshot {
+            save_id: [1; 7],
+            append_dir: String::new(),
+            append_name: String::new(),
+            save_scene_title: String::new(),
+            save_msg: String::new(),
+            save_full_msg: String::new(),
+            local_stream: vec![1, 2],
+            local_ex_stream: Vec::new(),
+        };
+        ctx.local_save_snapshot = Some(checkpoint);
+        ctx.stack_selection_save();
+        assert_eq!(ctx.stacked_selection_stream(), &[1, 2]);
+        ctx.finish_selbtn(0);
+        let current = ctx.local_save_snapshot.as_mut().unwrap();
+        current.save_id = [2; 7];
+        current.local_stream = vec![3, 4];
+        assert_eq!(ctx.last_selection_save().unwrap().local_stream, [1, 2]);
+        ctx.clear_selection_saves();
+        assert!(ctx.last_selection_save().is_none());
+        ctx.drop_selection_save();
+        assert_eq!(ctx.last_selection_save().unwrap().save_id, [1; 7]);
+        assert!(ctx.stacked_selection_stream().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod skip_message_wait_tests {
+    use super::{
+        CommandContext, TNM_SYSCOM_TYPE_KOE_PLAY, TNM_SYSCOM_TYPE_QUICK_LOAD,
+        TNM_SYSCOM_TYPE_QUICK_SAVE, TNM_SYSCOM_TYPE_READ_SKIP, TNM_SYSCOM_TYPE_RETURN_SEL,
+        TNM_SYSCOM_TYPE_SAVE, Value, VmCallMeta,
+        forms::{codes::*, script, stage, syscom},
+        globals,
+        input::{VmKey, VmMouseButton},
+        syscom_feature_enabled_for_button,
+    };
+
+    fn run_script(ctx: &mut CommandContext, op: i32) -> i64 {
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![ELM_GLOBAL_SCRIPT, op],
+            ..Default::default()
+        });
+        assert!(script::dispatch(ctx, ELM_GLOBAL_SCRIPT as u32, &[]).unwrap());
+        ctx.vm_call = None;
+        ctx.stack.pop().unwrap().as_i64().unwrap()
+    }
+
+    #[test]
+    fn async_trigger_waits_for_decide_and_stops_at_the_next_message() {
+        let mut ctx = CommandContext::new(".".into());
+        run_script(&mut ctx, ELM_SCRIPT_SET_MSG_ASYNC_MODE_ON_ONCE);
+        run_script(&mut ctx, ELM_SCRIPT_SET_SKIP_TRIGGER);
+        assert!(stage::cd_text_current_mwnd(&mut ctx, "effect", 1));
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 0);
+        assert!(!ctx.wait_poll());
+
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.on_mouse_up(VmMouseButton::Left);
+        assert!(ctx.ui.message_wait_text_fully_revealed());
+        assert!(!ctx.runtime_is_skipping(), "the first click only reveals");
+
+        ctx.on_mouse_down(VmMouseButton::Left);
+        assert!(!ctx.runtime_is_skipping());
+        ctx.on_mouse_up(VmMouseButton::Left);
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 1);
+        assert!(stage::dispatch_current_mwnd_global_op(&mut ctx, ELM_GLOBAL_R, &[]));
+        assert!(ctx.wait_poll());
+        assert!(!ctx.globals.script.skip_trigger);
+        assert!(ctx.runtime_is_skipping());
+        ctx.tick_frame();
+        assert!(!ctx.wait_poll());
+        assert!(!ctx.globals.script.async_msg_mode);
+        assert!(!ctx.runtime_is_skipping());
+
+        assert!(stage::cd_text_current_mwnd(&mut ctx, "next", 2));
+        ctx.ui.reveal_message_now();
+        ctx.wait_poll();
+        assert!(stage::dispatch_current_mwnd_global_op(&mut ctx, ELM_GLOBAL_R, &[]));
+        ctx.tick_frame();
+        assert!(ctx.wait_poll(), "the next message still needs a click");
+    }
+
+    #[test]
+    fn untouched_trigger_disarms_at_key_wait_without_skipping() {
+        let mut ctx = CommandContext::new(".".into());
+        run_script(&mut ctx, ELM_SCRIPT_SET_SKIP_TRIGGER);
+        ctx.ui.set_message("wait".into());
+        ctx.ui.begin_wait_message();
+        ctx.wait.wait_key();
+        ctx.ui.reveal_message_now();
+        assert!(ctx.wait_poll());
+        assert!(!ctx.globals.script.skip_trigger);
+        assert!(!ctx.runtime_is_skipping());
+        ctx.on_mouse_down(VmMouseButton::Left);
+        assert!(!ctx.wait_poll());
+    }
+
+    #[test]
+    fn trigger_respects_menu_input_wheel_setting_and_load_boundary() {
+        let mut ctx = CommandContext::new(".".into());
+        run_script(&mut ctx, ELM_SCRIPT_SET_SKIP_TRIGGER);
+        ctx.excall_state.ex_call_flag = true;
+        ctx.on_mouse_wheel(-1);
+        assert!(!ctx.runtime_is_skipping());
+        ctx.excall_state.ex_call_flag = false;
+        let wheel = ELM_SYSCOM_GET_WHEEL_NEXT_MESSAGE_ONOFF;
+        ctx.globals.syscom.config_int.insert(wheel, 0);
+        ctx.on_mouse_wheel(-1);
+        assert!(!ctx.runtime_is_skipping());
+        ctx.globals.syscom.config_int.insert(wheel, 1);
+        ctx.on_mouse_wheel(-1);
+        assert!(ctx.runtime_is_skipping());
+        ctx.begin_runtime_load_apply();
+        assert!(!ctx.runtime_is_skipping());
+        run_script(&mut ctx, ELM_SCRIPT_SET_SKIP_TRIGGER);
+        ctx.on_key_down(VmKey::Enter);
+        assert!(!ctx.runtime_is_skipping());
+        ctx.on_key_up(VmKey::Enter);
+        assert!(ctx.runtime_is_skipping());
+        assert!(stage::dispatch_current_mwnd_global_op(&mut ctx, ELM_GLOBAL_CLEAR, &[]));
+        assert!(!ctx.runtime_is_skipping());
+    }
+
+    #[test]
+    fn instant_text_and_auto_mode_are_not_skip_modes() {
+        let mut ctx = CommandContext::new(".".into());
+        ctx.globals.script.msg_nowait = true;
+        ctx.ui.set_message("instant".into());
+        ctx.ui.begin_wait_message();
+        ctx.wait.wait_key();
+        ctx.tick_frame();
+        assert!(ctx.ui.message_wait_text_fully_revealed());
+        assert!(ctx.wait_poll());
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 0);
+        ctx.globals.script.auto_mode_flag = true;
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 0);
+        ctx.globals.script.skip_unread_message = true;
+        ctx.globals.syscom.read_skip.onoff = true;
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 1);
+        ctx.globals.syscom.msg_back_open = true;
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 0);
+    }
+
+    #[test]
+    fn ignore_r_and_protected_reveal_leave_page_and_ctrl_available() {
+        let mut ctx = CommandContext::new(".".into());
+        run_script(&mut ctx, ELM_SCRIPT_IGNORE_R_ON);
+        assert!(stage::dispatch_current_mwnd_global_op(&mut ctx, ELM_GLOBAL_R, &[]));
+        assert!(!ctx.wait_poll());
+        ctx.ui.set_message("protected".into());
+        assert!(stage::dispatch_current_mwnd_global_op(&mut ctx, ELM_GLOBAL_PAGE, &[]));
+        run_script(&mut ctx, ELM_SCRIPT_SET_END_MSG_BY_KEY_DISABLE);
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.on_mouse_up(VmMouseButton::Left);
+        assert!(!ctx.ui.message_wait_text_fully_revealed());
+        ctx.on_key_down(VmKey::Control);
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 1);
+        ctx.tick_frame();
+        assert!(ctx.ui.message_wait_text_fully_revealed());
+        ctx.on_key_up(VmKey::Control);
+        assert_eq!(run_script(&mut ctx, ELM_SCRIPT_CHECK_SKIP), 0);
+    }
+
+    #[test]
+    fn read_skip_checks_the_new_flag_before_clear_commits_it() {
+        let mut ctx = CommandContext::new(".".into());
+        ctx.current_scene_no = Some(2);
+        ctx.globals.set_read_flag(2, 5);
+        ctx.globals.syscom.auto_skip.onoff = true;
+        assert!(stage::cd_text_current_mwnd(&mut ctx, "read", 5));
+        assert!(ctx.runtime_is_skipping());
+        assert!(stage::cd_text_current_mwnd(&mut ctx, "unread", 6));
+        assert!(!ctx.runtime_is_skipping());
+        ctx.update_message_read_flag(2, 5);
+        assert!(!ctx.runtime_is_skipping(), "auto-skip waits for user input");
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.globals.script.skip_unread_message = true;
+        ctx.update_message_read_flag(2, 6);
+        assert!(ctx.runtime_is_skipping());
+    }
+
+    #[test]
+    fn effect_trigger_finishes_timewait_key_as_timeout_not_manual_cancel() {
+        let mut ctx = CommandContext::new(".".into());
+        run_script(&mut ctx, ELM_SCRIPT_SET_SKIP_TRIGGER);
+        ctx.wait.wait_ms_key(60_000);
+        assert!(ctx.wait_poll());
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.on_mouse_up(VmMouseButton::Left);
+        assert!(!ctx.wait_poll());
+        assert_eq!(ctx.stack.pop().unwrap().as_i64(), Some(0));
+        assert!(ctx.stack.is_empty());
+        ctx.wait.wait_ms(60_000);
+        ctx.globals.script.skip_disable = true;
+        assert!(ctx.wait_poll());
+        ctx.globals.script.skip_disable = false;
+        assert!(!ctx.wait_poll());
+    }
+
+    #[test]
+    fn syscom_read_skip_requires_a_read_line_or_permission_to_skip_unread() {
+        let mut ctx = CommandContext::new(".".into());
+        ctx.update_message_read_flag(1, 1);
+        for (allow, enabled) in [(false, 0), (true, 1)] {
+            ctx.globals.script.skip_unread_message = allow;
+            for op in [ELM_SYSCOM_SET_READ_SKIP_ONOFF_FLAG, ELM_SYSCOM_CHECK_READ_SKIP_ENABLE] {
+                ctx.vm_call = Some(VmCallMeta {
+                    element: vec![ELM_GLOBAL_SYSCOM, op],
+                    ..Default::default()
+                });
+                assert!(syscom::dispatch(&mut ctx, ELM_GLOBAL_SYSCOM as u32, &[Value::Int(1)]).unwrap());
+                let result = ctx.stack.pop().unwrap();
+                if op == ELM_SYSCOM_CHECK_READ_SKIP_ENABLE {
+                    assert_eq!(result.as_i64(), Some(enabled));
+                }
+                assert_eq!(ctx.runtime_is_skipping(), allow);
+            }
+        }
+    }
+
+    #[test]
+    fn read_skip_reveals_then_consumes_message_wait() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.globals.script.skip_unread_message = true;
+        ctx.globals.syscom.read_skip.onoff = true;
+        ctx.globals.script.msg_speed = 20;
+        ctx.ui.set_message("skip me".to_string());
+        ctx.ui.begin_wait_message();
+
+        assert!(ctx.runtime_is_skipping());
+        assert!(ctx.advance_message_wait());
+        assert_eq!(ctx.ui.message_visible_chars(), 7);
+        assert!(ctx.ui.message_waiting(), "first skip frame reveals only");
+
+        assert!(!ctx.advance_message_wait());
+        assert!(
+            !ctx.ui.message_waiting(),
+            "second skip frame must unblock VM"
+        );
+    }
+
+    #[test]
+    fn read_skip_and_syscom_toolbar_buttons_respect_runtime_availability() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.update_message_read_flag(1, 1);
+        ctx.globals.syscom.read_skip.onoff = true;
+        assert!(
+            !ctx.runtime_is_skipping(),
+            "unread lines must not skip even if read_skip.onoff remained set"
+        );
+
+        ctx.refresh_syscom_button_availability();
+        for sys_type in [
+            TNM_SYSCOM_TYPE_SAVE,
+            TNM_SYSCOM_TYPE_QUICK_SAVE,
+            TNM_SYSCOM_TYPE_QUICK_LOAD,
+            TNM_SYSCOM_TYPE_RETURN_SEL,
+            TNM_SYSCOM_TYPE_READ_SKIP,
+            TNM_SYSCOM_TYPE_KOE_PLAY,
+        ] {
+            let btn = globals::ObjectButtonState {
+                enabled: true,
+                sys_type,
+                sys_type_opt: 0,
+                ..Default::default()
+            };
+            assert!(
+                !syscom_feature_enabled_for_button(&ctx.globals.syscom, &btn),
+                "button sys_type={sys_type} should be disabled when unavailable"
+            );
+        }
+
+        ctx.globals.set_read_flag(1, 1);
+        ctx.globals.script.cur_koe_no = 42;
+        ctx.pending_auto_savepoint = true;
+        let mut sel = crate::original_save::OriginalLocalSaveEnvelope::empty_from_slot(
+            &globals::SaveSlotState::default(),
+        );
+        sel.save_id = [1; 7];
+        ctx.globals.syscom.sel_save_ids.push(sel.save_id);
+        ctx.selection_saves.push(sel);
+        ctx.globals.syscom.quick_save_slots = vec![globals::SaveSlotState {
+            exist: true,
+            ..Default::default()
+        }];
+        ctx.globals.syscom.quick_save_slots_synced = true;
+        ctx.refresh_syscom_button_availability();
+        assert!(ctx.runtime_is_skipping());
+        for sys_type in [
+            TNM_SYSCOM_TYPE_SAVE,
+            TNM_SYSCOM_TYPE_QUICK_SAVE,
+            TNM_SYSCOM_TYPE_QUICK_LOAD,
+            TNM_SYSCOM_TYPE_RETURN_SEL,
+            TNM_SYSCOM_TYPE_READ_SKIP,
+            TNM_SYSCOM_TYPE_KOE_PLAY,
+        ] {
+            let btn = globals::ObjectButtonState {
+                enabled: true,
+                sys_type,
+                sys_type_opt: 0,
+                ..Default::default()
+            };
+            assert!(
+                syscom_feature_enabled_for_button(&ctx.globals.syscom, &btn),
+                "button sys_type={sys_type} should be enabled when available"
+            );
+        }
+    }
+
+    #[test]
+    fn msg_back_load_prefers_configured_load_call_and_keeps_backlog_open() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.tables.gameexe = Some(siglus_assets::gameexe::GameexeConfig::from_text(
+            "#MSGBK.LOAD_CALL = \"__sys_dialog\", \"$$call_backlog_jump_dialog\"\n",
+        ));
+        ctx.globals.syscom.msg_back_open = true;
+        ctx.globals.syscom.msg_back_input_suspended = true;
+        assert!(!ctx.handle_msg_back_mouse_down(VmMouseButton::Left));
+        assert!(!ctx.handle_msg_back_mouse_up(VmMouseButton::Left));
+        assert!(!ctx.handle_msg_back_mouse_move());
+        assert!(!ctx.handle_msg_back_key(VmKey::Escape));
+        ctx.globals.syscom.msg_back_input_suspended = false;
+        ctx.trigger_msg_back_load([1, 2, 3, 4, 5, 6, 7]);
+        assert!(ctx.globals.syscom.msg_back_open);
+        assert_eq!(ctx.globals.syscom.msg_back_load_tid, [1, 2, 3, 4, 5, 6, 7]);
+        assert!(ctx.globals.syscom.pending_proc.is_none());
+        let action = ctx.globals.pending_button_actions.pop().unwrap();
+        match action.kind {
+            globals::PendingButtonActionKind::UserCall {
+                scn_name,
+                cmd_name,
+                z_no,
+            } => {
+                assert_eq!(scn_name, "__sys_dialog");
+                assert_eq!(cmd_name, "$$call_backlog_jump_dialog");
+                assert_eq!(z_no, 0);
+            }
+            other => panic!("expected UserCall, got {other:?}"),
+        }
+
+        ctx.tables.gameexe = None;
+        ctx.globals.syscom.config_int.insert(
+            super::forms::codes::syscom_op::GET_SAVELOAD_ALERT_ONOFF, 0,
+        );
+        ctx.trigger_msg_back_load([7, 6, 5, 4, 3, 2, 1]);
+        assert!(!ctx.globals.syscom.msg_back_open);
+        assert_eq!(
+            ctx.globals.syscom.pending_proc.as_ref().map(|p| p.kind),
+            Some(globals::SyscomPendingProcKind::BacklogLoad)
+        );
+    }
+
+    #[test]
+    fn decide_click_stops_read_skip_without_advancing_the_message() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.globals.syscom.read_skip.onoff = true;
+        ctx.ui.set_message("keep this line".to_string());
+        ctx.ui.begin_wait_message();
+        ctx.ui.reveal_message_now();
+
+        ctx.on_mouse_down(VmMouseButton::Left);
+
+        assert!(!ctx.globals.syscom.read_skip.onoff);
+        assert!(ctx.ui.message_waiting());
+    }
+
+    #[test]
+    fn decide_click_respects_not_stop_skip_by_click() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.globals.syscom.read_skip.onoff = true;
+        ctx.globals.script.not_stop_skip_by_click = true;
+        ctx.ui.set_message("advance this line".to_string());
+        ctx.ui.begin_wait_message();
+        ctx.ui.reveal_message_now();
+
+        ctx.on_mouse_down(VmMouseButton::Left);
+
+        assert!(ctx.globals.syscom.read_skip.onoff);
+        assert!(!ctx.ui.message_waiting());
+    }
+
+    #[test]
+    fn blank_click_does_not_finish_focused_group_selection() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        let mut group = globals::GroupState::default();
+        group.start();
+        group.wait_flag = true;
+        let mut stage = globals::StageFormState::default();
+        stage.group_lists.insert(0, vec![group]);
+        ctx.globals.stage_forms.insert(7, stage);
+        ctx.globals.focused_stage_group = Some((7, 0, 0));
+        ctx.wait.wait_key();
+
+        ctx.on_mouse_move(1200, 50);
+        ctx.on_mouse_down(VmMouseButton::Left);
+
+        assert!(ctx.wait.waiting_for_key());
+        assert!(ctx.stack.is_empty());
+        let group = &ctx.globals.stage_forms[&7].group_lists[&0][0];
+        assert!(group.is_doing());
+        assert!(group.wait_flag);
     }
 }
 
@@ -17572,113 +17382,201 @@ mod basic_wipe_scene_input_tests {
 mod render_tree_fidelity_tests {
     use super::{
         EffectParam, SiglusRenderNode, WipePartition, apply_effects_to_owner,
-        classify_wipe_partition, compose_clip_rect, object_alpha_blend_for_render,
-        sprite_has_render_payload,
+        classify_wipe_partition, compose_clip_rect,
     };
     use crate::layer::{ClipRect, RenderSprite, Sprite};
 
-    fn sprite(order: i32, layer: i32, marker: i32) -> RenderSprite {
-        let mut sprite = Sprite {
-            x: marker,
-            ..Default::default()
-        };
-
-        RenderSprite::with_sorter(None, None, order, layer, sprite)
-    }
-
     #[test]
-    fn mesh_payload_does_not_require_a_pct_image() {
-        let mut mesh = Sprite {
-            mesh_kind: 1,
-            mesh_file_name: Some("room.x".to_owned()),
-            ..Default::default()
-        };
+    fn signed_back_button_id_completes_a_real_mouse_click() {
+        use super::{CommandContext, globals, input::VmMouseButton};
+        for button_no in [-1, 0, 42] {
+            let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+            let image = ctx.images.insert_image(crate::assets::RgbaImage {
+                width: 16,
+                height: 16,
+                center_x: 0,
+                center_y: 0,
+                rgba: vec![255; 16 * 16 * 4],
+            });
+            let layer_id = ctx.layers.create_layer();
+            let layer = ctx.layers.layer_mut(layer_id).unwrap();
+            let sprite_id = layer.create_sprite();
+            let sprite = layer.sprite_mut(sprite_id).unwrap();
+            sprite.image_id = Some(image);
+            sprite.fit = crate::layer::SpriteFit::PixelRect;
+            let mut object = globals::ObjectState::default();
+            object.used = true;
+            object.base.disp = 1;
+            object.backend = globals::ObjectBackend::Rect {
+                layer_id,
+                sprite_id,
+                width: 16,
+                height: 16,
+            };
+            object.button.enabled = true;
+            object.button.action_no = 0;
+            object.button.button_no = button_no;
+            object.button.group_no = 0;
+            let mut group = globals::GroupState::default();
+            group.start();
+            let mut stage = globals::StageFormState::default();
+            stage.object_lists.insert(1, vec![object]);
+            stage.group_lists.insert(1, vec![group]);
+            let form = super::forms::stage::current_stage_form_id(&ctx);
+            ctx.globals.stage_forms.insert(form, stage);
 
-        assert!(mesh.image_id.is_none());
-        assert!(sprite_has_render_payload(&mesh));
-    }
-
-    #[test]
-    fn mesh_object_forces_opaque_submission_like_restruct_mesh() {
-        assert!(!object_alpha_blend_for_render(6, true));
-        assert!(object_alpha_blend_for_render(7, true));
-    }
-
-    #[test]
-    fn screen_icon_rotation_keeps_screen_coordinates() {
-        let ctx = super::CommandContext::new(std::path::PathBuf::from("."));
-        let mut obj = super::globals::ObjectState::default();
-        obj.init_param_like();
-        obj.object_type = 2;
-        obj.set_int_prop(&ctx.ids, ctx.ids.obj_rotate_x, 3600);
-        let info = super::effective_object_info(&ctx, 1, 0, &obj);
-        let mut sprite = Sprite::default();
-        super::configure_sprite_3d(&mut sprite, &info, None, 1920, 1080);
-        assert!(!sprite.camera_enabled);
-        let quad = crate::render_math::sprite_quad_points(
-            &sprite, 950.0, 800.0, 132.0, 132.0, 1920.0, 1080.0,
-        )
-        .expect("rotated icon quad");
-        assert!((quad[0].x - 950.0).abs() < 0.01);
-        assert!((quad[0].y - 800.0).abs() < 0.01);
-        assert!((quad[2].x - 1082.0).abs() < 0.01);
-        assert!((quad[2].y - 932.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn number_tree_preserves_digit_offsets_and_omits_unused_slots() {
-        let mut ctx = super::CommandContext::new(std::path::PathBuf::from("."));
-        let image_id = ctx.images.solid_rgba((255, 255, 255, 255));
-        let layer_id = ctx.layers.create_layer();
-        let layer = ctx.layers.layer_mut(layer_id).unwrap();
-        let sprite_ids: Vec<_> = (0..3)
-            .map(|_| {
-                let id = layer.create_sprite();
-                let sprite = layer.sprite_mut(id).unwrap();
-                sprite.image_id = Some(image_id.clone());
-                // Tree-owned backend sprites can be hidden independently of digits.
-                sprite.visible = false;
-                id
-            })
-            .collect();
-        let mut obj = super::globals::ObjectState::default();
-        obj.init_param_like();
-        obj.used = true;
-        obj.object_type = 5;
-        obj.backend = super::globals::ObjectBackend::Number {
-            layer_id,
-            sprite_ids,
-        };
-        obj.runtime.number_sprite_offsets = vec![Some(0), Some(30), None];
-        obj.set_int_prop(&ctx.ids, ctx.ids.obj_disp, 1);
-        obj.set_int_prop(&ctx.ids, ctx.ids.obj_y, 206);
-        for x in [106, 200] {
-            obj.set_int_prop(&ctx.ids, ctx.ids.obj_x, x);
-            let mut nodes = Vec::new();
-            super::append_object_tree_nodes(
-                &ctx,
-                None,
-                1,
-                0,
-                &obj,
-                None,
-                true,
-                0,
-                0,
-                None,
-                &mut nodes,
-                &mut std::collections::HashSet::default(),
-                &mut Vec::new(),
-            );
-            let mut sprites = Vec::new();
-            for node in nodes {
-                node.flatten(&mut sprites);
-            }
-            assert_eq!(sprites.len(), 2);
-            assert_eq!(sprites[0].sprite.x, x as i32);
-            assert_eq!(sprites[1].sprite.x, x as i32 + 30);
-            assert_eq!(sprites[1].sprite.y, 206);
+            // The default "no hit" number is also -1: an empty click must
+            // not activate the group without a matching runtime slot.
+            ctx.on_mouse_move(50, 50);
+            ctx.on_mouse_down(VmMouseButton::Left);
+            ctx.on_mouse_up(VmMouseButton::Left);
+            assert!(ctx.globals.stage_forms[&form].group_lists[&1][0].is_doing());
+            ctx.on_mouse_move(4, 4);
+            ctx.on_mouse_down(VmMouseButton::Left);
+            ctx.on_mouse_up(VmMouseButton::Left);
+            let group = &ctx.globals.stage_forms[&form].group_lists[&1][0];
+            assert!(!group.is_doing(), "button ID {button_no}");
+            assert_eq!(group.decided_button_no, button_no);
+            assert_eq!(group.result, globals::TNM_GROUP_RESULT_DECIDED);
         }
+    }
+
+    #[test]
+    fn button_leaf_hit_keeps_parent_transform_and_inherited_or_child_owner() {
+        use super::{CommandContext, globals};
+        for grouped in [false, true] {
+            for parent_owns in [false, true] {
+                let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+                let image = ctx.images.insert_image(crate::assets::RgbaImage {
+                    width: 16,
+                    height: 16,
+                    center_x: 0,
+                    center_y: 0,
+                    rgba: vec![255; 16 * 16 * 4],
+                });
+                let layer_id = ctx.layers.create_layer();
+                let layer = ctx.layers.layer_mut(layer_id).unwrap();
+                let sprite_id = layer.create_sprite();
+                let sprite = layer.sprite_mut(sprite_id).unwrap();
+                sprite.image_id = Some(image);
+                sprite.fit = crate::layer::SpriteFit::PixelRect;
+                let mut parent = globals::ObjectState::default();
+                parent.used = true;
+                parent.base.disp = 1;
+                parent.base.x = 100;
+                parent.base.scale_x = 2000;
+                parent.runtime.prop_events.x.set_value(100);
+                parent.runtime.prop_events.x.cur_value = 100;
+                parent.runtime.prop_events.scale_x.set_value(2000);
+                parent.runtime.prop_events.scale_x.cur_value = 2000;
+                let mut child = globals::ObjectState::default();
+                child.used = true;
+                child.base.disp = 1;
+                child.nested_runtime_slot = Some(101);
+                child.base.x = 5;
+                child.runtime.prop_events.x.set_value(5);
+                child.runtime.prop_events.x.cur_value = 5;
+                child.backend = globals::ObjectBackend::Rect {
+                    layer_id,
+                    sprite_id,
+                    width: 16,
+                    height: 16,
+                };
+                let owner = if parent_owns { &mut parent } else { &mut child };
+                owner.button.enabled = true;
+                owner.button.action_no = 0;
+                owner.button.button_no = 42;
+                owner.button.group_no = if grouped { 0 } else { -1 };
+                parent.runtime.child_objects.push(child);
+                let mut hit_at = |x| {
+                    if grouped {
+                        super::hit_test_object_button_recursive(
+                            &mut ctx.images,
+                            &ctx.layers,
+                            &ctx.gfx,
+                            &ctx.ids,
+                            &ctx.globals.syscom,
+                            1,
+                            0,
+                            x,
+                            4,
+                            0,
+                            &mut parent,
+                            None,
+                        )
+                    } else {
+                        super::hit_test_standalone_action_button_recursive(
+                            &mut ctx.images,
+                            &ctx.layers,
+                            &ctx.gfx,
+                            &ctx.ids,
+                            &ctx.globals.syscom,
+                            1,
+                            x,
+                            4,
+                            0,
+                            &mut parent,
+                            None,
+                        )
+                    }
+                };
+                // Child starts at 100 + 5 * 2, not at its untransformed x=5.
+                assert!(hit_at(6).is_none());
+                let hit = hit_at(114).expect("transformed child button");
+                assert_eq!(hit.button_no, 42);
+                assert_eq!(hit.runtime_slot, if parent_owns { 0 } else { 101 });
+                assert!(hit_at(145).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn gan_offsets_inherit_parent_scale_and_camera_projection() {
+        let ctx = super::CommandContext::new(std::path::PathBuf::from("."));
+        let mut parent = super::globals::ObjectState::default();
+        parent.base.x = 100;
+        parent.base.scale_x = 2000;
+        parent.runtime.prop_events.x.set_value(100);
+        parent.runtime.prop_events.scale_x.set_value(2000);
+        parent.runtime.prop_events.x.cur_value = 100;
+        parent.runtime.prop_events.scale_x.cur_value = 2000;
+        parent.gan = super::gan::GanState::test_pattern(super::gan::GanPat {
+            x: 20,
+            y: 10,
+            tr: 128,
+            ..Default::default()
+        });
+        let info = super::effective_object_info(&ctx, 1, 0, &parent);
+        assert_eq!((info.x, info.y, info.tr), (120, 10, 128));
+        let state = super::build_parent_render_state(&info, None);
+        let mut child = super::globals::ObjectState::default();
+        child.base.x = 5;
+        child.runtime.prop_events.x.set_value(5);
+        child.runtime.prop_events.x.cur_value = 5;
+        child.gan = super::gan::GanState::test_pattern(super::gan::GanPat {
+            x: 3,
+            tr: 128,
+            ..Default::default()
+        });
+        let child_info = super::effective_object_info(&ctx, 1, 1, &child);
+        let mut sprite = Sprite::default();
+        sprite.x = child_info.x as i32;
+        sprite.tr = child_info.tr as u8;
+        super::apply_parent_render_state_to_sprite(&mut sprite, &child_info, &state);
+        assert_eq!((sprite.x, sprite.y, sprite.tr), (136, 10, 64));
+        let mut world = super::globals::WorldState::new(0);
+        world.mode = 0;
+        world.camera_eye_z.set_value(-2000);
+        world.camera_eye_z.cur_value = -2000;
+        sprite.world_no = 0;
+        super::apply_world_camera_mode(&mut sprite, Some(&vec![world]), 1280, 720);
+        assert_eq!((sprite.x, sprite.y), (708, 365));
+    }
+
+    fn sprite(order: i32, layer: i32, marker: i32) -> RenderSprite {
+        let mut sprite = Sprite::default();
+        sprite.x = marker;
+        RenderSprite::with_sorter(None, None, order, layer, sprite)
     }
 
     #[test]
@@ -17813,798 +17711,80 @@ mod render_tree_fidelity_tests {
     }
 }
 
-#[cfg(test)]
-mod scene_metadata_cache_tests {
-    use super::*;
-
-    #[test]
-    fn active_append_change_invalidates_resident_scene_metadata() {
-        let mut ctx =
-            CommandContext::new(std::env::temp_dir().join("siglus-scene-metadata-cache-test"));
-        ctx.set_active_append("append_a".to_string(), "A".to_string());
-        *ctx.scene_metadata.get_mut() = Some((
-            "append_a".to_string(),
-            Arc::new(SceneMetadata::from_rows(vec![("scene_a".to_string(), 3)])),
-        ));
-        assert!(ctx.scene_metadata.get_mut().is_some());
-
-        ctx.set_active_append("append_b".to_string(), "B".to_string());
-        assert!(ctx.scene_metadata.get_mut().is_none());
+pub(crate) mod opd {
+    use std::cell::RefCell;
+    thread_local! {
+        static CNT: RefCell<std::collections::HashMap<u32,u64>> = RefCell::new(std::collections::HashMap::new());
     }
-}
-
-#[cfg(test)]
-mod movie_menu_wait_tests {
-    use super::*;
-    use input::{VmKey, VmMouseButton};
-
-    #[test]
-    fn menu_group_ignores_background_clicks_and_skip_until_a_decision() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        let form = ctx.ids.form_global_stage;
-        let stage = ctx.globals.stage_forms.entry(form).or_default();
-        stage.ensure_group_list(1, 1);
-        let group = &mut stage.group_lists.get_mut(&1).unwrap()[0];
-        group.start();
-        group.wait_flag = true;
-        ctx.globals.focused_stage_group = Some((form, 1, 0));
-        ctx.wait.wait_group_selection(form, 1, 0);
-        assert!(ctx.wait_poll());
-
-        ctx.on_mouse_move(900, 100);
-        ctx.on_mouse_down(VmMouseButton::Left);
-        ctx.input.next_frame();
-        ctx.on_mouse_up(VmMouseButton::Left);
-        assert!(
-            ctx.wait_poll(),
-            "a background click must not choose New Game"
-        );
-        assert!(ctx.stack.is_empty());
-        ctx.on_key_down(VmKey::Control);
-        assert!(ctx.wait_poll(), "Ctrl skip must not accept a menu choice");
-        ctx.on_key_up(VmKey::Control);
-        ctx.globals.syscom.read_skip.onoff = true;
-        ctx.globals.syscom.auto_mode.onoff = true;
-        assert!(ctx.wait_poll());
-        ctx.globals.syscom.read_skip.onoff = false;
-
-        ctx.globals
-            .stage_forms
-            .get_mut(&form)
-            .unwrap()
-            .group_lists
-            .get_mut(&1)
-            .unwrap()[0]
-            .hit_button_no = 5;
-        ctx.on_key_down(VmKey::Enter);
-        assert!(
-            !ctx.wait_poll(),
-            "a real decision must release the selection wait"
-        );
-        assert_eq!(ctx.stack.pop().and_then(|v| v.as_i64()), Some(5));
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("SIGLUS_OP_PROF").is_some())
     }
-
-    #[test]
-    fn movie_natural_finish_returns_zero_without_an_extra_click() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        ctx.globals.mov.playing = true;
-        ctx.wait.wait_global_movie(true, true);
-        assert!(ctx.wait_poll());
-        ctx.globals.mov.playing = false;
-        assert!(!ctx.wait_poll());
-        assert_eq!(ctx.stack.pop().and_then(|v| v.as_i64()), Some(0));
-        assert!(!ctx.wait_poll());
-        assert!(ctx.stack.is_empty(), "completion must return exactly once");
-    }
-
-    #[test]
-    fn movie_click_skip_obeys_script_flag_and_requires_down_up() {
-        for key_skip in [false, true] {
-            let mut ctx = CommandContext::new(PathBuf::from("."));
-            ctx.globals.mov.playing = true;
-            ctx.wait.wait_global_movie(key_skip, key_skip);
-            ctx.on_mouse_up(VmMouseButton::Left);
-            assert!(ctx.wait_poll(), "a release alone must not skip the OP");
-            ctx.on_mouse_down(VmMouseButton::Left);
-            ctx.input.next_frame();
-            assert!(ctx.wait_poll());
-            ctx.on_mouse_up(VmMouseButton::Left);
-            assert_eq!(ctx.wait_poll(), !key_skip);
-            assert_eq!(ctx.globals.mov.playing, !key_skip);
-            assert_eq!(
-                ctx.stack.pop().and_then(|v| v.as_i64()),
-                key_skip.then_some(1)
-            );
+    use std::time::Instant as I;
+    thread_local! { static MARKS: RefCell<std::collections::HashMap<u32,(f64,u64)>> = RefCell::new(std::collections::HashMap::new()); }
+    pub fn mark_op(op: u32, t0: I) {
+        if !on() {
+            return;
         }
+        let dt = t0.elapsed().as_secs_f64();
+        MARKS.with(|f| {
+            let mut b = f.borrow_mut();
+            let e = b.entry(op).or_insert((0.0, 0));
+            e.0 += dt;
+            e.1 += 1;
+        });
     }
-
-    #[test]
-    fn object_movie_natural_finish_does_not_leave_an_input_wait() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        let form = ctx.ids.form_global_stage;
-        // Missing/closed movie objects complete the wait in the reference engine.
-        ctx.wait.wait_object_movie(form, 1, 0, true, true);
-        assert!(!ctx.wait_poll());
-        assert_eq!(ctx.stack.pop().and_then(|v| v.as_i64()), Some(0));
+    pub fn now() -> I {
+        I::now()
     }
-
-    #[test]
-    fn system_menu_opens_when_only_a_stale_object_movie_is_current() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        // OBJECT.CREATE_MOVIE also populates MovieManager::current, and it is
-        // not cleared when the object movie finishes. The reference engine's
-        // cancel_call_proc() only looks at Gp_sound->m_mov (the global MOV
-        // element), so a stale object movie must not disable right-click.
-        ctx.movie
-            .set_current_for_test(crate::movie::MovieInfo {
-                path: PathBuf::from("dummy.omv"),
-                width: None,
-                height: None,
-                fps: None,
-                decoded_frames: None,
-                audio_duration_ms: None,
-            });
-        assert!(ctx.movie.current().is_some());
-        assert!(!ctx.globals.mov.playing);
-
-        assert!(ctx.open_syscom_menu_from_cancel_key());
-        assert!(matches!(
-            ctx.globals.syscom.pending_proc.as_ref().map(|p| p.kind),
-            Some(globals::SyscomPendingProcKind::OpenSyscomMenu)
-        ));
-    }
-
-    #[test]
-    fn system_menu_stays_blocked_while_the_global_movie_plays() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        ctx.globals.mov.playing = true;
-        assert!(!ctx.open_syscom_menu_from_cancel_key());
-        assert!(ctx.globals.syscom.pending_proc.is_none());
-    }
-}
-
-#[cfg(test)]
-mod msg_back_voice_tests {
-    use super::*;
-
-    fn backlog_with_button(project: PathBuf, voices: &[(i64, i64)]) -> CommandContext {
-        let mut ctx = CommandContext::new(project);
-        let mut history = globals::MsgBackState::default();
-        for &(voice, character) in voices {
-            history.add_koe(voice, character, 0, 0);
+    pub fn count_op(op: u32) {
+        if !on() {
+            return;
         }
-        history.add_msg("Backlog voice", "", 0, 0);
-        ctx.globals
-            .msgbk_forms
-            .insert(ctx.ids.form_global_msgbk, history);
-        ctx.globals.syscom.msg_back_open = true;
-        let mut projection = ctx.build_msg_back_projection().unwrap();
-        projection.window_x = 100;
-        projection.window_y = 50;
-        projection.window_w = 320;
-        projection.window_h = 200;
-        projection.disp_margin = (10, 10, 10, 10);
-        projection.koe_buttons = vec![ui::MsgBackEntryButtonProjection {
-            history_index: 0,
-            file: None,
-            x: 30,
-            y: 5,
-            ..Default::default()
-        }];
-        ctx.ui.set_msg_back_projection(Some(projection));
-        let image = ctx.images.solid_rgba((255, 255, 255, 255));
-        ctx.ui.msg_back.koe_buttons = vec![ui::MsgBackButtonRuntime {
-            image: Some(image),
-            size: Some((20, 20)),
-            center: Some((4, 3)),
-            ..Default::default()
-        }];
-        ctx
+        CNT.with(|f| *f.borrow_mut().entry(op).or_insert(0) += 1);
     }
-
-    fn backlog_projection(
-        project: PathBuf,
-        gameexe: Option<&str>,
-        active_history_index: Option<isize>,
-    ) -> ui::MsgBackUiProjection {
-        let mut ctx = CommandContext::new(project);
-        if let Some(text) = gameexe {
-            ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(text));
-        }
-        let mut history = globals::MsgBackState::default();
-        history.add_msg("Backlog colour", "", 0, 0);
-        ctx.globals
-            .msgbk_forms
-            .insert(ctx.ids.form_global_msgbk, history);
-        ctx.globals.syscom.msg_back_open = true;
-        ctx.globals.syscom.msg_back_mouse_target_no = active_history_index.unwrap_or(-1);
-        ctx.build_msg_back_projection().unwrap()
-    }
-
-    #[test]
-    fn backlog_row_clicks_differ_from_drags_and_obey_load_alert() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        let form = ctx.ids.form_global_msgbk;
-        let tid = [2026, 12, 2, 4, 5, 6, 7];
-        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
-            "#MSGBK.MSG_CLICK_ACTION=2",
-        ));
-        let st = ctx.globals.msgbk_forms.entry(form).or_default();
-        st.add_msg("A line of text", "", 1, 2);
-        st.history[0].save_id = tid;
-        ctx.globals.syscom.msg_back_open = true;
-        let projection = ctx.build_msg_back_projection().unwrap();
-        let x = projection.window_x + 100;
-        let y = projection.window_y + projection.text_entries[0].y + 4;
-        ctx.ui.set_msg_back_projection(Some(projection));
-        ctx.on_mouse_move(x, y);
-        ctx.on_mouse_down(input::VmMouseButton::Left);
-        ctx.on_mouse_up(input::VmMouseButton::Left);
-        assert!(ctx.globals.syscom.pending_proc.is_none());
-        ctx.backlog_saves.insert(tid, LocalSaveSnapshot::default());
-        ctx.on_mouse_down(input::VmMouseButton::Left);
-        ctx.on_mouse_move(x + 1, y);
-        ctx.on_mouse_move(x, y);
-        ctx.on_mouse_up(input::VmMouseButton::Left);
-        assert!(ctx.globals.syscom.pending_proc.is_none());
-        ctx.globals
-            .syscom
-            .config_int
-            .insert(constants::SYSCOM_GET_SAVELOAD_ALERT_ONOFF, 0);
-        ctx.on_mouse_down(input::VmMouseButton::Left);
-        assert!(ctx.globals.syscom.pending_proc.is_none());
-        ctx.on_mouse_up(input::VmMouseButton::Left);
-        let proc = ctx.globals.syscom.pending_proc.take().unwrap();
-        assert_eq!(proc.save_tid, Some(tid));
-        assert!(!proc.warning);
-        assert!(proc.se_play && proc.fade_out);
-    }
-
-    #[test]
-    fn backlog_keyboard_decide_replays_the_hovered_voice_without_closing() {
-        let mut ctx = backlog_with_button(PathBuf::from("."), &[(123, 1), (124, 1)]);
-        ctx.globals.syscom.msg_back_mouse_target_no = 0;
-        ctx.on_key_down(input::VmKey::Enter);
-        ctx.on_key_up(input::VmKey::Enter);
-        assert!(ctx.globals.syscom.msg_back_open);
-        assert_eq!(ctx.msg_back_state().unwrap().history[0].koe_play_no, 1);
-        ctx.on_key_down(input::VmKey::Letter('X'));
-        ctx.on_key_up(input::VmKey::Letter('X'));
-        assert_eq!(ctx.msg_back_state().unwrap().history[0].koe_play_no, 2);
-    }
-
-    #[test]
-    fn backlog_wipe_uses_loaded_duration_without_advancing_the_game_clock() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
-            "#LOAD.WIPE=0,123",
-        ));
-        let before = ctx.globals.local_game_time;
-        for direction in [BacklogWipe::Out, BacklogWipe::In] {
-            assert!(!ctx.poll_backlog_wipe(direction));
-            ctx.tick_frame();
-            let (_, wipe) = ctx.backlog_wipe.as_mut().unwrap();
-            wipe.advance(0);
-            wipe.advance(122);
-            assert!(!wipe.is_done());
-            wipe.advance(1);
-            assert!(ctx.poll_backlog_wipe(direction));
-            assert_eq!(ctx.globals.local_game_time, before);
-        }
-        ctx.globals.syscom.original_config.no_wipe_anime_flag = true;
-        assert!(ctx.poll_backlog_wipe(BacklogWipe::In));
-    }
-
-    #[test]
-    fn backlog_load_button_is_projected_only_for_resident_snapshots() {
-        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-backlog-load-flag"));
-        let form = ctx.ids.form_global_msgbk;
-        let tid = [2026, 12, 2, 13, 45, 6, 789];
-        let mut history = globals::MsgBackState::default();
-        history.add_msg("Backlog load", "", 0, 0);
-        history.history[0].save_id = tid;
-        history.history[0].save_id_check_flag = true;
-        ctx.globals.msgbk_forms.insert(form, history);
-        ctx.globals.syscom.msg_back_open = true;
-
-        // A new session can read history IDs without owning the snapshots.
-        assert!(ctx.build_msg_back_projection().unwrap().load_buttons.is_empty());
-
-        ctx.backlog_saves.insert(tid, LocalSaveSnapshot::default());
-        let projection = ctx.build_msg_back_projection().unwrap();
-        assert_eq!(projection.load_buttons.len(), 1);
-        assert_eq!(projection.load_buttons[0].history_index, 0);
-    }
-
-    #[test]
-    fn backlog_load_button_keeps_history_open_until_confirmation() {
-        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-backlog-load-click"));
-        let form = ctx.ids.form_global_msgbk;
-        let tid = [2026, 12, 2, 13, 45, 6, 790];
-        let mut history = globals::MsgBackState::default();
-        history.add_msg("Backlog load", "", 0, 0);
-        history.history[0].save_id = tid;
-        history.history[0].save_id_check_flag = true;
-        ctx.backlog_saves.insert(tid, LocalSaveSnapshot::default());
-        ctx.globals.msgbk_forms.insert(form, history);
-        ctx.globals.syscom.msg_back_open = true;
-
-        let mut projection = ctx.build_msg_back_projection().unwrap();
-        projection.window_x = 100;
-        projection.window_y = 50;
-        projection.window_w = 320;
-        projection.window_h = 200;
-        projection.disp_margin = (10, 10, 10, 10);
-        projection.load_buttons = vec![ui::MsgBackEntryButtonProjection {
-            history_index: 0,
-            file: None,
-            x: 30,
-            y: 5,
-            ..Default::default()
-        }];
-        ctx.ui.set_msg_back_projection(Some(projection));
-        let image = ctx.images.solid_rgba((255, 255, 255, 255));
-        ctx.ui.msg_back.load_buttons = vec![ui::MsgBackButtonRuntime {
-            image: Some(image),
-            size: Some((20, 20)),
-            center: Some((4, 3)),
-            ..Default::default()
-        }];
-
-        assert_eq!(
-            ctx.ui.msg_back_hit_action(128, 62),
-            Some(ui::MsgBackHitAction::Load(0))
-        );
-        ctx.on_mouse_move(128, 62);
-        ctx.on_mouse_down(input::VmMouseButton::Left);
-        ctx.on_mouse_move(0, 0);
-        ctx.on_mouse_up(input::VmMouseButton::Left);
-        assert!(ctx.globals.syscom.pending_proc.is_none());
-
-        ctx.on_mouse_move(128, 62);
-        ctx.on_mouse_down(input::VmMouseButton::Left);
-        assert!(ctx.globals.syscom.pending_proc.is_none());
-        ctx.on_mouse_up(input::VmMouseButton::Left);
-        assert!(ctx.globals.syscom.msg_back_open);
-        let proc = ctx.globals.syscom.pending_proc.as_ref().unwrap();
-        assert_eq!(proc.kind, globals::SyscomPendingProcKind::BacklogLoad);
-        assert!(proc.warning);
-        assert_eq!(proc.save_tid, Some(tid));
-        assert_eq!(ctx.globals.syscom.msg_back_load_tid, [0; 7]);
-    }
-
-    #[test]
-    fn backlog_load_call_reads_the_configured_scene_and_command() {
-        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-backlog-load-call"));
-        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
-            "#MSGBK.LOAD_CALL = \"__sys_dialog\", \"$$call_backlog_jump_dialog\"\n",
-        ));
-        assert_eq!(
-            ctx.msg_back_load_call_target(),
-            Some((
-                "__sys_dialog".to_string(),
-                "$$call_backlog_jump_dialog".to_string()
-            ))
-        );
-
-        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
-            "#MSGBK.LOAD_CALL = \"\", \"\"\n",
-        ));
-        assert_eq!(ctx.msg_back_load_call_target(), None);
-    }
-
-    #[test]
-    fn backlog_load_button_queues_the_configured_load_call() {
-        let mut ctx =
-            CommandContext::new(std::env::temp_dir().join("siglus-backlog-load-call-click"));
-        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
-            "#MSGBK.LOAD_CALL = \"__sys_dialog\", \"$$call_backlog_jump_dialog\"\n",
-        ));
-        let form = ctx.ids.form_global_msgbk;
-        let tid = [2026, 12, 2, 13, 45, 6, 791];
-        let mut history = globals::MsgBackState::default();
-        history.add_msg("Backlog load", "", 0, 0);
-        history.history[0].save_id = tid;
-        history.history[0].save_id_check_flag = true;
-        ctx.backlog_saves.insert(tid, LocalSaveSnapshot::default());
-        ctx.globals.msgbk_forms.insert(form, history);
-        ctx.globals.syscom.msg_back_open = true;
-
-        let mut projection = ctx.build_msg_back_projection().unwrap();
-        projection.window_x = 100;
-        projection.window_y = 50;
-        projection.window_w = 320;
-        projection.window_h = 200;
-        projection.disp_margin = (10, 10, 10, 10);
-        projection.load_buttons = vec![ui::MsgBackEntryButtonProjection {
-            history_index: 0,
-            file: None,
-            x: 30,
-            y: 5,
-            ..Default::default()
-        }];
-        ctx.ui.set_msg_back_projection(Some(projection));
-        let image = ctx.images.solid_rgba((255, 255, 255, 255));
-        ctx.ui.msg_back.load_buttons = vec![ui::MsgBackButtonRuntime {
-            image: Some(image),
-            size: Some((20, 20)),
-            center: Some((4, 3)),
-            ..Default::default()
-        }];
-
-        ctx.on_mouse_move(128, 62);
-        ctx.on_mouse_down(input::VmMouseButton::Left);
-        assert!(ctx.globals.syscom.pending_proc.is_none());
-        ctx.on_mouse_up(input::VmMouseButton::Left);
-        assert!(ctx.globals.syscom.msg_back_open);
-        let proc = ctx.globals.syscom.pending_proc.as_ref().unwrap();
-        assert_eq!(
-            proc.kind,
-            globals::SyscomPendingProcKind::BacklogLoadCall
-        );
-        assert!(!proc.warning);
-        assert_eq!(proc.save_tid, Some(tid));
-    }
-
-    #[test]
-    fn backlog_text_style_falls_back_to_mwnd_colors() {
-        let mut ctx =
-            CommandContext::new(std::env::temp_dir().join("siglus-backlog-color-default"));
-        // Without explicit MSGBK.MOJI_* keys the classic engine seeds the
-        // history style from the message-window MWND colours.
-        ctx.tables.mwnd_render.moji_color = 2;
-        ctx.tables.mwnd_render.shadow_color = 3;
-        ctx.tables.mwnd_render.fuchi_color = 4;
-        let mut history = globals::MsgBackState::default();
-        history.add_msg("Backlog colour", "", 0, 0);
-        ctx.globals
-            .msgbk_forms
-            .insert(ctx.ids.form_global_msgbk, history);
-        ctx.globals.syscom.msg_back_open = true;
-        let projection = ctx.build_msg_back_projection().unwrap();
-
-        let style = projection.text_entries[0].style;
-        assert_eq!(style.color, (255, 0, 0), "MWND.MOJI_COLOR");
-        assert_eq!(style.shadow_color, (0, 255, 0), "MWND.SHADOW_COLOR");
-        assert_eq!(style.fuchi_color, (0, 0, 255), "MWND.FUCHI_COLOR");
-    }
-
-    #[test]
-    fn backlog_text_style_prefers_msgbk_colors() {
-        // Newer builds read the MSGBK.MOJI_* keys instead of MWND.*.
-        let projection = backlog_projection(
-            std::env::temp_dir().join("siglus-backlog-color-msgbk"),
-            Some("#MSGBK.MOJI_COLOR=4\n#MSGBK.MOJI_SHADOW_COLOR=3\n#MSGBK.MOJI_FUCHI_COLOR=2"),
-            None,
-        );
-        let style = projection.text_entries[0].style;
-        assert_eq!(style.color, (0, 0, 255));
-        assert_eq!(style.shadow_color, (0, 255, 0));
-        assert_eq!(style.fuchi_color, (255, 0, 0));
-    }
-
-    #[test]
-    fn backlog_active_style_uses_engine_defaults_and_can_be_overridden() {
-        // Without ACTIVE_* keys the hovered row uses the engine default
-        // colour-table entries (7 = cyan body, 0 = white edge colours).
-        let projection = backlog_projection(
-            std::env::temp_dir().join("siglus-backlog-color-active-base"),
-            Some(
-                "#MSGBK.MOJI_COLOR=4\n#MSGBK.MOJI_SHADOW_COLOR=3\n#MSGBK.MOJI_FUCHI_COLOR=2\n\
-                 #MSGBK.MSG_CLICK_ACTION=2",
-            ),
-            Some(0),
-        );
-        let style = projection.text_entries[0].style;
-        assert_eq!(
-            style.color,
-            (0, 255, 255),
-            "MSGBK.ACTIVE_MOJI_COLOR default 7"
-        );
-        assert_eq!(
-            style.shadow_color, (255, 255, 255),
-            "MSGBK.ACTIVE_MOJI_SHADOW_COLOR default 0"
-        );
-        assert_eq!(
-            style.fuchi_color, (255, 255, 255),
-            "MSGBK.ACTIVE_MOJI_FUCHI_COLOR default 0"
-        );
-
-        // ACTIVE_* keys override individual channels of the base style.
-        let projection = backlog_projection(
-            std::env::temp_dir().join("siglus-backlog-color-active-override"),
-            Some(
-                "#MSGBK.MOJI_COLOR=4\n#MSGBK.MOJI_SHADOW_COLOR=3\n#MSGBK.MOJI_FUCHI_COLOR=2\n\
-                 #MSGBK.ACTIVE_MOJI_COLOR=6\n#MSGBK.ACTIVE_MOJI_SHADOW_COLOR=5\n\
-                 #MSGBK.MSG_CLICK_ACTION=2",
-            ),
-            Some(0),
-        );
-        let style = projection.text_entries[0].style;
-        assert_eq!(style.color, (255, 0, 255));
-        assert_eq!(style.shadow_color, (255, 255, 0));
-        assert_eq!(style.fuchi_color, (255, 255, 255));
-    }
-
-    #[test]
-    fn backlog_message_highlight_follows_msg_click_action() {
-        fn projection_for(action: i64, with_koe: bool) -> ui::MsgBackUiProjection {
-            let mut ctx = CommandContext::new(
-                std::env::temp_dir().join("siglus-backlog-click-action"),
-            );
-            ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
-                &format!(
-                    "#MSGBK.MOJI_COLOR=4\n#MSGBK.MOJI_SHADOW_COLOR=3\n\
-                     #MSGBK.MOJI_FUCHI_COLOR=2\n#MSGBK.MSG_CLICK_ACTION={action}"
-                ),
-            ));
-            let mut history = globals::MsgBackState::default();
-            if with_koe {
-                history.add_koe(10, 2, 0, 0);
+    pub fn dump_timings() {
+        MARKS.with(|f| {
+            let mut v: Vec<_> = f
+                .borrow()
+                .iter()
+                .map(|(k, (s0, c))| (*k, *s0, *c))
+                .collect();
+            v.sort_by(|a, x| x.1.partial_cmp(&a.1).unwrap());
+            eprintln!("[OPDT] ----");
+            for (op, s0, c) in v.iter().take(14) {
+                let m = s0 / (*c as f64).max(1.0);
+                eprintln!(
+                    "[OPDT] key={} {:>9.1}ms {:>9}x mean={:.2}us",
+                    op,
+                    s0 * 1000.0,
+                    c,
+                    m * 1e6
+                );
             }
-            history.add_msg("Backlog highlight", "", 0, 0);
-            ctx.globals
-                .msgbk_forms
-                .insert(ctx.ids.form_global_msgbk, history);
-            ctx.globals.syscom.msg_back_open = true;
-            ctx.globals.syscom.msg_back_mouse_target_no = 0;
-            ctx.build_msg_back_projection().unwrap()
-        }
-
-        // Action 0 never highlights, action 1 only highlights KOE rows, and
-        // action 2 highlights every row.
-        for (action, with_koe, active) in [
-            (0, true, false),
-            (1, false, false),
-            (1, true, true),
-            (2, false, true),
-        ] {
-            let projection = projection_for(action, with_koe);
-            let expected = if active {
-                (0, 255, 255)
-            } else {
-                (0, 0, 255)
-            };
-            assert_eq!(
-                projection.text_entries[0].style.color, expected,
-                "MSG_CLICK_ACTION={action} with_koe={with_koe}"
-            );
-        }
+        });
     }
-
-    #[test]
-    fn backlog_buttons_follow_button_action_hit_and_push_patterns() {
-        let mut ctx =
-            CommandContext::new(std::env::temp_dir().join("siglus-backlog-button-state"));
-        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
-            "#MSGBK_ITEM.KOE_BTN.ACTION=1\n\
-             #MSGBK_ITEM.LOAD_BTN.ACTION=1",
-        ));
-        let mut templates = vec![tables::ButtonActionTemplate::default(); 2];
-        templates[1].state[0] = tables::ButtonActionPattern {
-            rep_pat_no: 0,
-            rep_pos_x: 0,
-            rep_pos_y: 0,
-            rep_tr: 255,
-            rep_bright: 0,
-            rep_dark: 0,
-        };
-        templates[1].state[1] = tables::ButtonActionPattern {
-            rep_pat_no: 1,
-            rep_pos_x: 0,
-            rep_pos_y: 0,
-            rep_tr: 255,
-            rep_bright: 32,
-            rep_dark: 0,
-        };
-        templates[1].state[2] = tables::ButtonActionPattern {
-            rep_pat_no: 2,
-            rep_pos_x: 3,
-            rep_pos_y: 4,
-            rep_tr: 128,
-            rep_bright: 10,
-            rep_dark: 20,
-        };
-        ctx.tables.button_action_templates = templates;
-        let mut history = globals::MsgBackState::default();
-        history.add_koe(10, 2, 0, 0);
-        history.add_msg("Backlog button", "", 0, 0);
-        ctx.globals
-            .msgbk_forms
-            .insert(ctx.ids.form_global_msgbk, history);
-        ctx.globals.syscom.msg_back_open = true;
-
-        let mut projection = ctx.build_msg_back_projection().unwrap();
-        projection.window_x = 100;
-        projection.window_y = 50;
-        projection.window_w = 320;
-        projection.window_h = 200;
-        projection.disp_margin = (10, 10, 10, 10);
-        projection.koe_buttons = vec![ui::MsgBackEntryButtonProjection {
-            history_index: 0,
-            file: None,
-            x: 30,
-            y: 5,
-            ..Default::default()
-        }];
-        ctx.ui.set_msg_back_projection(Some(projection));
-        let image = ctx.images.solid_rgba((255, 255, 255, 255));
-        ctx.ui.msg_back.koe_buttons = vec![ui::MsgBackButtonRuntime {
-            image: Some(image),
-            size: Some((20, 20)),
-            center: Some((4, 3)),
-            ..Default::default()
-        }];
-
-        ctx.on_mouse_move(128, 62);
-        assert_eq!(
-            ctx.ui.msg_back_hit_action(128, 62),
-            Some(ui::MsgBackHitAction::ReplayKoe(0))
-        );
-        let hovered = ctx.build_msg_back_projection().unwrap();
-        let visual = hovered.koe_buttons[0].visual;
-        assert_eq!(visual.pattern, 1, "BUTTON.ACTION.001.HIT");
-        assert_eq!(visual.tr, 255);
-
-        ctx.on_mouse_down(input::VmMouseButton::Left);
-        let pushed = ctx.build_msg_back_projection().unwrap();
-        let visual = pushed.koe_buttons[0].visual;
-        assert_eq!(visual.pattern, 2, "BUTTON.ACTION.001.PUSH");
-        assert_eq!((visual.dx, visual.dy), (3, 4));
-        assert_eq!(visual.tr, 128);
-        assert_eq!(visual.bright, 10);
-        assert_eq!(visual.dark, 20);
+    pub fn dump_counts() {
+        CNT.with(|f| {
+            let mut v: Vec<_> = f.borrow().iter().map(|(k, c)| (*k, *c)).collect();
+            v.sort_by(|a, x| x.1.cmp(&a.1));
+            let tot: u64 = v.iter().map(|(_, c)| c).sum();
+            eprintln!("[OPDC] total={} distinct={}", tot, v.len());
+            for (op, c) in v.iter().take(14) {
+                eprintln!(
+                    "[OPDC] op={} {}x ({:.1}%)",
+                    op,
+                    c,
+                    *c as f64 / tot.max(1) as f64 * 100.0
+                );
+            }
+        });
     }
+}
 
-    #[test]
-    fn backlog_hover_plays_the_configured_hit_se_only_on_entry() {
-        let mut ctx =
-            CommandContext::new(std::env::temp_dir().join("siglus-backlog-hover-se"));
-        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
-            "#MSGBK_ITEM.KOE_BTN.SE=0",
-        ));
-        ctx.tables.button_se_templates = vec![tables::ButtonSeTemplate {
-            hit_no: 5,
-            push_no: -1,
-            decide_no: -1,
-        }];
-        let note = "se.table.missing:5";
-
-        ctx.update_msg_back_hover(Some(ui::MsgBackHitAction::ReplayKoe(0)));
-        assert_eq!(ctx.unknown.notes.get(note), Some(&1));
-        // Staying on the same control must not retrigger the HIT sound.
-        ctx.update_msg_back_hover(Some(ui::MsgBackHitAction::ReplayKoe(0)));
-        assert_eq!(ctx.unknown.notes.get(note), Some(&1));
-        // Leaving and re-entering plays it again.
-        ctx.update_msg_back_hover(None);
-        ctx.update_msg_back_hover(Some(ui::MsgBackHitAction::ReplayKoe(0)));
-        assert_eq!(ctx.unknown.notes.get(note), Some(&2));
-    }
-
-    #[test]
-    fn backlog_runtime_sync_applies_hover_visual_and_se() {
-        // Regression: sync_syscom_menu_ui used to clear the projection before
-        // asking msg_back_hit_action for the hovered control, so the real
-        // runtime never switched to the HIT pattern or played the HIT SE.
-        let mut ctx =
-            CommandContext::new(std::env::temp_dir().join("siglus-backlog-runtime-hover"));
-        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
-            "#MSGBK_ITEM.KOE_BTN.ACTION=1\n#MSGBK_ITEM.KOE_BTN.SE=0",
-        ));
-        let mut templates = vec![tables::ButtonActionTemplate::default(); 2];
-        templates[1].state[1] = tables::ButtonActionPattern {
-            rep_pat_no: 1,
-            rep_pos_x: 0,
-            rep_pos_y: 0,
-            rep_tr: 255,
-            rep_bright: 32,
-            rep_dark: 0,
-        };
-        ctx.tables.button_action_templates = templates;
-        ctx.tables.button_se_templates = vec![tables::ButtonSeTemplate {
-            hit_no: 5,
-            push_no: -1,
-            decide_no: -1,
-        }];
-
-        let mut history = globals::MsgBackState::default();
-        history.add_koe(10, 2, 0, 0);
-        history.add_msg("Backlog runtime", "", 0, 0);
-        ctx.globals
-            .msgbk_forms
-            .insert(ctx.ids.form_global_msgbk, history);
-        ctx.globals.syscom.msg_back_open = true;
-
-        let mut projection = ctx.build_msg_back_projection().unwrap();
-        projection.window_x = 100;
-        projection.window_y = 50;
-        projection.window_w = 320;
-        projection.window_h = 200;
-        projection.disp_margin = (10, 10, 10, 10);
-        projection.koe_buttons = vec![ui::MsgBackEntryButtonProjection {
-            history_index: 0,
-            file: None,
-            x: 30,
-            y: 5,
-            ..Default::default()
-        }];
-        ctx.ui.set_msg_back_projection(Some(projection));
-        let image = ctx.images.solid_rgba((255, 255, 255, 255));
-        ctx.ui.msg_back.koe_buttons = vec![ui::MsgBackButtonRuntime {
-            image: Some(image),
-            size: Some((20, 20)),
-            center: Some((4, 3)),
-            ..Default::default()
-        }];
-        ctx.on_mouse_move(128, 62);
-
-        ctx.sync_syscom_menu_ui();
-        let synced = ctx.ui.msg_back.projection.as_ref().unwrap();
-        assert_eq!(
-            synced.koe_buttons[0].visual.pattern, 1,
-            "runtime sync must project the HIT pattern"
-        );
-        assert_eq!(ctx.unknown.notes.get("se.table.missing:5"), Some(&1));
-    }
-
-    #[test]
-    fn backlog_debug_target_uses_debug_color_defaults() {
-        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-backlog-color-debug"));
-        ctx.globals.system.debug_flag = true;
-        let mut history = globals::MsgBackState::default();
-        history.add_msg("Backlog colour", "", 0, 0);
-        ctx.globals
-            .msgbk_forms
-            .insert(ctx.ids.form_global_msgbk, history);
-        ctx.globals.syscom.msg_back_open = true;
-        ctx.globals.syscom.msg_back_target_no = 0;
-        let projection = ctx.build_msg_back_projection().unwrap();
-        let style = projection.text_entries[0].style;
-        assert_eq!(
-            style.color,
-            (255, 255, 0),
-            "MSGBK.DEBUG_MOJI_COLOR default 5"
-        );
-        assert_eq!(
-            style.shadow_color, (255, 255, 255),
-            "MSGBK.DEBUG_MOJI_SHADOW_COLOR default 0"
-        );
-        assert_eq!(
-            style.fuchi_color, (255, 255, 255),
-            "MSGBK.DEBUG_MOJI_FUCHI_COLOR default 0"
-        );
-    }
-
-    #[test]
-    fn mwnd_projection_forwards_the_name_waku_record() {
-        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-mwnd-name-waku"));
-        let form = ctx.ids.form_global_stage;
-        let mut m = globals::MwndState::default();
-        m.initialized_from_gameexe = true;
-        m.open = true;
-        m.name_text = "Name".to_string();
-        m.name_waku_no = Some(3);
-        m.name_waku_file = "name_frame".to_string();
-        m.name_filter_file = "name_filter".to_string();
-        m.name_filter_margin = Some((1, 2, 3, 4));
-        m.name_filter_color = Some((10, 20, 30, 40));
-        m.name_filter_config_color = true;
-        m.name_filter_config_tr = false;
-        let stage = ctx.globals.stage_forms.entry(form).or_default();
-        stage.mwnd_lists.insert(0, vec![m]);
-        ctx.sync_mwnd_window_ui();
-
-        assert!(ctx.ui.mwnd.name.waku_active);
-        assert_eq!(ctx.ui.mwnd.name.waku.bg_file.as_deref(), Some("name_frame"));
-        assert_eq!(
-            ctx.ui.mwnd.name.waku.filter_file.as_deref(),
-            Some("name_filter")
-        );
-        assert_eq!(ctx.ui.mwnd.name.waku.filter_margin, (1, 2, 3, 4));
-        assert_eq!(ctx.ui.mwnd.name.waku.filter_color, (10, 20, 30, 40));
-        assert!(ctx.ui.mwnd.name.waku.filter_config_color);
-        assert!(!ctx.ui.mwnd.name.waku.filter_config_tr);
-    }
+#[cfg(test)]
+mod upstream_runtime_tests {
+    use super::*;
 
     #[test]
     fn backlog_scrolls_with_directions_and_a_held_pointer_drag() {
@@ -18652,370 +17832,6 @@ mod msg_back_voice_tests {
         assert!(ctx.globals.syscom.msg_back_open);
     }
 
-    #[test]
-    fn right_click_closes_backlog_without_opening_syscom_menu() {
-        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-backlog-right-click"));
-        ctx.globals.syscom.msg_back_open = true;
-
-        ctx.on_mouse_down(input::VmMouseButton::Right);
-        assert!(!ctx.globals.syscom.msg_back_open);
-        assert!(ctx.globals.syscom.pending_proc.is_none());
-
-        ctx.on_mouse_up(input::VmMouseButton::Right);
-        assert!(
-            ctx.globals.syscom.pending_proc.is_none(),
-            "the right-up that closes the backlog must not open the syscom menu"
-        );
-
-        // A later, independent right click still opens the menu.
-        ctx.on_mouse_down(input::VmMouseButton::Right);
-        ctx.on_mouse_up(input::VmMouseButton::Right);
-        assert!(matches!(
-            ctx.globals.syscom.pending_proc,
-            Some(globals::SyscomPendingProc {
-                kind: globals::SyscomPendingProcKind::OpenSyscomMenu,
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn backlog_voice_click_cycles_clips_and_preserves_message_voice() {
-        let mut ctx = backlog_with_button(
-            std::env::temp_dir().join("siglus-backlog-click-test"),
-            &[(10, 2), (11, 3)],
-        );
-        ctx.globals.script.cur_koe_no = 99;
-        ctx.globals.script.cur_chr_no = 7;
-        ctx.globals.syscom.replay_koe = Some((99, 7));
-        assert_eq!(
-            ctx.ui.msg_back_hit_action(128, 55),
-            None,
-            "clipped part of icon"
-        );
-        assert_eq!(
-            ctx.ui.msg_back_hit_action(128, 62),
-            Some(ui::MsgBackHitAction::ReplayKoe(0))
-        );
-        for (voice, character, next) in [(10, 2, 1), (11, 3, 2), (10, 2, 1)] {
-            ctx.on_mouse_move(128, 62);
-            ctx.on_mouse_down(input::VmMouseButton::Left);
-            ctx.on_mouse_up(input::VmMouseButton::Left);
-            assert!(
-                ctx.koe.is_playing_any(),
-                "click must request voice decoding"
-            );
-            assert_eq!(ctx.globals.sound_routing.koe_chara_no, character);
-            assert!(ctx.globals.sound_routing.koe_ex_flag);
-            assert_eq!(
-                ctx.globals.int_props[&(constants::fm::GLOBAL as u32)]
-                    [&constants::elm_value::GLOBAL_KOE_CHECK_GET_KOE_NO],
-                voice
-            );
-            assert_eq!(ctx.msg_back_state().unwrap().history[0].koe_play_no, next);
-            assert_eq!(ctx.globals.script.cur_koe_no, 99);
-            assert_eq!(ctx.globals.script.cur_chr_no, 7);
-            assert_eq!(ctx.globals.syscom.replay_koe, Some((99, 7)));
-            assert!(!ctx.globals.syscom.msg_back_content_dragging);
-        }
-        // A scrolled-out entry can retain its cached texture but not its hit area.
-        ctx.ui
-            .msg_back
-            .projection
-            .as_mut()
-            .unwrap()
-            .koe_buttons
-            .clear();
-        assert_eq!(ctx.ui.msg_back_hit_action(128, 62), None);
-    }
-
-    #[test]
-    #[ignore = "requires audio output, SIGLUS_BACKLOG_TEST_GAME and SIGLUS_BACKLOG_TEST_KOE"]
-    fn backlog_voice_click_reaches_audio_output() {
-        let project = PathBuf::from(std::env::var("SIGLUS_BACKLOG_TEST_GAME").unwrap());
-        let voice: i64 = std::env::var("SIGLUS_BACKLOG_TEST_KOE")
-            .unwrap()
-            .parse()
-            .unwrap();
-        let mut ctx = backlog_with_button(project, &[(voice, 2)]);
-        ctx.on_mouse_move(128, 62);
-        ctx.on_mouse_down(input::VmMouseButton::Left);
-        ctx.on_mouse_up(input::VmMouseButton::Left);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while ctx.koe.current_koe_no() != voice && std::time::Instant::now() < deadline {
-            ctx.koe.tick(&mut ctx.audio);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_eq!(
-            ctx.koe.current_koe_no(),
-            voice,
-            "voice must decode and start"
-        );
-        assert!(
-            ctx.audio.is_enabled(),
-            "requires a working audio output device"
-        );
-        assert!(ctx.koe.is_playing_any());
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        assert!(
-            ctx.koe.current_play_pos_ms() > 0,
-            "audio playback must advance"
-        );
-    }
-}
-
-#[cfg(test)]
-mod selbtn_continuous_frame_tests {
-    use super::*;
-    use std::path::PathBuf;
-
-    fn start_choice(ctx: &mut CommandContext) {
-        let args = [Value::Str("First".into()), Value::Str("Second".into())];
-        let op = constants::elm_value::GLOBAL_SELBTN as u32;
-        assert!(forms::global::dispatch_global_form(ctx, op, &args).unwrap());
-        ctx.update_selbtn_animation(ctx.globals.selbtn.open_anime_time);
-        assert!(ctx.selbtn_accepts_input());
-    }
-
-    #[test]
-    fn excall_can_decide_its_own_choice_by_keyboard_or_mouse() {
-        use input::{VmKey, VmMouseButton};
-        for mouse in [false, true] {
-            let mut ctx = CommandContext::new(PathBuf::from("."));
-            ctx.excall_state.ex_call_flag = true;
-            start_choice(&mut ctx);
-            if mouse {
-                let (x, y) = ctx.globals.selbtn.choices[1].pos;
-                ctx.on_mouse_move(x as i32, y as i32);
-                assert_eq!(ctx.globals.selbtn.cursor, 1);
-                ctx.on_mouse_down(VmMouseButton::Left);
-                ctx.on_mouse_up(VmMouseButton::Left);
-            } else {
-                ctx.on_key_down(VmKey::ArrowDown);
-                ctx.on_key_down(VmKey::Enter);
-            }
-            assert!(!ctx.globals.selbtn.started);
-            assert_eq!(ctx.globals.selbtn.result, 1);
-        }
-    }
-
-    #[test]
-    fn excall_group_wait_does_not_activate_the_callers_choice() {
-        use input::{VmKey, VmMouseButton};
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        start_choice(&mut ctx);
-        let caller_wait = std::mem::take(&mut ctx.wait);
-        ctx.excall_state.ex_call_flag = true;
-        ctx.wait
-            .wait_group_selection(ctx.ids.form_global_stage, 0, 0);
-        let (x, y) = ctx.globals.selbtn.choices[1].pos;
-        ctx.on_mouse_move(x as i32, y as i32);
-        ctx.on_mouse_down(VmMouseButton::Left);
-        ctx.on_mouse_up(VmMouseButton::Left);
-        ctx.on_key_down(VmKey::Enter);
-        assert_eq!(ctx.globals.selbtn.cursor, 0);
-        assert!(ctx.globals.selbtn.started);
-
-        ctx.excall_state.ex_call_flag = false;
-        ctx.wait = caller_wait;
-        ctx.on_key_up(VmKey::Enter);
-        ctx.on_key_down(VmKey::Enter);
-        assert!(!ctx.globals.selbtn.started);
-    }
-
-    #[test]
-    fn choice_routes_release_to_the_pressed_inline_message_button() {
-        use input::VmMouseButton;
-        for release_inside in [true, false] {
-            let mut ctx = CommandContext::new(PathBuf::from("."));
-            ctx.globals.selbtn.started = true;
-            ctx.globals.selbtn.appear_flag = true;
-            ctx.wait.wait_selbtn();
-            // Supply the inline text hit directly, without a rendered window.
-            let form = ctx.active_button_stage_form_id().unwrap();
-            let stage = ctx.globals.stage_forms.entry(form).or_default();
-            let mut group = globals::GroupState::default();
-            group.start();
-            group.hit_message_button = true;
-            group.hit_button_no = 7;
-            stage.group_lists.insert(0, vec![group]);
-
-            ctx.on_mouse_down(VmMouseButton::Left);
-            let stage = ctx.globals.stage_forms.get_mut(&form).unwrap();
-            let group = &mut stage.group_lists.get_mut(&0).unwrap()[0];
-            assert!(group.pushed_message_button);
-            group.hit_message_button = release_inside;
-            ctx.on_mouse_up(VmMouseButton::Left);
-            let group = &ctx.globals.stage_forms[&form].group_lists[&0][0];
-            assert!(!group.pushed_message_button);
-            assert_eq!(group.decided_button_no == 7, release_inside);
-            assert!(!ctx.button_decide_capture);
-            assert!(ctx.globals.selbtn.started);
-        }
-    }
-
-    #[test]
-    fn wheel_shortcuts_require_dialogue_and_a_complete_notch() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        ctx.on_mouse_wheel(120);
-        assert_eq!(ctx.input.wheel_notches(), -1);
-        assert!(!ctx.globals.syscom.msg_back_open);
-        assert!(forms::stage::cd_text_current_mwnd(&mut ctx, "Line", 1));
-        ctx.wait.wait_message_reveal_then_key();
-        ctx.wait.finish_message_reveal();
-        ctx.excall_state.ex_call_flag = true;
-        ctx.on_mouse_wheel(-120);
-        assert!(ctx.wait.message_key_waiting());
-        ctx.on_mouse_wheel(120);
-        assert!(ctx.globals.syscom.pending_proc.is_none());
-        ctx.excall_state.ex_call_flag = false;
-        ctx.input.clear_all();
-        ctx.on_mouse_wheel(1);
-        assert!(!ctx.globals.syscom.msg_back_open);
-        ctx.on_mouse_wheel(119);
-        assert!(ctx.globals.syscom.msg_back_open);
-    }
-
-    #[test]
-    fn non_cancellable_choice_allows_menu_without_deciding() {
-        use input::{VmKey, VmMouseButton};
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        ctx.globals.selbtn.started = true;
-        ctx.globals.selbtn.appear_flag = true;
-        ctx.globals.selbtn.cancel_enable = false;
-        ctx.wait.wait_selbtn();
-        ctx.on_mouse_down(VmMouseButton::Right);
-        ctx.on_mouse_up(VmMouseButton::Right);
-        assert!(matches!(
-            ctx.globals.syscom.pending_proc.take().unwrap().kind,
-            globals::SyscomPendingProcKind::OpenSyscomMenu
-        ));
-        assert!(ctx.globals.selbtn.started);
-        ctx.on_key_down(VmKey::Escape);
-        assert!(ctx.globals.syscom.pending_proc.take().is_some());
-        ctx.globals.syscom.syscom_menu_disable = true;
-        ctx.on_key_down(VmKey::Escape);
-        assert!(ctx.globals.syscom.pending_proc.is_none());
-        assert!(ctx.globals.selbtn.started);
-        ctx.globals.syscom.syscom_menu_disable = false;
-        ctx.globals.selbtn.cancel_enable = true;
-        ctx.on_key_down(VmKey::Escape);
-        assert!(ctx.globals.syscom.pending_proc.is_none());
-        assert!(!ctx.globals.selbtn.started);
-    }
-
-    #[test]
-    fn selector_animation_keeps_redraws_alive_during_selbtn_wait() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-
-        // SELBTN has its own TNM_PROC_TYPE_SEL_BTN-style wait. The wait itself
-        // is idle-friendly; only selector animation needs continuous frames.
-        ctx.globals.selbtn.processing_flag_0 = true;
-        ctx.globals.selbtn.sync_type = 0;
-        ctx.wait.wait_selbtn();
-        assert!(!ctx.wait.needs_continuous_frame());
-        assert!(!ctx.needs_continuous_frame());
-
-        // Rewrite's SELBTN.000 uses OPEN_ANIME=006,500.  While that animation
-        // is active, C_elm_stage::update_time() must keep advancing it even
-        // though the script is blocked waiting for a selection.
-        ctx.globals.selbtn.started = true;
-        ctx.globals.selbtn.appear_flag = true;
-        ctx.globals.selbtn.open_anime_type = 6;
-        assert!(ctx.needs_continuous_frame());
-
-        // Once fully open, a static selector can sleep until input arrives.
-        ctx.globals.selbtn.open_anime_type = 0;
-        assert!(!ctx.needs_continuous_frame());
-
-        // Decide and close animations continue after input and therefore also
-        // have to keep the frame loop alive until their completion callbacks.
-        ctx.globals.selbtn.started = false;
-        ctx.globals.selbtn.decide_anime_type = 2;
-        assert!(ctx.needs_continuous_frame());
-        ctx.globals.selbtn.decide_anime_type = 0;
-        ctx.globals.selbtn.close_anime_type = 6;
-        assert!(ctx.needs_continuous_frame());
-        ctx.globals.selbtn.close_anime_type = 0;
-
-        // Capture is a one-frame selector state processed from
-        // update_selbtn_animation(); it must be scheduled as well.
-        ctx.globals.selbtn.capture_now_flag = true;
-        assert!(ctx.needs_continuous_frame());
-        ctx.globals.selbtn.capture_now_flag = false;
-        assert!(!ctx.needs_continuous_frame());
-    }
-}
-
-#[cfg(test)]
-mod emote_continuous_frame_tests {
-    use super::*;
-
-    #[test]
-    #[ignore = "requires SIGLUS_EMOTE_TEST_PROJECT pointing to 神待少女纱波"]
-    fn live_emote_keeps_idle_dialogue_and_child_objects_ticking() {
-        let project = PathBuf::from(std::env::var_os("SIGLUS_EMOTE_TEST_PROJECT").unwrap());
-        let sources = [
-            "bup_sn01_03制服＋エプロン.psb",
-            "bup_sn01_頭部.psb",
-            "bup_共通tl.psb",
-        ]
-        .map(|name| std::fs::read(project.join("dat").join(name)).unwrap());
-        let key = siglus_assets::key_toml::load_emote_key_from_project_dir(&project).unwrap();
-        let runtime = crate::emote::SiglusEmoteRuntime::from_psb_sources(
-            &sources.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-            key,
-        )
-        .unwrap();
-        // No PlayTimeline: procedural controllers alone still need Progress.
-        let mut ctx = CommandContext::new(project);
-        let form = ctx.ids.form_global_stage;
-        assert!(!ctx.needs_continuous_frame());
-        let mut obj = globals::ObjectState::default();
-        obj.used = true;
-        obj.object_type = 12;
-        obj.emote.runtime = Some(runtime);
-        ctx.globals
-            .stage_forms
-            .entry(form)
-            .or_default()
-            .object_lists
-            .insert(1, vec![obj]);
-        assert!(ctx.needs_continuous_frame());
-
-        let child = ctx
-            .globals
-            .stage_forms
-            .get_mut(&form)
-            .unwrap()
-            .object_lists
-            .get_mut(&1)
-            .unwrap()
-            .pop()
-            .unwrap();
-        let mut parent = globals::ObjectState::default();
-        parent.used = true;
-        parent.runtime.child_objects.push(child);
-        ctx.globals
-            .stage_forms
-            .get_mut(&form)
-            .unwrap()
-            .object_lists
-            .insert(1, vec![parent]);
-        assert!(ctx.needs_continuous_frame());
-        ctx.globals
-            .stage_forms
-            .get_mut(&form)
-            .unwrap()
-            .object_lists
-            .get_mut(&1)
-            .unwrap()[0]
-            .runtime
-            .child_objects[0]
-            .emote
-            .clear_runtime();
-        assert!(!ctx.needs_continuous_frame());
-    }
 }
 
 #[cfg(test)]

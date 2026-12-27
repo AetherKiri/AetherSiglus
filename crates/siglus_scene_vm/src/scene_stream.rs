@@ -561,7 +561,6 @@ pub struct SceneStream<'a> {
     // Owned streams keep the Scene.pck backing allocation alive while these
     // slices point into it. Borrowed streams (tests/tools) leave this None.
     owned_chunk: Option<Arc<[u8]>>,
-    owned_pack: Option<Arc<Vec<u8>>>,
     pub chunk: &'a [u8],
     pub header: ScnHeader,
     pub scn: &'a [u8],
@@ -569,6 +568,8 @@ pub struct SceneStream<'a> {
     pub str_list: &'a [u8],
     pub label_list: &'a [u8],
     pub z_label_list: &'a [u8],
+    // Name tables belong to the immutable scene, not to its execution cursor.
+    // Calls, frame callbacks and save checkpoints only need to share them.
     pub scn_prop_name_map: Arc<std::collections::HashMap<u32, String>>,
     pub scn_cmd_name_map: Arc<std::collections::HashMap<u32, String>>,
     pub call_prop_name_map: Arc<std::collections::HashMap<u32, String>>,
@@ -578,16 +579,6 @@ pub struct SceneStream<'a> {
 }
 
 impl<'a> SceneStream<'a> {
-    pub(crate) fn instruction_end(&self, pc: usize) -> Option<usize> {
-        let (mut end, _, kind) = scan_instruction(self.scn, pc, -1)?;
-        if matches!(kind, ReadFlagScanKind::Command)
-            && self.command_read_flags.as_ref()?.contains_key(&end)
-        {
-            end = end.checked_add(4)?;
-        }
-        (end <= self.scn.len()).then_some(end)
-    }
-
     pub fn new(chunk: &'a [u8]) -> Result<Self> {
         Self::new_with_string_codec(chunk, SceneStringCodec::Xor)
     }
@@ -662,7 +653,6 @@ impl<'a> SceneStream<'a> {
 
         Ok(Self {
             owned_chunk: None,
-            owned_pack: None,
             chunk,
             header,
             scn,
@@ -685,10 +675,7 @@ impl<'a> SceneStream<'a> {
         string_codec: SceneStringCodec,
     ) -> Result<SceneStream<'static>> {
         let len = owner.len();
-        let chunk: &'static [u8] = unsafe { std::slice::from_raw_parts(owner.as_ptr(), len) };
-        let mut stream = SceneStream::new_with_string_codec(chunk, string_codec)?;
-        stream.owned_chunk = Some(owner);
-        Ok(stream)
+        Self::new_shared_range_with_string_codec(owner, 0..len, string_codec)
     }
 
     /// Build a stream that borrows a range from ref-counted backing storage.
@@ -698,7 +685,7 @@ impl<'a> SceneStream<'a> {
     /// the same Arc, and the slice is never exposed after its owning stream is
     /// dropped. This avoids the previous Box::leak() scene lifetime workaround.
     pub fn new_shared_range_with_string_codec(
-        owner: Arc<Vec<u8>>,
+        owner: Arc<[u8]>,
         range: Range<usize>,
         string_codec: SceneStringCodec,
     ) -> Result<SceneStream<'static>> {
@@ -711,7 +698,7 @@ impl<'a> SceneStream<'a> {
         // returns. Arc keeps the allocation alive across moves and clones.
         let chunk: &'static [u8] = unsafe { std::slice::from_raw_parts(ptr.add(range.start), len) };
         let mut stream = SceneStream::new_with_string_codec(chunk, string_codec)?;
-        stream.owned_pack = Some(owner);
+        stream.owned_chunk = Some(owner);
         Ok(stream)
     }
 
@@ -721,26 +708,6 @@ impl<'a> SceneStream<'a> {
 
     pub fn get_prg_cntr(&self) -> usize {
         self.pc
-    }
-
-    /// Raw scene-stream bytes around `pc`, for diagnostics only.
-    ///
-    /// A `pc` alone cannot be mapped back to a source line when it lands inside
-    /// a long compiled `if/else if` chain, and the port's line table reports the
-    /// *chain's* line rather than the failing instruction's. Seeing the actual
-    /// opcode bytes is the only reliable way to identify the construct.
-    pub fn debug_bytes_around(&self, pc: usize, before: usize, after: usize) -> (usize, Vec<u8>) {
-        let start = pc.saturating_sub(before);
-        let end = (pc + after).min(self.scn.len());
-        if start >= end {
-            return (start, Vec::new());
-        }
-        (start, self.scn[start..end].to_vec())
-    }
-
-    /// Scene-stream length, so a diagnostic can bound its window.
-    pub fn debug_len(&self) -> usize {
-        self.scn.len()
     }
 
     pub fn set_prg_cntr(&mut self, prg_cntr: usize) -> Result<()> {

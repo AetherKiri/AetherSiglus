@@ -1,9 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use siglus_assets::gameexe::{GameexeConfig, decode_gameexe_dat_bytes};
 
-use crate::audio::bgm::decode_bgm_to_wav_bytes;
 use crate::runtime::{CommandContext, Value};
 
 use super::codes;
@@ -214,14 +213,12 @@ fn play_path_on_pcm_slot(
     fade_in_ms: i64,
     ready_only: bool,
 ) -> Result<()> {
-    let decoded = decode_bgm_to_wav_bytes(path, None)
-        .with_context(|| format!("decode audio: {}", path.display()))?;
     let (pcm, audio) = (&mut ctx.pcm, &mut ctx.audio);
-    pcm.play_decoded_wav_in_slot_with_options(
+    pcm.play_path_in_slot_with_options(
         audio,
         ch,
         display_name,
-        decoded.wav_bytes,
+        path,
         loop_flag,
         fade_in_ms,
         ready_only,
@@ -636,20 +633,20 @@ fn dispatch_inner(
             Ok(true)
         }
         codes::pcmch_op::WAIT_KEY => {
-            ctx.wait.wait_audio_with_return(
-                crate::runtime::wait::AudioWait::PcmSlot(ch as u8),
-                true,
-                ret_form.unwrap_or(0) != 0,
-            );
+            ctx.wait
+                .wait_audio(crate::runtime::wait::AudioWait::PcmSlot(ch as u8), true);
+            if ret_form.unwrap_or(0) != 0 {
+                ctx.push(Value::Int(0));
+            }
             Ok(true)
         }
         codes::pcmch_op::WAIT_FADE | codes::pcmch_op::WAIT_FADE_KEY => {
             let key = op == codes::pcmch_op::WAIT_FADE_KEY;
-            ctx.wait.wait_audio_with_return(
-                crate::runtime::wait::AudioWait::PcmSlotFade(ch as u8),
-                key,
-                ret_form.unwrap_or(0) != 0,
-            );
+            ctx.wait
+                .wait_audio(crate::runtime::wait::AudioWait::PcmSlotFade(ch as u8), key);
+            if ret_form.unwrap_or(0) != 0 {
+                ctx.push(Value::Int(0));
+            }
             Ok(true)
         }
         codes::pcmch_op::CHECK => {

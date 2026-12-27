@@ -53,6 +53,10 @@ pub trait LongOp: std::fmt::Debug {
 
     fn name(&self) -> &'static str;
 
+    fn accepts_text(&self) -> bool {
+        false
+    }
+
     /// Built-in dialogs own input from the moment they are pushed,
     /// including the frame before the first overlay has been drawn.
     fn modal(&self) -> bool {

@@ -6,23 +6,19 @@
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 
-use crate::image_manager::{ImageHandle, ImageManager};
+use crate::image_manager::{ImageId, ImageManager};
 use crate::layer::{
     ClipRect, LayerId, LayerManager, Sprite, SpriteBlend, SpriteFit, SpriteId, SpriteSizeMode,
 };
 
 fn sg_cgm_coord_trace_enabled() -> bool {
-    env_is_set!("SG_DEBUG")
+    std::env::var_os("SG_DEBUG").is_some()
 }
 
-/// Logs `format!(...)` arguments only when tracing (they are not built
-/// otherwise: object_set_pos runs for moving objects every frame).
-macro_rules! sg_cgm_coord_trace {
-    ($($arg:tt)*) => {
-        if sg_cgm_coord_trace_enabled() {
-            eprintln!("[SG_DEBUG][CGM_COORD_TRACE][GFX] {}", format!($($arg)*));
-        }
-    };
+fn sg_cgm_coord_trace(msg: impl AsRef<str>) {
+    if sg_cgm_coord_trace_enabled() {
+        eprintln!("[SG_DEBUG][CGM_COORD_TRACE][GFX] {}", msg.as_ref());
+    }
 }
 
 fn cgm_file_interesting(file: Option<&str>) -> bool {
@@ -40,11 +36,6 @@ struct ObjectState {
     is_mesh: bool,
     file: Option<String>,
     patno: i64,
-    // Resource binding cached on the backing sprite. Script/render parameters
-    // change every frame; the loaded album does not. Keeping these separate
-    // mirrors C_elm_object::m_album + m_op.obp in the original engine.
-    bound_file: Option<String>,
-    bound_patno: i64,
     disp: bool,
     x: i64,
     y: i64,
@@ -93,8 +84,6 @@ impl Default for ObjectState {
             is_mesh: false,
             file: None,
             patno: 0,
-            bound_file: None,
-            bound_patno: -1,
             disp: false,
             x: 0,
             y: 0,
@@ -163,18 +152,40 @@ pub struct DebugObjectSpriteBinding {
     pub rotate_z: i64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct StageState {
     layer_id: Option<LayerId>,
     objects: HashMap<usize, ObjectState>,
 }
 
-#[derive(Debug, Default)]
+impl Default for StageState {
+    fn default() -> Self {
+        Self {
+            layer_id: None,
+            objects: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct GfxRuntime {
     /// Current logical layer number selected by named commands (LAYER/LAYER_SET).
     /// Used as a default for CHR/object operations when scripts omit an explicit layer.
     pub current_layer: i32,
     stages: [StageState; 3],
+}
+
+impl Default for GfxRuntime {
+    fn default() -> Self {
+        Self {
+            current_layer: 0,
+            stages: [
+                StageState::default(),
+                StageState::default(),
+                StageState::default(),
+            ],
+        }
+    }
 }
 
 impl GfxRuntime {
@@ -202,7 +213,7 @@ impl GfxRuntime {
         layers: &mut LayerManager,
         stage: i64,
     ) -> Option<LayerId> {
-        if !(0..=2).contains(&stage) {
+        if stage < 0 || stage > 2 {
             return None;
         }
         Some(self.ensure_stage_layer(layers, stage as usize))
@@ -229,12 +240,13 @@ impl GfxRuntime {
             obj.sprite_id = sprite_id;
         }
 
-        if let (Some(lid), Some(sid)) = (layer_id, sprite_id)
-            && let Some(sprite) = layers
+        if let (Some(lid), Some(sid)) = (layer_id, sprite_id) {
+            if let Some(sprite) = layers
                 .layer_mut(lid)
                 .and_then(|layer| layer.sprite_mut(sid))
-        {
-            *sprite = Sprite::default();
+            {
+                *sprite = Sprite::default();
+            }
         }
     }
 
@@ -312,7 +324,7 @@ impl GfxRuntime {
         })
     }
 
-    fn load_any_image(images: &mut ImageManager, file: &str, patno: i64) -> Result<ImageHandle> {
+    fn load_any_image(images: &mut ImageManager, file: &str, patno: i64) -> Result<ImageId> {
         // Siglus delegates descriptors containing `|` to Tona3's composed-G00
         // loader. The whole descriptor is not a resource file name and composed
         // textures intentionally do not fall back to bg/png/jpeg resources.
@@ -356,16 +368,16 @@ impl GfxRuntime {
         };
 
         // Initialize with sane defaults.
-        if let Some(layer) = layers.layer_mut(st_layer)
-            && let Some(sprite) = layer.sprite_mut(sid)
-        {
-            sprite.visible = true;
-            sprite.alpha = 255;
-            sprite.fit = SpriteFit::PixelRect;
-            sprite.size_mode = SpriteSizeMode::Intrinsic;
-            sprite.x = 0;
-            sprite.y = 0;
-            sprite.order = 0;
+        if let Some(layer) = layers.layer_mut(st_layer) {
+            if let Some(sprite) = layer.sprite_mut(sid) {
+                sprite.visible = true;
+                sprite.alpha = 255;
+                sprite.fit = SpriteFit::PixelRect;
+                sprite.size_mode = SpriteSizeMode::Intrinsic;
+                sprite.x = 0;
+                sprite.y = 0;
+                sprite.order = 0;
+            }
         }
 
         obj.layer_id = Some(st_layer);
@@ -380,11 +392,9 @@ impl GfxRuntime {
         stage: usize,
         obj_idx: usize,
     ) -> Result<()> {
-        // Read in place (this runs for every object property write; a clone
-        // copied its file names each time). The binding is written back last.
-        self.ensure_object_mut(stage, obj_idx);
+        let obj = self.ensure_object_mut(stage, obj_idx).clone();
+
         let (lid, sid) = self.ensure_bound_sprite(layers, stage, obj_idx)?;
-        let obj = self.object(stage, obj_idx).context("object not found")?;
         let sprite = layers
             .layer_mut(lid)
             .and_then(|l| l.sprite_mut(sid))
@@ -444,57 +454,21 @@ impl GfxRuntime {
             sprite.object_anchor = false;
             sprite.texture_center_x = 0.0;
             sprite.texture_center_y = 0.0;
-            let (file, patno) = (obj.file.clone(), obj.patno);
-            let state = self.ensure_object_mut(stage, obj_idx);
-            state.bound_file = file;
-            state.bound_patno = patno;
-            return Ok(());
-        }
-
-        let Some(file) = obj.file.as_deref() else {
-            return Ok(());
-        };
-
-        // C_elm_object owns a loaded C_d3d_album independently from its mutable
-        // render parameters. X/Y/TR/ROTATE/etc. writes therefore must not run
-        // resource lookup again. Only CREATE/CHANGE_FILE or a PATNO transition
-        // changes the texture binding. For PATNO, select another cut directly
-        // from the already-loaded album, matching m_album->get_texture(pat_no).
-        let same_file = obj.bound_file.as_deref() == Some(file);
-        if same_file && obj.bound_patno == obj.patno && sprite.image_id.is_some() {
-            return Ok(());
-        }
-
-        let next_image = if same_file {
-            sprite.image_id.as_ref().and_then(|image| {
-                usize::try_from(obj.patno)
-                    .ok()
-                    .and_then(|cut| image.album_cut(cut))
-            })
-        } else {
-            None
-        };
-
-        let image_id = match next_image {
-            Some(image_id) => image_id,
-            None => match Self::load_any_image(images, file, obj.patno) {
-                Ok(image_id) => image_id,
+        } else if let Some(file) = &obj.file {
+            match Self::load_any_image(images, file, obj.patno) {
+                Ok(img_id) => {
+                    set_object_sprite_image(sprite, images, img_id);
+                }
                 Err(err) if is_probable_mesh_path(file) => {
                     let _ = err;
                     sprite.image_id = None;
                     sprite.object_anchor = false;
                     sprite.texture_center_x = 0.0;
                     sprite.texture_center_y = 0.0;
-                    return Ok(());
                 }
                 Err(err) => return Err(err),
-            },
-        };
-        set_object_sprite_image(sprite, images, image_id);
-        let (file, patno) = (file.to_string(), obj.patno);
-        let state = self.ensure_object_mut(stage, obj_idx);
-        state.bound_file = Some(file);
-        state.bound_patno = patno;
+            }
+        }
 
         Ok(())
     }
@@ -697,7 +671,7 @@ impl GfxRuntime {
 
         if cgm_file_interesting(Some(file)) || (30..=59).contains(&obj_u) {
             let obj = self.object(stage_u, obj_u);
-            sg_cgm_coord_trace!(
+            sg_cgm_coord_trace(format!(
                 "object_create stage={} obj={} file={} disp={} x={} y={} patno={} reinit={} layer_no={:?} binding={:?}/{:?}",
                 stage,
                 obj_idx,
@@ -710,7 +684,7 @@ impl GfxRuntime {
                 obj.map(|o| o.layer_no),
                 obj.and_then(|o| o.layer_id),
                 obj.and_then(|o| o.sprite_id)
-            );
+            ));
         }
 
         self.sync_object_sprite(images, layers, stage_u, obj_u)
@@ -748,13 +722,14 @@ impl GfxRuntime {
         let result = self.object_create_impl(
             images, layers, stage, obj_idx, file, disp, x, y, patno, true,
         );
-        if let Some((lid, sid)) = self.object_sprite_binding(stage, obj_idx)
-            && let Some(sprite) = layers
+        if let Some((lid, sid)) = self.object_sprite_binding(stage, obj_idx) {
+            if let Some(sprite) = layers
                 .layer_mut(lid)
                 .and_then(|layer| layer.sprite_mut(sid))
-        {
-            sprite.billboard = true;
-            sprite.camera_enabled = true;
+            {
+                sprite.billboard = true;
+                sprite.camera_enabled = true;
+            }
         }
         result
     }
@@ -863,21 +838,20 @@ impl GfxRuntime {
             let obj = self.ensure_object_mut(stage_u, obj_u);
             obj.file = None;
             obj.is_mesh = false;
-            obj.bound_file = None;
-            obj.bound_patno = -1;
             (obj.layer_id, obj.sprite_id)
         };
 
-        if let (Some(lid), Some(sid)) = (layer_id, sprite_id)
-            && let Some(sprite) = layers
+        if let (Some(lid), Some(sid)) = (layer_id, sprite_id) {
+            if let Some(sprite) = layers
                 .layer_mut(lid)
                 .and_then(|layer| layer.sprite_mut(sid))
-        {
-            sprite.image_id = None;
-            sprite.mesh_file_name = None;
-            sprite.mesh_kind = 0;
-            sprite.billboard = false;
-            sprite.emote_render = None;
+            {
+                sprite.image_id = None;
+                sprite.mesh_file_name = None;
+                sprite.mesh_kind = 0;
+                sprite.billboard = false;
+                sprite.emote_render = None;
+            }
         }
         Ok(())
     }
@@ -938,16 +912,10 @@ impl GfxRuntime {
         }
 
         if cgm_file_interesting(Some(file)) || (30..=59).contains(&obj_u) {
-            sg_cgm_coord_trace!(
+            sg_cgm_coord_trace(format!(
                 "object_create_mesh stage={} obj={} file={} disp={} x={} y={} patno={}",
-                stage,
-                obj_idx,
-                file,
-                disp,
-                x,
-                y,
-                patno
-            );
+                stage, obj_idx, file, disp, x, y, patno
+            ));
         }
 
         let (lid, sid) = self.ensure_bound_sprite(layers, stage_u, obj_u)?;
@@ -1074,20 +1042,20 @@ impl GfxRuntime {
                 obj.layer_no = current_layer as i64;
             }
         }
-        if let Some(obj) = self.object(stage_u, obj_u)
-            && (cgm_file_interesting(obj.file.as_deref()) || (30..=59).contains(&obj_u))
-        {
-            sg_cgm_coord_trace!(
-                "object_set_pos stage={} obj={} file={:?} x={} y={} layer_no={} binding={:?}/{:?}",
-                stage,
-                obj_idx,
-                obj.file.as_deref(),
-                x,
-                y,
-                obj.layer_no,
-                obj.layer_id,
-                obj.sprite_id
-            );
+        if let Some(obj) = self.object(stage_u, obj_u) {
+            if cgm_file_interesting(obj.file.as_deref()) || (30..=59).contains(&obj_u) {
+                sg_cgm_coord_trace(format!(
+                    "object_set_pos stage={} obj={} file={:?} x={} y={} layer_no={} binding={:?}/{:?}",
+                    stage,
+                    obj_idx,
+                    obj.file.as_deref(),
+                    x,
+                    y,
+                    obj.layer_no,
+                    obj.layer_id,
+                    obj.sprite_id
+                ));
+            }
         }
         self.sync_object_sprite(images, layers, stage_u, obj_u)
     }
@@ -1486,8 +1454,6 @@ impl GfxRuntime {
             let obj = self.ensure_object_mut(stage_u, obj_u);
             obj.file = None;
             obj.patno = 0;
-            obj.bound_file = None;
-            obj.bound_patno = -1;
             obj.disp = false;
             obj.alpha = 255;
             (obj.layer_id, obj.sprite_id)
@@ -1497,12 +1463,13 @@ impl GfxRuntime {
         // failure/free. Merely hiding our sprite is insufficient: retaining an
         // old image_id lets a later DISP write resurrect stale pixels even
         // though the logical object has no file/album anymore.
-        if let (Some(lid), Some(sid)) = (layer_id, sprite_id)
-            && let Some(sprite) = layers
+        if let (Some(lid), Some(sid)) = (layer_id, sprite_id) {
+            if let Some(sprite) = layers
                 .layer_mut(lid)
                 .and_then(|layer| layer.sprite_mut(sid))
-        {
-            *sprite = Sprite::default();
+            {
+                *sprite = Sprite::default();
+            }
         }
 
         // Kept in the signature because object_clear is paired with the other
@@ -1660,9 +1627,9 @@ fn is_probable_mesh_path(file: &str) -> bool {
         || lower.ends_with(".glb")
 }
 
-fn set_object_sprite_image(sprite: &mut Sprite, images: &ImageManager, image_id: ImageHandle) {
-    sprite.image_id = Some(image_id.clone());
-    if let Some(img) = images.get(&image_id) {
+fn set_object_sprite_image(sprite: &mut Sprite, images: &ImageManager, image_id: ImageId) {
+    sprite.image_id = Some(image_id);
+    if let Some(img) = images.get(image_id) {
         sprite.object_anchor = true;
         sprite.texture_center_x = img.center_x as f32;
         sprite.texture_center_y = img.center_y as f32;

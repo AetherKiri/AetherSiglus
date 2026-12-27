@@ -1,11 +1,14 @@
 //! Message-window rendering state projected from runtime MWND state.
 
-use crate::image_manager::ImageHandle;
+#[cfg(test)]
+mod glyph_cache_tests;
+
+use crate::image_manager::ImageId;
 use crate::layer::{LayerId, Sprite, SpriteFit, SpriteId, SpriteSizeMode};
 use crate::platform_time::{Duration, Instant};
-use crate::runtime::globals::HashMap;
 use crate::runtime::globals::{EditBoxListState, ScriptRuntimeState, SyscomRuntimeState};
 use crate::text_render::{FontCache, PositionedTextGlyph, TextSpriteLayer, TextStyle};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy)]
@@ -55,15 +58,15 @@ pub struct MwndWindowRenderState {
 pub struct MwndWakuRuntime {
     pub bg_sprite: Option<SpriteId>,
     pub filter_sprite: Option<SpriteId>,
-    pub bg_image: Option<ImageHandle>,
-    pub filter_image: Option<ImageHandle>,
-    pub solid_filter_image: Option<ImageHandle>,
+    pub bg_image: Option<ImageId>,
+    pub filter_image: Option<ImageId>,
+    pub solid_filter_image: Option<ImageId>,
     pub bg_file: Option<String>,
     pub filter_file: Option<String>,
+    pub bg_center: (i32,i32),
+    pub filter_center: (i32,i32),
     pub bg_size: Option<(u32, u32)>,
     pub filter_size: Option<(u32, u32)>,
-    pub bg_center: (i32, i32),
-    pub filter_center: (i32, i32),
     pub filter_margin: (i64, i64, i64, i64),
     pub filter_color: (u8, u8, u8, u8),
     pub filter_config_color: bool,
@@ -73,7 +76,7 @@ pub struct MwndWakuRuntime {
 #[derive(Debug, Default)]
 pub struct MwndFaceRuntime {
     pub sprite: Option<SpriteId>,
-    pub image: Option<ImageHandle>,
+    pub image: Option<ImageId>,
     pub file: Option<String>,
     pub no: i64,
     pub rep_pos: Option<(i64, i64)>,
@@ -87,12 +90,15 @@ pub struct MwndGlyphLayerRuntime {
     pub shadow_sprite: Option<SpriteId>,
     pub fuchi_sprite: Option<SpriteId>,
     pub body_sprite: Option<SpriteId>,
-    pub shadow_image: Option<ImageHandle>,
-    pub fuchi_image: Option<ImageHandle>,
-    pub body_image: Option<ImageHandle>,
+    pub shadow_image: Option<ImageId>,
+    pub fuchi_image: Option<ImageId>,
+    pub body_image: Option<ImageId>,
     pub shadow_offset: (i32, i32),
     pub fuchi_offset: (i32, i32),
     pub body_offset: (i32, i32),
+    /// Raster inputs exclude sprite position/alpha/reveal state. Frame actions
+    /// can re-project identical text without changing any texture pixels.
+    rasterized_glyph: Option<PositionedTextGlyph>,
 }
 
 #[derive(Debug, Default)]
@@ -101,6 +107,8 @@ pub struct MwndNameRuntime {
     pub waku_extend_type: i64,
     /// NAME_WAKU_NO background/filter behind the speaker name.
     pub waku: MwndWakuRuntime,
+    tiled_waku_size: Option<(u32, u32)>,
+    tiled_waku_image: Option<ImageId>,
     /// Whether NAME_WAKU_NO currently resolves to a valid WAKU template.
     pub waku_active: bool,
     /// Legacy whole-line sprites retained only for save states or fallback
@@ -108,9 +116,9 @@ pub struct MwndNameRuntime {
     pub shadow_sprite: Option<SpriteId>,
     pub fuchi_sprite: Option<SpriteId>,
     pub text_sprite: Option<SpriteId>,
-    pub shadow_image: Option<ImageHandle>,
-    pub fuchi_image: Option<ImageHandle>,
-    pub text_image: Option<ImageHandle>,
+    pub shadow_image: Option<ImageId>,
+    pub fuchi_image: Option<ImageId>,
+    pub text_image: Option<ImageId>,
     pub text: Option<String>,
     pub glyphs: Vec<MwndGlyphProjection>,
     pub glyph_layers: Vec<MwndGlyphLayerRuntime>,
@@ -120,7 +128,7 @@ pub struct MwndNameRuntime {
 #[derive(Debug, Default)]
 pub struct MwndKeyIconRuntime {
     pub sprite: Option<SpriteId>,
-    pub image: Option<ImageHandle>,
+    pub image: Option<ImageId>,
     pub file: Option<String>,
     pub cached_mode: i64,
     pub cached_pat: i64,
@@ -142,7 +150,7 @@ pub struct MwndKeyIconRuntime {
 #[derive(Debug, Default)]
 pub struct MwndEmojiRuntime {
     pub sprite: Option<SpriteId>,
-    pub image: Option<ImageHandle>,
+    pub image: Option<ImageId>,
     pub cache_file: Option<String>,
     pub cache_code: i32,
 }
@@ -160,9 +168,9 @@ pub struct MwndMsgRuntime {
     pub shadow_sprite: Option<SpriteId>,
     pub fuchi_sprite: Option<SpriteId>,
     pub text_sprite: Option<SpriteId>,
-    pub shadow_image: Option<ImageHandle>,
-    pub fuchi_image: Option<ImageHandle>,
-    pub text_image: Option<ImageHandle>,
+    pub shadow_image: Option<ImageId>,
+    pub fuchi_image: Option<ImageId>,
+    pub text_image: Option<ImageId>,
     pub text: Option<String>,
     pub glyphs: Vec<MwndGlyphProjection>,
     /// Original C_elm_mwnd_msg owns one shadow/fuchi/body sprite triplet for
@@ -172,9 +180,11 @@ pub struct MwndMsgRuntime {
     pub glyph_offset: (i32, i32),
     pub waiting: bool,
     pub wait_started_at: Option<Instant>,
-    pub(super) wait_for_voice: bool,
-    pub(super) voice_ended_at: Option<Instant>,
     pub wait_message_len: usize,
+    /// Normal KOE uses the configured post-voice delay. Its optional
+    /// no-auto-mode flag selects the text timer instead.
+    pub voice_auto_wait: bool,
+    pub voice_ended_at: Option<Instant>,
     pub reveal_start: Option<Instant>,
     pub visible_chars: usize,
     pub reveal_base: usize,
@@ -203,7 +213,6 @@ pub struct MwndWindowRuntime {
     pub name_window_align: i64,
     pub name_window_pos: (i64, i64),
     pub name_window_size: (i64, i64),
-    pub name_window_rect: (i64, i64, i64, i64),
     pub name_message_pos: (i64, i64),
     pub name_message_pos_rep: (i64, i64),
     pub name_message_margin: (i64, i64, i64, i64),
@@ -242,20 +251,11 @@ pub struct SysOverlayRuntime {
     pub active: bool,
     pub bg_sprite: Option<SpriteId>,
     pub text_sprite: Option<SpriteId>,
-    pub bg_image: Option<ImageHandle>,
-    pub text_image: Option<ImageHandle>,
+    pub bg_image: Option<ImageId>,
+    pub text_image: Option<ImageId>,
     pub text: String,
     pub text_dirty: bool,
-    /// Rendered line count and line pitch of `text`, reported by the renderer so
-    /// that hit-testing can address exactly the rows that were drawn.
-    pub line_count: usize,
-    pub line_pitch: f32,
 }
-
-/// Top-left corner of the system overlay's text image, in logical pixels. Shared by
-/// the draw path and [`Ui::sys_overlay_metrics`] so both agree on the geometry.
-pub const SYS_OVERLAY_TEXT_X: i32 = 40;
-pub const SYS_OVERLAY_TEXT_Y: i32 = 40;
 
 #[derive(Debug, Clone)]
 pub struct MsgBackTextProjection {
@@ -367,16 +367,16 @@ pub enum MsgBackHitAction {
     Down,
     Slider,
     ReplayKoe(usize),
-    /// Restore the in-memory snapshot attached to this backlog entry.
+    /// Load the exact in-memory snapshot attached to this history entry.
     Load(usize),
 }
 
 #[derive(Debug, Default)]
 pub struct MsgBackButtonRuntime {
-    pub sprite: Option<SpriteId>,
-    pub image: Option<ImageHandle>,
-    pub cached_file: Option<String>,
     pub cached_pattern: u32,
+    pub sprite: Option<SpriteId>,
+    pub image: Option<ImageId>,
+    pub cached_file: Option<String>,
     pub size: Option<(u32, u32)>,
     pub center: Option<(i32, i32)>,
 }
@@ -384,7 +384,7 @@ pub struct MsgBackButtonRuntime {
 #[derive(Debug, Default)]
 pub struct MsgBackTextRuntime {
     pub sprite: Option<SpriteId>,
-    pub image: Option<ImageHandle>,
+    pub image: Option<ImageId>,
 }
 
 #[derive(Debug, Default)]
@@ -393,11 +393,11 @@ pub struct MsgBackRuntime {
     pub waku_sprite: Option<SpriteId>,
     pub filter_sprite: Option<SpriteId>,
     pub text_sprite: Option<SpriteId>,
-    pub waku_image: Option<ImageHandle>,
-    pub filter_image: Option<ImageHandle>,
-    pub solid_filter_image: Option<ImageHandle>,
+    pub waku_image: Option<ImageId>,
+    pub filter_image: Option<ImageId>,
+    pub solid_filter_image: Option<ImageId>,
     pub solid_filter_color: Option<(u8, u8, u8, u8)>,
-    pub text_image: Option<ImageHandle>,
+    pub text_image: Option<ImageId>,
     pub cached_waku_file: Option<String>,
     pub cached_filter_file: Option<String>,
     pub text_dirty: bool,
@@ -416,7 +416,7 @@ pub struct MsgBackRuntime {
 pub struct EditBoxOverlayEntry {
     pub bg_sprite: Option<SpriteId>,
     pub text_sprite: Option<SpriteId>,
-    pub text_image: Option<ImageHandle>,
+    pub text_image: Option<ImageId>,
     pub last_text: String,
     pub last_cursor_pos: usize,
     pub last_selection: Option<(usize, usize)>,
@@ -435,8 +435,8 @@ pub struct EditBoxOverlayEntry {
 #[derive(Debug, Default)]
 pub struct EditBoxOverlayRuntime {
     pub layer: Option<LayerId>,
-    pub bg_image: Option<ImageHandle>,
-    pub focused_bg_image: Option<ImageHandle>,
+    pub bg_image: Option<ImageId>,
+    pub focused_bg_image: Option<ImageId>,
     pub entries: HashMap<(u32, usize), EditBoxOverlayEntry>,
 }
 
@@ -491,6 +491,7 @@ pub struct MwndProjectionState {
     pub filter_config_color: bool,
     pub filter_config_tr: bool,
     pub name_bg_file: Option<String>,
+    pub name_bg_tile_size: Option<(u32, u32)>,
     pub name_filter_file: Option<String>,
     pub name_filter_margin: Option<(i64, i64, i64, i64)>,
     pub name_filter_color: Option<(u8, u8, u8, u8)>,
@@ -547,7 +548,6 @@ pub struct MwndProjectionState {
     pub name_window_align: i64,
     pub name_window_pos: (i64, i64),
     pub name_window_size: (i64, i64),
-    pub name_window_rect: (i64, i64, i64, i64),
     pub name_message_pos: (i64, i64),
     pub name_message_pos_rep: (i64, i64),
     pub name_message_margin: (i64, i64, i64, i64),
@@ -596,6 +596,76 @@ impl UiRuntime {
         }
     }
 
+    /// UI caches can retain pictures while their sprites are hidden or rebound.
+    /// Those ImageIds remain owners even when absent from the current layers.
+    pub fn pin_images(&self, roots: &mut std::collections::HashSet<ImageId>) {
+        let mwnd = &self.mwnd;
+        roots.extend(
+            [
+                mwnd.waku.bg_image,
+                mwnd.waku.filter_image,
+                mwnd.waku.solid_filter_image,
+                mwnd.face.image,
+                mwnd.key_icon.image,
+                mwnd.name.waku.bg_image,
+                mwnd.name.tiled_waku_image,
+                mwnd.name.waku.filter_image,
+                mwnd.name.waku.solid_filter_image,
+                mwnd.name.shadow_image,
+                mwnd.name.fuchi_image,
+                mwnd.name.text_image,
+                mwnd.msg.shadow_image,
+                mwnd.msg.fuchi_image,
+                mwnd.msg.text_image,
+                self.sys.bg_image,
+                self.sys.text_image,
+                self.msg_back.waku_image,
+                self.msg_back.filter_image,
+                self.msg_back.solid_filter_image,
+                self.msg_back.text_image,
+                self.editbox.bg_image,
+                self.editbox.focused_bg_image,
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        for glyph in mwnd.name.glyph_layers.iter().chain(&mwnd.msg.glyph_layers) {
+            roots.extend(
+                [glyph.shadow_image, glyph.fuchi_image, glyph.body_image]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        for emoji in &mwnd.msg.emoji {
+            roots.extend(emoji.image);
+        }
+        for entry in &self.msg_back.text_entries {
+            roots.extend(entry.image);
+        }
+        for entry in self
+            .msg_back
+            .separators
+            .iter()
+            .chain(&self.msg_back.koe_buttons)
+            .chain(&self.msg_back.load_buttons)
+            .chain(&self.msg_back.ex_buttons)
+            .chain([
+                &self.msg_back.close_btn,
+                &self.msg_back.msg_up_btn,
+                &self.msg_back.msg_down_btn,
+                &self.msg_back.slider,
+            ])
+        {
+            roots.extend(entry.image);
+        }
+        for entry in self.editbox.entries.values() {
+            roots.extend(entry.text_image);
+        }
+        for window in self.mwnd_instances.values() {
+            window.pin_images(roots);
+        }
+    }
+
     pub fn set_text_colors(&mut self, text_color: (u8, u8, u8), shadow_color: (u8, u8, u8)) {
         self.set_text_colors_full(text_color, shadow_color, None);
     }
@@ -625,28 +695,34 @@ impl UiRuntime {
         name_shadow_color: (u8, u8, u8),
         name_fuchi_color: Option<(u8, u8, u8)>,
     ) {
+        let next_fuchi_enabled = msg_fuchi_color.is_some();
+        let next_fuchi_color = msg_fuchi_color.unwrap_or(self.fuchi_color);
         let msg_changed = self.text_color != msg_text_color
             || self.shadow_color != msg_shadow_color
-            || self.fuchi_enabled != msg_fuchi_color.is_some()
-            || msg_fuchi_color.is_some_and(|color| self.fuchi_color != color);
-        let name_changed = self.name_text_color != name_text_color
-            || self.name_shadow_color != name_shadow_color
-            || self.name_fuchi_enabled != name_fuchi_color.is_some()
-            || name_fuchi_color.is_some_and(|color| self.name_fuchi_color != color);
+            || self.fuchi_enabled != next_fuchi_enabled
+            || self.fuchi_color != next_fuchi_color;
         self.text_color = msg_text_color;
         self.shadow_color = msg_shadow_color;
-        self.fuchi_enabled = msg_fuchi_color.is_some();
-        if let Some(color) = msg_fuchi_color {
-            self.fuchi_color = color;
-        }
+        self.fuchi_enabled = next_fuchi_enabled;
+        self.fuchi_color = next_fuchi_color;
+
+        let next_name_fuchi_enabled = name_fuchi_color.is_some();
+        let next_name_fuchi_color = name_fuchi_color.unwrap_or(self.name_fuchi_color);
+        let name_changed = self.name_text_color != name_text_color
+            || self.name_shadow_color != name_shadow_color
+            || self.name_fuchi_enabled != next_name_fuchi_enabled
+            || self.name_fuchi_color != next_name_fuchi_color;
         self.name_text_color = name_text_color;
         self.name_shadow_color = name_shadow_color;
-        self.name_fuchi_enabled = name_fuchi_color.is_some();
-        if let Some(color) = name_fuchi_color {
-            self.name_fuchi_color = color;
+        self.name_fuchi_enabled = next_name_fuchi_enabled;
+        self.name_fuchi_color = next_name_fuchi_color;
+
+        if msg_changed {
+            self.mwnd.msg.text_dirty = true;
         }
-        self.mwnd.msg.text_dirty |= msg_changed;
-        self.mwnd.name.text_dirty |= name_changed;
+        if name_changed {
+            self.mwnd.name.text_dirty = true;
+        }
     }
 
     fn mwnd_message_text_style(&self) -> TextStyle {
@@ -679,10 +755,10 @@ impl UiRuntime {
         layers: &mut crate::layer::LayerManager,
         want: &mut Option<LayerId>,
     ) -> LayerId {
-        if let Some(id) = *want
-            && layers.layer(id).is_some()
-        {
-            return id;
+        if let Some(id) = *want {
+            if layers.layer(id).is_some() {
+                return id;
+            }
         }
         let id = layers.create_layer();
         *want = Some(id);
@@ -694,10 +770,10 @@ impl UiRuntime {
         layers: &mut crate::layer::LayerManager,
         ui_layer: LayerId,
     ) -> SpriteId {
-        if let Some(id) = self.mwnd.waku.bg_sprite
-            && layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some()
-        {
-            return id;
+        if let Some(id) = self.mwnd.waku.bg_sprite {
+            if layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some() {
+                return id;
+            }
         }
         let sprite_id = layers
             .layer_mut(ui_layer)
@@ -712,10 +788,10 @@ impl UiRuntime {
         layers: &mut crate::layer::LayerManager,
         ui_layer: LayerId,
     ) -> SpriteId {
-        if let Some(id) = self.mwnd.waku.filter_sprite
-            && layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some()
-        {
-            return id;
+        if let Some(id) = self.mwnd.waku.filter_sprite {
+            if layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some() {
+                return id;
+            }
         }
         let sprite_id = layers
             .layer_mut(ui_layer)
@@ -766,10 +842,10 @@ impl UiRuntime {
         layers: &mut crate::layer::LayerManager,
         ui_layer: LayerId,
     ) -> SpriteId {
-        if let Some(id) = self.mwnd.face.sprite
-            && layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some()
-        {
-            return id;
+        if let Some(id) = self.mwnd.face.sprite {
+            if layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some() {
+                return id;
+            }
         }
         let sprite_id = layers
             .layer_mut(ui_layer)
@@ -784,10 +860,10 @@ impl UiRuntime {
         layers: &mut crate::layer::LayerManager,
         ui_layer: LayerId,
     ) -> SpriteId {
-        if let Some(id) = self.mwnd.key_icon.sprite
-            && layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some()
-        {
-            return id;
+        if let Some(id) = self.mwnd.key_icon.sprite {
+            if layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some() {
+                return id;
+            }
         }
         let sprite_id = layers
             .layer_mut(ui_layer)
@@ -802,10 +878,10 @@ impl UiRuntime {
         ui_layer: LayerId,
         slot: &mut Option<SpriteId>,
     ) -> SpriteId {
-        if let Some(id) = *slot
-            && layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some()
-        {
-            return id;
+        if let Some(id) = *slot {
+            if layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some() {
+                return id;
+            }
         }
         let sprite_id = layers
             .layer_mut(ui_layer)
@@ -1019,7 +1095,13 @@ impl UiRuntime {
             };
             (left, 0, left.saturating_add(width), height)
         } else {
-            self.mwnd.window.name_window_rect
+            let (width, height) = self.mwnd.window.name_window_size;
+            let left = match self.mwnd.window.name_window_align {
+                1 => -(width / 2),
+                2 => -width,
+                _ => 0,
+            };
+            (left, 0, left.saturating_add(width), height)
         };
         let width = right.saturating_sub(left).max(1) as u32;
         let height = bottom.saturating_sub(top).max(1) as u32;
@@ -1041,18 +1123,21 @@ impl UiRuntime {
                 .saturating_add(self.mwnd.window.name_message_pos_rep.1 as i32);
             (x, y)
         } else {
-            let x = match self.mwnd.window.name_window_align {
+            let (left, top, right) = if self.mwnd.window.name_extend_type == 0 {
+                let (x, y) = self.mwnd.window.name_message_pos;
+                (x, y, x)
+            } else {
+                let (left, top, right, _) = self.mwnd.window.name_message_margin;
+                (left, top, right)
+            };
+            let msg_x = match self.mwnd.window.name_window_align {
                 1 => base_x,
-                2 => base_x.saturating_sub(self.mwnd.window.name_message_pos.0 as i32),
-                _ => base_x.saturating_add(self.mwnd.window.name_message_pos.0 as i32),
-            }
-            .saturating_add(self.mwnd.window.name_message_pos_rep.0 as i32);
-            let y = base_y
-                .saturating_add(self.mwnd.window.name_message_pos.1 as i32)
-                .saturating_add(self.mwnd.window.name_message_pos_rep.1 as i32);
-            (x, y)
+                2 => base_x - right as i32,
+                _ => base_x + left as i32,
+            };
+            let (rep_x, rep_y) = self.mwnd.window.name_message_pos_rep;
+            (msg_x + rep_x as i32, base_y + top as i32 + rep_y as i32)
         };
-
         ((frame_x, frame_y, width, height), (msg_x, msg_y))
     }
 
@@ -1666,9 +1751,6 @@ impl UiRuntime {
             .layer_mut(ui_layer)
             .and_then(|l| l.sprite_mut(bg_sprite))
         {
-            // C_elm_mwnd_waku::frame fits both textured layers to their
-            // own texture. WINDOW_SIZE is not a request to stretch the G00
-            // cut, which can be cropped and carry a nonzero origin.
             s.size_mode = if self.mwnd.waku.bg_image.is_some() {
                 SpriteSizeMode::Intrinsic
             } else {
@@ -1721,17 +1803,9 @@ impl UiRuntime {
         let msg_x = mx + slide_offset + self.mwnd.msg.glyph_offset.0;
         let msg_y = my + self.mwnd.msg.glyph_offset.1;
         for (sprite_id, image, order) in [
-            (
-                msg_shadow_sprite,
-                self.mwnd.msg.shadow_image.clone(),
-                1_000_010,
-            ),
-            (
-                msg_fuchi_sprite,
-                self.mwnd.msg.fuchi_image.clone(),
-                1_000_011,
-            ),
-            (msg_text_sprite, self.mwnd.msg.text_image.clone(), 1_000_012),
+            (msg_shadow_sprite, self.mwnd.msg.shadow_image, 1_000_010),
+            (msg_fuchi_sprite, self.mwnd.msg.fuchi_image, 1_000_011),
+            (msg_text_sprite, self.mwnd.msg.text_image, 1_000_012),
         ] {
             if let Some(s) = layers
                 .layer_mut(ui_layer)
@@ -1766,19 +1840,19 @@ impl UiRuntime {
             for (sprite_id, image, offset, order) in [
                 (
                     shadow_sprite,
-                    runtime.shadow_image.clone(),
+                    runtime.shadow_image,
                     runtime.shadow_offset,
                     1_000_010,
                 ),
                 (
                     fuchi_sprite,
-                    runtime.fuchi_image.clone(),
+                    runtime.fuchi_image,
                     runtime.fuchi_offset,
                     1_000_011,
                 ),
                 (
                     body_sprite,
-                    runtime.body_image.clone(),
+                    runtime.body_image,
                     runtime.body_offset,
                     1_000_012,
                 ),
@@ -1874,21 +1948,9 @@ impl UiRuntime {
             apply_anim(s, fx, fy, 1_000_017);
         }
         for (sprite_id, image, order) in [
-            (
-                name_shadow_sprite,
-                self.mwnd.name.shadow_image.clone(),
-                1_000_020,
-            ),
-            (
-                name_fuchi_sprite,
-                self.mwnd.name.fuchi_image.clone(),
-                1_000_021,
-            ),
-            (
-                name_text_sprite,
-                self.mwnd.name.text_image.clone(),
-                1_000_022,
-            ),
+            (name_shadow_sprite, self.mwnd.name.shadow_image, 1_000_020),
+            (name_fuchi_sprite, self.mwnd.name.fuchi_image, 1_000_021),
+            (name_text_sprite, self.mwnd.name.text_image, 1_000_022),
         ] {
             if let Some(s) = layers
                 .layer_mut(ui_layer)
@@ -1923,19 +1985,19 @@ impl UiRuntime {
             for (sprite_id, image, offset, order) in [
                 (
                     shadow_sprite,
-                    runtime.shadow_image.clone(),
+                    runtime.shadow_image,
                     runtime.shadow_offset,
                     1_000_020,
                 ),
                 (
                     fuchi_sprite,
-                    runtime.fuchi_image.clone(),
+                    runtime.fuchi_image,
                     runtime.fuchi_offset,
                     1_000_021,
                 ),
                 (
                     body_sprite,
-                    runtime.body_image.clone(),
+                    runtime.body_image,
                     runtime.body_offset,
                     1_000_022,
                 ),
@@ -1962,13 +2024,14 @@ impl UiRuntime {
             }
         }
 
-        if let Some(icon_rect) = self.key_icon_rect(w, h)
-            && let Some(s) = layers
+        if let Some(icon_rect) = self.key_icon_rect(w, h) {
+            if let Some(s) = layers
                 .layer_mut(ui_layer)
                 .and_then(|l| l.sprite_mut(key_icon_sprite))
-        {
-            s.size_mode = SpriteSizeMode::Intrinsic;
-            apply_anim(s, icon_rect.x, icon_rect.y, 1_000_030);
+            {
+                s.size_mode = SpriteSizeMode::Intrinsic;
+                apply_anim(s, icon_rect.x, icon_rect.y, 1_000_030);
+            }
         }
     }
 
@@ -1992,23 +2055,25 @@ impl UiRuntime {
         self.sync_editbox_overlay(layers, images, editbox_lists, focused_editbox);
 
         if let Some(ui_layer) = self.mwnd.layer {
-            if let Some(sys_bg) = self.sys.bg_sprite
-                && let Some(s) = layers
+            if let Some(sys_bg) = self.sys.bg_sprite {
+                if let Some(s) = layers
                     .layer_mut(ui_layer)
                     .and_then(|l| l.sprite_mut(sys_bg))
-            {
-                s.visible = self.sys.active;
-                if let Some(ref img) = self.sys.bg_image {
-                    s.image_id = Some(img.clone());
+                {
+                    s.visible = self.sys.active;
+                    if let Some(img) = self.sys.bg_image {
+                        s.image_id = Some(img);
+                    }
                 }
             }
-            if let Some(sys_text) = self.sys.text_sprite
-                && let Some(s) = layers
+            if let Some(sys_text) = self.sys.text_sprite {
+                if let Some(s) = layers
                     .layer_mut(ui_layer)
                     .and_then(|l| l.sprite_mut(sys_text))
-            {
-                s.visible = self.sys.active && self.sys.text_image.is_some();
-                s.image_id = self.sys.text_image.clone();
+                {
+                    s.visible = self.sys.active && self.sys.text_image.is_some();
+                    s.image_id = self.sys.text_image;
+                }
             }
         }
     }
@@ -2032,15 +2097,15 @@ impl UiRuntime {
         };
         let normalized_font_name = crate::text_render::normalized_font_name(font_name);
         let request_changed = self.font_cache.requested_name() != normalized_font_name.as_str();
+        let font_was_loaded = self.font_cache.is_loaded();
         let _ = self
             .font_cache
             .load_for_project_named(project_dir, font_name);
-        if request_changed {
+        if request_changed || (!font_was_loaded && self.font_cache.is_loaded()) {
             // The original clears G_moji_manager when the effective font
             // changes.  This UI path is atlas-like, so invalidate its baked
             // images at the same boundary.
-            self.mwnd.msg.text_dirty = true;
-            self.mwnd.name.text_dirty = true;
+            self.invalidate_mwnd_text_images();
         }
         self.refresh_waku_images(images, project_dir);
         self.refresh_face_image(images, project_dir);
@@ -2067,80 +2132,82 @@ impl UiRuntime {
         {
             s.visible = mwnd_visible && self.mwnd.waku.bg_image.is_some();
             s.alpha = anim_alpha;
-            s.image_id = self.mwnd.waku.bg_image.clone();
+            s.image_id = self.mwnd.waku.bg_image;
         }
 
-        if let Some(sprite_id) = self.mwnd.waku.filter_sprite
-            && let Some(s) = layers
+        if let Some(sprite_id) = self.mwnd.waku.filter_sprite {
+            if let Some(s) = layers
                 .layer_mut(ui_layer)
                 .and_then(|l| l.sprite_mut(sprite_id))
-        {
-            let image_id = self.mwnd.waku.filter_image.clone().or(self
-                .mwnd
-                .waku
-                .solid_filter_image
-                .clone());
-            s.visible = mwnd_visible && image_id.is_some();
-            s.image_id = image_id;
-            const GET_FILTER_COLOR_R: i32 = 84;
-            const GET_FILTER_COLOR_G: i32 = 91;
-            const GET_FILTER_COLOR_B: i32 = 92;
-            const GET_FILTER_COLOR_A: i32 = 93;
-            let cfg = &syscom.config_int;
-            let (_, _, _, filter_a) = self.mwnd.waku.filter_color;
-            let has_filter_texture = self.mwnd.waku.filter_image.is_some();
-            s.alpha = anim_alpha;
-            s.tr = if self.mwnd.waku.filter_config_tr {
-                cfg.get(&GET_FILTER_COLOR_A)
-                    .copied()
-                    .unwrap_or(128)
-                    .clamp(0, 255) as u8
-            } else if has_filter_texture {
-                255
-            } else {
-                filter_a
-            };
-            s.color_rate = 0;
-            s.color_r = 255;
-            s.color_g = 255;
-            s.color_b = 255;
-            s.mask_mode = 0;
-            if self.mwnd.waku.filter_config_color {
-                s.color_add_r = cfg
-                    .get(&GET_FILTER_COLOR_R)
-                    .copied()
-                    .unwrap_or(0)
-                    .clamp(0, 255) as u8;
-                s.color_add_g = cfg
-                    .get(&GET_FILTER_COLOR_G)
-                    .copied()
-                    .unwrap_or(0)
-                    .clamp(0, 255) as u8;
-                s.color_add_b = cfg
-                    .get(&GET_FILTER_COLOR_B)
-                    .copied()
-                    .unwrap_or(0)
-                    .clamp(0, 255) as u8;
-            } else {
-                s.color_add_r = 0;
-                s.color_add_g = 0;
-                s.color_add_b = 0;
+            {
+                let image_id = self
+                    .mwnd
+                    .waku
+                    .filter_image
+                    .or(self.mwnd.waku.solid_filter_image);
+                s.visible = mwnd_visible && image_id.is_some();
+                s.image_id = image_id;
+                const GET_FILTER_COLOR_R: i32 = 84;
+                const GET_FILTER_COLOR_G: i32 = 91;
+                const GET_FILTER_COLOR_B: i32 = 92;
+                const GET_FILTER_COLOR_A: i32 = 93;
+                let cfg = &syscom.config_int;
+                let (_, _, _, filter_a) = self.mwnd.waku.filter_color;
+                let has_filter_texture = self.mwnd.waku.filter_image.is_some();
+                s.alpha = anim_alpha;
+                s.tr = if self.mwnd.waku.filter_config_tr {
+                    cfg.get(&GET_FILTER_COLOR_A)
+                        .copied()
+                        .unwrap_or(128)
+                        .clamp(0, 255) as u8
+                } else if has_filter_texture {
+                    255
+                } else {
+                    filter_a
+                };
+                s.color_rate = 0;
+                s.color_r = 255;
+                s.color_g = 255;
+                s.color_b = 255;
+                s.mask_mode = 0;
+                if self.mwnd.waku.filter_config_color {
+                    s.color_add_r = cfg
+                        .get(&GET_FILTER_COLOR_R)
+                        .copied()
+                        .unwrap_or(0)
+                        .clamp(0, 255) as u8;
+                    s.color_add_g = cfg
+                        .get(&GET_FILTER_COLOR_G)
+                        .copied()
+                        .unwrap_or(0)
+                        .clamp(0, 255) as u8;
+                    s.color_add_b = cfg
+                        .get(&GET_FILTER_COLOR_B)
+                        .copied()
+                        .unwrap_or(0)
+                        .clamp(0, 255) as u8;
+                } else {
+                    s.color_add_r = 0;
+                    s.color_add_g = 0;
+                    s.color_add_b = 0;
+                }
             }
         }
 
-        if let Some(sprite_id) = self.mwnd.face.sprite
-            && let Some(s) = layers
+        if let Some(sprite_id) = self.mwnd.face.sprite {
+            if let Some(s) = layers
                 .layer_mut(ui_layer)
                 .and_then(|l| l.sprite_mut(sprite_id))
-        {
-            // Projected Siglus MWND faces are rendered by the native face OBJECT list.
-            // The legacy fixed-size UI face sprite is only a fallback for non-projected
-            // message windows; drawing both duplicates the same composed G00 and squashes
-            // the full character image into the portrait rectangle.
-            s.visible =
-                !self.mwnd.projection_active && mwnd_visible && self.mwnd.face.image.is_some();
-            s.image_id = self.mwnd.face.image.clone();
-            s.alpha = anim_alpha;
+            {
+                // Projected Siglus MWND faces are rendered by the native face OBJECT list.
+                // The legacy fixed-size UI face sprite is only a fallback for non-projected
+                // message windows; drawing both duplicates the same composed G00 and squashes
+                // the full character image into the portrait rectangle.
+                s.visible =
+                    !self.mwnd.projection_active && mwnd_visible && self.mwnd.face.image.is_some();
+                s.image_id = self.mwnd.face.image;
+                s.alpha = anim_alpha;
+            }
         }
         let msg_has_glyph_sprites = self
             .mwnd
@@ -2149,24 +2216,19 @@ impl UiRuntime {
             .iter()
             .any(|runtime| runtime.source_index.is_some());
         for (sprite_id, image) in [
-            (
-                self.mwnd.msg.shadow_sprite,
-                self.mwnd.msg.shadow_image.clone(),
-            ),
-            (
-                self.mwnd.msg.fuchi_sprite,
-                self.mwnd.msg.fuchi_image.clone(),
-            ),
-            (self.mwnd.msg.text_sprite, self.mwnd.msg.text_image.clone()),
+            (self.mwnd.msg.shadow_sprite, self.mwnd.msg.shadow_image),
+            (self.mwnd.msg.fuchi_sprite, self.mwnd.msg.fuchi_image),
+            (self.mwnd.msg.text_sprite, self.mwnd.msg.text_image),
         ] {
-            if let Some(sprite_id) = sprite_id
-                && let Some(s) = layers
+            if let Some(sprite_id) = sprite_id {
+                if let Some(s) = layers
                     .layer_mut(ui_layer)
                     .and_then(|l| l.sprite_mut(sprite_id))
-            {
-                s.visible = mwnd_visible && !msg_has_glyph_sprites && image.is_some();
-                s.image_id = image;
-                s.alpha = anim_alpha;
+                {
+                    s.visible = mwnd_visible && !msg_has_glyph_sprites && image.is_some();
+                    s.image_id = image;
+                    s.alpha = anim_alpha;
+                }
             }
         }
 
@@ -2178,9 +2240,9 @@ impl UiRuntime {
                 .map(|glyph| glyph.appeared || glyph.reveal_index <= visible)
                 .unwrap_or(false);
             for (sprite_id, image) in [
-                (runtime.shadow_sprite, runtime.shadow_image.clone()),
-                (runtime.fuchi_sprite, runtime.fuchi_image.clone()),
-                (runtime.body_sprite, runtime.body_image.clone()),
+                (runtime.shadow_sprite, runtime.shadow_image),
+                (runtime.fuchi_sprite, runtime.fuchi_image),
+                (runtime.body_sprite, runtime.body_image),
             ] {
                 let Some(sprite_id) = sprite_id else {
                     continue;
@@ -2212,7 +2274,7 @@ impl UiRuntime {
                 .and_then(|l| l.sprite_mut(sprite_id))
             {
                 s.visible = mwnd_visible && glyph_visible && runtime.image.is_some();
-                s.image_id = runtime.image.clone();
+                s.image_id = runtime.image;
                 s.alpha = anim_alpha;
             }
         }
@@ -2226,15 +2288,15 @@ impl UiRuntime {
         for (sprite_id, image) in [
             (
                 self.mwnd.name.shadow_sprite,
-                self.mwnd.name.shadow_image.clone(),
+                self.mwnd.name.shadow_image,
             ),
             (
                 self.mwnd.name.fuchi_sprite,
-                self.mwnd.name.fuchi_image.clone(),
+                self.mwnd.name.fuchi_image,
             ),
             (
                 self.mwnd.name.text_sprite,
-                self.mwnd.name.text_image.clone(),
+                self.mwnd.name.text_image,
             ),
         ] {
             if let Some(sprite_id) = sprite_id
@@ -2250,9 +2312,9 @@ impl UiRuntime {
         for runtime in &self.mwnd.name.glyph_layers {
             let glyph_visible = runtime.source_index.is_some();
             for (sprite_id, image) in [
-                (runtime.shadow_sprite, runtime.shadow_image.clone()),
-                (runtime.fuchi_sprite, runtime.fuchi_image.clone()),
-                (runtime.body_sprite, runtime.body_image.clone()),
+                (runtime.shadow_sprite, runtime.shadow_image),
+                (runtime.fuchi_sprite, runtime.fuchi_image),
+                (runtime.body_sprite, runtime.body_image),
             ] {
                 let Some(sprite_id) = sprite_id else {
                     continue;
@@ -2281,16 +2343,15 @@ impl UiRuntime {
                 .and_then(|l| l.sprite_mut(sprite_id))
         {
             s.visible = name_waku_visible && self.mwnd.name.waku.bg_image.is_some();
-            s.image_id = self.mwnd.name.waku.bg_image.clone();
+            s.image_id = self.mwnd.name.waku.bg_image;
             s.alpha = anim_alpha;
         }
         if let Some(sprite_id) = self.mwnd.name.waku.filter_sprite {
-            let image_id = self.mwnd.name.waku.filter_image.clone().or(self
+            let image_id = self.mwnd.name.waku.filter_image.or(self
                 .mwnd
                 .name
                 .waku
-                .solid_filter_image
-                .clone());
+                .solid_filter_image);
             let has_filter_texture = self.mwnd.name.waku.filter_image.is_some();
             let (_, _, _, filter_a) = self.mwnd.name.waku.filter_color;
             let filter_config_tr = self.mwnd.name.waku.filter_config_tr;
@@ -2307,16 +2368,16 @@ impl UiRuntime {
                 const GET_FILTER_COLOR_A: i32 = 93;
                 let cfg = &syscom.config_int;
                 s.alpha = anim_alpha;
-                s.tr = if filter_config_tr {
+                let config_alpha = if filter_config_tr {
                     cfg.get(&GET_FILTER_COLOR_A)
                         .copied()
                         .unwrap_or(128)
-                        .clamp(0, 255) as u8
-                } else if has_filter_texture {
-                    255
+                        .clamp(0, 255) as u16
                 } else {
-                    filter_a
+                    255
                 };
+                let filter_alpha = if has_filter_texture { 255 } else { u16::from(filter_a) };
+                s.tr = (filter_alpha * config_alpha / 255) as u8;
                 s.color_rate = 0;
                 s.color_r = 255;
                 s.color_g = 255;
@@ -2345,19 +2406,56 @@ impl UiRuntime {
                 }
             }
         }
-        if let Some(sprite_id) = self.mwnd.key_icon.sprite
-            && let Some(s) = layers
+        for (sprite_id, image) in [
+            (self.mwnd.name.shadow_sprite, self.mwnd.name.shadow_image),
+            (self.mwnd.name.fuchi_sprite, self.mwnd.name.fuchi_image),
+            (self.mwnd.name.text_sprite, self.mwnd.name.text_image),
+        ] {
+            if let Some(sprite_id) = sprite_id {
+                if let Some(s) = layers
+                    .layer_mut(ui_layer)
+                    .and_then(|l| l.sprite_mut(sprite_id))
+                {
+                    s.visible = mwnd_visible && !name_has_glyph_sprites && image.is_some();
+                    s.image_id = image;
+                    s.alpha = anim_alpha;
+                }
+            }
+        }
+        for runtime in &self.mwnd.name.glyph_layers {
+            let glyph_visible = runtime.source_index.is_some();
+            for (sprite_id, image) in [
+                (runtime.shadow_sprite, runtime.shadow_image),
+                (runtime.fuchi_sprite, runtime.fuchi_image),
+                (runtime.body_sprite, runtime.body_image),
+            ] {
+                let Some(sprite_id) = sprite_id else {
+                    continue;
+                };
+                if let Some(sprite) = layers
+                    .layer_mut(ui_layer)
+                    .and_then(|layer| layer.sprite_mut(sprite_id))
+                {
+                    sprite.visible = mwnd_visible && glyph_visible && image.is_some();
+                    sprite.image_id = image;
+                    sprite.alpha = anim_alpha;
+                }
+            }
+        }
+        if let Some(sprite_id) = self.mwnd.key_icon.sprite {
+            if let Some(s) = layers
                 .layer_mut(ui_layer)
                 .and_then(|l| l.sprite_mut(sprite_id))
-        {
-            s.visible =
-                mwnd_visible && self.mwnd.key_icon.appear && self.mwnd.key_icon.image.is_some();
-            s.image_id = self.mwnd.key_icon.image.clone();
-            s.alpha = anim_alpha;
+            {
+                s.visible =
+                    mwnd_visible && self.mwnd.key_icon.appear && self.mwnd.key_icon.image.is_some();
+                s.image_id = self.mwnd.key_icon.image;
+                s.alpha = anim_alpha;
+            }
         }
     }
 
-    pub(super) fn message_local_point(
+    fn pointer_in_message(
         &self,
         mouse_x: i32,
         mouse_y: i32,
@@ -2387,6 +2485,22 @@ impl UiRuntime {
         Some((x - (mx + slide) as f32, y - my as f32))
     }
 
+    pub(crate) fn pointer_in_mwnd_message(
+        &self,
+        key: (u32, i64, usize),
+        mouse_x: i32,
+        mouse_y: i32,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> Option<(f32, f32)> {
+        let window = if Some(key) == self.primary_mwnd_key {
+            self
+        } else {
+            self.mwnd_instances.get(&key)?
+        };
+        window.pointer_in_message(mouse_x, mouse_y, screen_w, screen_h)
+    }
+
     fn message_button_hit_for_instance(
         &self,
         key: (u32, i64, usize),
@@ -2395,7 +2509,7 @@ impl UiRuntime {
         screen_w: u32,
         screen_h: u32,
     ) -> Option<MwndMessageButtonHit> {
-        let (x, y) = self.message_local_point(mouse_x, mouse_y, screen_w, screen_h)?;
+        let (x, y) = self.pointer_in_message(mouse_x, mouse_y, screen_w, screen_h)?;
         for glyph in self.mwnd.msg.glyphs.iter().rev() {
             let Some(button) = &glyph.message_button else {
                 continue;
@@ -2441,11 +2555,12 @@ impl UiRuntime {
         screen_h: u32,
     ) -> Option<MwndMessageButtonHit> {
         let mut candidates: Vec<((i64, i64), MwndMessageButtonHit)> = Vec::new();
-        if let Some(key) = self.primary_mwnd_key
-            && let Some(hit) =
+        if let Some(key) = self.primary_mwnd_key {
+            if let Some(hit) =
                 self.message_button_hit_for_instance(key, mouse_x, mouse_y, screen_w, screen_h)
-        {
-            candidates.push(((self.mwnd.sorter_order, self.mwnd.sorter_layer), hit));
+            {
+                candidates.push(((self.mwnd.sorter_order, self.mwnd.sorter_layer), hit));
+            }
         }
         for (key, child) in &self.mwnd_instances {
             if let Some(hit) =
@@ -2554,15 +2669,12 @@ impl UiRuntime {
                 return None;
             }
             let rep = match sentinel_order {
-                1_000_000 | 1_000_030 => waku_rep,
-                1_000_005 => filter_rep,
+                1_000_000 | 1_000_018 | 1_000_030 => waku_rep,
+                1_000_005 | 1_000_017 => filter_rep,
                 1_000_008 => face_rep,
                 1_000_010 | 1_000_020 => shadow_rep,
                 1_000_011 | 1_000_021 => fuchi_rep,
                 1_000_012 | 1_000_013 | 1_000_022 => moji_rep,
-                // The NAME_WAKU_NO backing filter draws before the main name
-                // frame, matching the textbox waku pair.
-                1_000_018 | 1_000_017 => waku_rep,
                 _ => return None,
             };
             Some((
@@ -2655,7 +2767,7 @@ impl UiRuntime {
         }
     }
 
-    pub fn set_message_bg(&mut self, img: ImageHandle) {
+    pub fn set_message_bg(&mut self, img: ImageId) {
         self.mwnd.projection_active = true;
         self.mwnd.waku.bg_image = Some(img);
     }
@@ -2695,27 +2807,76 @@ impl UiRuntime {
         self.begin_message_window_anim(false, anime_type, duration_ms.max(0) as u64, true);
     }
 
-    pub fn finish_mwnd_animation(&mut self) {
-        // C_elm_mwnd::end_open_anime/end_close_anime: snap the active
-        // transition to its target state instead of merely releasing the wait.
-        self.mwnd.anim.started_at = None;
-        self.mwnd.anim.duration_ms = 0;
-        self.mwnd.anim.progress = if self.mwnd.anim.target_visible {
-            1.0
+    pub(crate) fn restore_native_mwnd_animation(
+        &mut self,
+        key: (u32, i64, usize),
+        opening: bool,
+        anime_type: i64,
+        duration: i64,
+        elapsed: i64,
+    ) {
+        let ui = if self.primary_mwnd_key == Some(key) {
+            self
+        } else if let Some(ui) = self.mwnd_instances.get_mut(&key) {
+            ui.as_mut()
         } else {
-            0.0
+            return;
         };
-        self.mwnd.anim.from = self.mwnd.anim.progress;
-        self.mwnd.anim.to = self.mwnd.anim.progress;
-        self.mwnd.anim.visible = self.mwnd.anim.target_visible;
-        if !self.mwnd.anim.target_visible && self.mwnd.anim.clear_text_on_close_end {
-            self.mwnd.anim.clear_text_on_close_end = false;
-            self.clear_message();
-            self.clear_name();
+        ui.mwnd.anim.progress = if opening { 0.0 } else { 1.0 };
+        ui.begin_message_window_anim(opening, anime_type, duration.max(0) as u64, !opening);
+        if let Some(start) = ui.mwnd.anim.started_at {
+            ui.mwnd.anim.started_at =
+                start.checked_sub(Duration::from_millis(elapsed.max(0) as u64));
         }
+        ui.update_message_window_anim();
     }
 
-    pub fn set_message_filter(&mut self, img: Option<ImageHandle>) {
+    pub(crate) fn saved_mwnd_animation_work(
+        &self,
+        key: (u32, i64, usize),
+    ) -> Option<(bool, i64, i64, i64)> {
+        let ui = if self.primary_mwnd_key == Some(key) {
+            self
+        } else {
+            self.mwnd_instances.get(&key)?.as_ref()
+        };
+        let anim = &ui.mwnd.anim;
+        let elapsed = anim
+            .started_at
+            .map(|t| t.elapsed().as_millis().min(i32::MAX as u128) as i64);
+        Some((
+            anim.target_visible,
+            if elapsed.is_some() {
+                anim.anim_type
+            } else {
+                -1
+            },
+            anim.duration_ms.min(i32::MAX as u64) as i64,
+            elapsed.unwrap_or(0),
+        ))
+    }
+
+    pub(crate) fn poll_native_mwnd_animation(
+        &mut self,
+        key: (u32, i64, usize),
+        opening: bool,
+        finish: bool,
+    ) -> bool {
+        let ui = if self.primary_mwnd_key == Some(key) {
+            self
+        } else if let Some(ui) = self.mwnd_instances.get_mut(&key) {
+            ui.as_mut()
+        } else {
+            return false;
+        };
+        if finish {
+            ui.begin_message_window_anim(opening, 0, 0, !opening);
+        }
+        ui.update_message_window_anim();
+        ui.mwnd.anim.started_at.is_some() && ui.mwnd.anim.target_visible == opening
+    }
+
+    pub fn set_message_filter(&mut self, img: Option<ImageId>) {
         self.mwnd.waku.filter_image = img;
     }
 
@@ -2780,8 +2941,11 @@ impl UiRuntime {
             .as_deref()
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if self.mwnd.name.waku.bg_file != name_bg_file {
+        if self.mwnd.name.waku.bg_file != name_bg_file
+            || self.mwnd.name.tiled_waku_size != proj.name_bg_tile_size
+        {
             self.mwnd.name.waku.bg_file = name_bg_file;
+            self.mwnd.name.tiled_waku_size = proj.name_bg_tile_size;
             self.mwnd.name.waku.bg_image = None;
             self.mwnd.name.waku.bg_size = None;
             self.mwnd.name.text_dirty = true;
@@ -2859,15 +3023,19 @@ impl UiRuntime {
             proj.name_window_align,
             proj.name_window_pos,
             proj.name_window_size,
-            proj.name_window_rect,
             proj.name_message_pos,
             proj.name_message_pos_rep,
             proj.name_message_margin,
         );
-        self.set_name(proj.name_text.clone());
-        if self.mwnd.name.glyphs != proj.name_glyphs {
-            self.mwnd.name.glyphs = proj.name_glyphs.clone();
-            self.mwnd.name.text_dirty = true;
+        if proj.name_text.is_empty() {
+            // Saves from older players can retain the previous glyphs on a narration page.
+            self.clear_name();
+        } else {
+            self.set_name(proj.name_text.clone());
+            if self.mwnd.name.glyphs != proj.name_glyphs {
+                self.mwnd.name.glyphs.clone_from(&proj.name_glyphs);
+                self.mwnd.name.text_dirty = true;
+            }
         }
         if self.mwnd.msg.glyphs != proj.glyphs {
             self.mwnd.msg.glyphs = proj.glyphs.clone();
@@ -2880,7 +3048,7 @@ impl UiRuntime {
                 self.begin_mwnd_close(proj.close_anime_type, proj.close_anime_time);
             }
         }
-        if proj.msg_text.is_empty() {
+        if proj.msg_text.is_empty() && proj.glyphs.is_empty() {
             if !(self.mwnd.msg.waiting
                 && self.mwnd.msg.clear_on_wait_end != MessageWaitClearAction::None)
             {
@@ -2914,7 +3082,6 @@ impl UiRuntime {
         name_window_align: i64,
         name_window_pos: (i64, i64),
         name_window_size: (i64, i64),
-        name_window_rect: (i64, i64, i64, i64),
         name_message_pos: (i64, i64),
         name_message_pos_rep: (i64, i64),
         name_message_margin: (i64, i64, i64, i64),
@@ -2922,25 +3089,36 @@ impl UiRuntime {
         let next_pos = window_pos.map(|(x, y)| (x as i32, y as i32));
         let next_size = window_size.map(|(w, h)| (w.max(1) as u32, h.max(1) as u32));
         let next_message_pos = message_pos.map(|(x, y)| (x as i32, y as i32));
-        let next_slide_time_ms = slide_time.max(0) as u64;
-        let msg_layout_changed = self.mwnd.window.size != next_size
+        let next_slide_time = slide_time.max(0) as u64;
+        let msg_layout_changed = self.mwnd.window.pos != next_pos
+            || self.mwnd.window.size != next_size
             || self.mwnd.window.message_pos != next_message_pos
             || self.mwnd.window.message_margin != message_margin
             || self.mwnd.window.moji_cnt != window_moji_cnt
             || self.mwnd.window.moji_size != moji_size
             || self.mwnd.window.moji_space != moji_space
             || self.mwnd.window.extend_type != mwnd_extend_type
-            || self.mwnd.window.vertical_writing != vertical_writing;
-        let name_layout_changed = msg_layout_changed
+            || self.mwnd.window.vertical_writing != vertical_writing
+            || self.mwnd.window.moji_color != moji_color
+            || self.mwnd.window.shadow_color != shadow_color
+            || self.mwnd.window.fuchi_color != fuchi_color
+            || self.mwnd.face.rep_pos != rep_pos
+            || self.mwnd.msg.slide_enabled != slide_enabled
+            || self.mwnd.msg.slide_time_ms != next_slide_time;
+        let name_layout_changed = self.mwnd.window.pos != next_pos
+            || self.mwnd.window.size != next_size
+            || self.mwnd.window.moji_size != moji_size
+            || self.mwnd.window.moji_space != moji_space
+            || self.mwnd.window.moji_color != moji_color
+            || self.mwnd.window.shadow_color != shadow_color
+            || self.mwnd.window.fuchi_color != fuchi_color
             || self.mwnd.window.name_extend_type != name_extend_type
             || self.mwnd.window.name_window_align != name_window_align
             || self.mwnd.window.name_window_pos != name_window_pos
             || self.mwnd.window.name_window_size != name_window_size
-            || self.mwnd.window.name_window_rect != name_window_rect
             || self.mwnd.window.name_message_pos != name_message_pos
             || self.mwnd.window.name_message_pos_rep != name_message_pos_rep
             || self.mwnd.window.name_message_margin != name_message_margin;
-
         self.mwnd.window.pos = next_pos;
         self.mwnd.window.size = next_size;
         self.mwnd.window.message_pos = next_message_pos;
@@ -2957,21 +3135,24 @@ impl UiRuntime {
         self.mwnd.window.name_window_align = name_window_align;
         self.mwnd.window.name_window_pos = name_window_pos;
         self.mwnd.window.name_window_size = name_window_size;
-        self.mwnd.window.name_window_rect = name_window_rect;
         self.mwnd.window.name_message_pos = name_message_pos;
         self.mwnd.window.name_message_pos_rep = name_message_pos_rep;
         self.mwnd.window.name_message_margin = name_message_margin;
         self.mwnd.face.rep_pos = rep_pos;
         self.mwnd.msg.slide_enabled = slide_enabled;
-        self.mwnd.msg.slide_time_ms = next_slide_time_ms;
+        self.mwnd.msg.slide_time_ms = next_slide_time;
         let new_face = face_file.filter(|s| !s.is_empty()).map(str::to_string);
         if self.mwnd.face.file != new_face || self.mwnd.face.no != face_no {
             self.mwnd.face.file = new_face;
             self.mwnd.face.no = face_no;
             self.mwnd.face.image = None;
         }
-        self.mwnd.msg.text_dirty |= msg_layout_changed;
-        self.mwnd.name.text_dirty |= name_layout_changed;
+        if msg_layout_changed {
+            self.mwnd.msg.text_dirty = true;
+        }
+        if name_layout_changed {
+            self.mwnd.name.text_dirty = true;
+        }
     }
 
     pub fn clear_mwnd_window_state(&mut self) {
@@ -3024,7 +3205,20 @@ impl UiRuntime {
         self.mwnd.name.text_dirty = true;
     }
 
+    pub fn mwnd_text_head(&self) -> String {
+        self.mwnd.msg.text.clone().unwrap_or_default()
+    }
+
     pub fn set_message(&mut self, msg: String) {
+        if std::env::var_os("SG_MSG_TRACE").is_some() {
+            eprintln!(
+                "[MSG_TRACE] set len={} visible={} base={} text={:?}",
+                msg.chars().count(),
+                self.mwnd.msg.visible_chars,
+                self.mwnd.msg.reveal_base,
+                msg.chars().take(24).collect::<String>()
+            );
+        }
         let new_text = if msg.is_empty() { None } else { Some(msg) };
         if self.mwnd.msg.text == new_text {
             return;
@@ -3033,9 +3227,10 @@ impl UiRuntime {
         self.mwnd.msg.text_dirty = true;
         self.mwnd.msg.visible_chars = 0;
         self.mwnd.msg.reveal_base = 0;
-        // Start the reveal clock for this initial text chunk. Subsequent PRINT
-        // chunks update the clock again via append_message(), matching
-        // C_elm_mwnd::set_last_moji_disp_time().
+        // Single reveal clock for the whole line: script text often arrives in
+        // several chunks (set + append). Resetting the clock per chunk made the
+        // streamed prefix appear instantly and only the tail type. The original
+        // reveals the whole line uniformly at moji speed.
         self.mwnd.msg.reveal_start = Some(Instant::now());
         if self.mwnd.msg.slide_enabled {
             self.mwnd.msg.slide_started_at = Some(Instant::now());
@@ -3046,16 +3241,25 @@ impl UiRuntime {
         if msg.is_empty() {
             return;
         }
+        if std::env::var_os("SG_MSG_TRACE").is_some() {
+            eprintln!(
+                "[MSG_TRACE] append len={} visible={} base={} text={:?}",
+                msg.chars().count(),
+                self.mwnd.msg.visible_chars,
+                self.mwnd.msg.reveal_base,
+                msg.chars().take(24).collect::<String>()
+            );
+        }
         match self.mwnd.msg.text.as_mut() {
             Some(s) => s.push_str(msg),
             None => self.mwnd.msg.text = Some(msg.to_string()),
         }
+        if self.mwnd.msg.reveal_start.is_none() {
+            self.mwnd.msg.reveal_start = Some(Instant::now());
+        }
         self.mwnd.msg.text_dirty = true;
-        // C++ tnm_msg_proc_print() calls set_last_moji_disp_time() after every
-        // added text chunk. Already-visible glyphs stay visible, while the next
-        // undisplayed glyph starts a fresh character-delay interval from now.
-        self.mwnd.msg.reveal_base = self.mwnd.msg.visible_chars;
-        self.mwnd.msg.reveal_start = Some(Instant::now());
+        // keep reveal_base/reveal_start: chars appended mid-line are revealed
+        // by the same line clock at the configured moji speed
         if self.mwnd.msg.slide_enabled {
             self.mwnd.msg.slide_started_at = Some(Instant::now());
         }
@@ -3108,7 +3312,7 @@ impl UiRuntime {
     pub fn begin_message_reveal_wait(&mut self) {
         self.mwnd.msg.waiting = true;
         self.mwnd.msg.wait_started_at = Some(Instant::now());
-        self.mwnd.msg.wait_for_voice = false;
+        self.mwnd.msg.voice_auto_wait = false;
         self.mwnd.msg.voice_ended_at = None;
         self.mwnd.msg.wait_message_len = self.message_reveal_len();
         self.mwnd.msg.clear_on_wait_end = MessageWaitClearAction::None;
@@ -3129,10 +3333,17 @@ impl UiRuntime {
         self.begin_wait_message_with_icon_mode(1);
     }
 
+    /// Restore the UI-side message wait after an overlay projection temporarily
+    /// cleared the message window. The VM key wait remains active throughout,
+    /// so preserving the current page/key icon mode is sufficient here.
+    pub fn restore_wait_message(&mut self) {
+        self.begin_wait_message_with_icon_mode(self.mwnd.key_icon.mode);
+    }
+
     fn begin_wait_message_with_icon_mode(&mut self, icon_mode: i64) {
         self.mwnd.msg.waiting = true;
         self.mwnd.msg.wait_started_at = Some(Instant::now());
-        self.mwnd.msg.wait_for_voice = false;
+        self.mwnd.msg.voice_auto_wait = false;
         self.mwnd.msg.voice_ended_at = None;
         self.mwnd.msg.wait_message_len = self.message_reveal_len();
         self.mwnd.key_icon.appear = true;
@@ -3229,21 +3440,6 @@ impl UiRuntime {
         }
     }
 
-    /// Geometry of the drawn system overlay text: `(line_count, line_pitch, top_y)`.
-    ///
-    /// `None` when the overlay is not showing or has not been laid out yet; callers
-    /// then have to fall back to their own estimate.
-    pub fn sys_overlay_metrics(&self) -> Option<(usize, f32, f32)> {
-        if !self.sys.active || self.sys.line_count == 0 || self.sys.line_pitch <= 0.0 {
-            return None;
-        }
-        Some((
-            self.sys.line_count,
-            self.sys.line_pitch,
-            SYS_OVERLAY_TEXT_Y as f32,
-        ))
-    }
-
     pub fn message_text(&self) -> Option<&str> {
         self.mwnd.msg.text.as_deref()
     }
@@ -3254,7 +3450,7 @@ impl UiRuntime {
 
     pub(super) fn update_voice_wait(&mut self, playing: bool) {
         let msg = &mut self.mwnd.msg;
-        if msg.waiting && msg.wait_for_voice {
+        if msg.waiting && msg.voice_auto_wait {
             if playing {
                 msg.voice_ended_at = None;
             } else {
@@ -3268,36 +3464,30 @@ impl UiRuntime {
         script: &ScriptRuntimeState,
         syscom: &SyscomRuntimeState,
     ) -> bool {
-        if !self.mwnd.msg.waiting {
+        // MESSAGE_NOWAIT controls glyph reveal only. Even instant text must
+        // pass through MESSAGE_KEY_WAIT unless auto mode or skip is active.
+        if !self.mwnd.msg.waiting || !self.message_fully_revealed() {
             return false;
         }
-        if script.msg_nowait {
-            return true;
-        }
         let auto_mode = script.auto_mode_flag || syscom.auto_mode.onoff;
-        if self.mwnd.msg.wait_for_voice {
-            let Some(end) = self.mwnd.msg.voice_ended_at else {
-                return false;
-            };
-            let elapsed = end.elapsed().as_millis();
-            let minimum = syscom.auto_mode_min_wait();
-            return (syscom.original_config.koe_mode == 2 && elapsed > 500)
-                || (auto_mode && elapsed > minimum.max(0) as u128);
-        }
         if !auto_mode {
             return false;
         }
-        let Some(start) = self.mwnd.msg.wait_started_at else {
+        let start = if self.mwnd.msg.voice_auto_wait {
+            self.mwnd.msg.voice_ended_at
+        } else {
+            self.mwnd.msg.wait_started_at
+        };
+        let Some(start) = start else {
             return false;
         };
-        let (moji_wait, min_wait) = auto_mode_timing(script, syscom);
-        let count = if script.auto_mode_moji_cnt > 0 {
-            script.auto_mode_moji_cnt
-        } else {
-            self.mwnd.msg.wait_message_len as i64
-        };
-        let total = moji_wait.saturating_mul(count).saturating_add(min_wait);
-        start.elapsed().as_millis() > total as u128
+        let delay = auto_mode_delay_ms(
+            script,
+            syscom,
+            self.mwnd.msg.wait_message_len,
+            self.mwnd.msg.voice_auto_wait,
+        );
+        start.elapsed().as_millis() > u128::from(delay)
     }
 
     fn update_message_reveal(&mut self, script: &ScriptRuntimeState, syscom: &SyscomRuntimeState) {
@@ -3382,114 +3572,41 @@ impl UiRuntime {
         images: &mut crate::image_manager::ImageManager,
         project_dir: &Path,
     ) {
-        if let Some(ref id) = self.mwnd.waku.bg_image
-            && self.mwnd.waku.bg_size.is_none()
-            && let Some(img) = images.get(id)
+        let name = &mut self.mwnd.name;
+        if name.waku.bg_image.is_none()
+            && let Some(size) = name.tiled_waku_size
+            && let Some(file) = name.waku.bg_file.as_deref()
+            && let Ok(id) = images.load_tiled_waku(file, size, name.tiled_waku_image)
         {
-            self.mwnd.waku.bg_size = Some((img.width, img.height));
+            name.tiled_waku_image = Some(id);
+            name.waku.bg_image = Some(id);
         }
-        if self.mwnd.waku.bg_image.is_none()
-            && let Some(raw) = self.mwnd.waku.bg_file.as_deref()
-            && !raw.is_empty()
-        {
-            let path = project_dir.join(raw);
-            if let Ok(id) = images.load_file(Path::new(raw), 0) {
-                self.mwnd.waku.bg_image = Some(id);
-            } else if let Ok(id) = images.load_file(&path, 0) {
-                self.mwnd.waku.bg_image = Some(id);
-            } else if let Ok(id) = images.load_g00(raw, 0) {
-                self.mwnd.waku.bg_image = Some(id);
-            } else if let Ok(id) = images.load_bg(raw) {
-                self.mwnd.waku.bg_image = Some(id);
+        let load = |images: &mut crate::image_manager::ImageManager, raw: &String| {
+            images.load_file(Path::new(raw), 0)
+                .or_else(|_| images.load_file(&project_dir.join(raw), 0))
+                .or_else(|_| images.load_g00(raw, 0))
+                .or_else(|_| images.load_bg(raw))
+                .ok()
+        };
+        for waku in [&mut self.mwnd.waku, &mut self.mwnd.name.waku] {
+            for (file, image, size, center) in [
+                (&waku.bg_file, &mut waku.bg_image, &mut waku.bg_size, &mut waku.bg_center),
+                (&waku.filter_file, &mut waku.filter_image, &mut waku.filter_size, &mut waku.filter_center),
+            ] {
+                if image.is_none() {
+                    *image = file.as_ref().filter(|raw| !raw.is_empty()).and_then(|raw| load(images, raw));
+                }
+                if let Some(img) = image.and_then(|id| images.get(id)) {
+                    *size = Some((img.width, img.height));
+                    *center = (img.center_x, img.center_y);
+                } else {
+                    *center = (0, 0);
+                }
             }
-            if let Some(ref id) = self.mwnd.waku.bg_image
-                && let Some(img) = images.get(id)
-            {
-                self.mwnd.waku.bg_size = Some((img.width, img.height));
+            if waku.filter_image.is_none() && waku.solid_filter_image.is_none() {
+                let (r, g, b, _) = waku.filter_color;
+                waku.solid_filter_image = Some(images.solid_rgba((r, g, b, 255)));
             }
-        }
-
-        if self.mwnd.waku.filter_image.is_none()
-            && let Some(raw) = self.mwnd.waku.filter_file.as_deref()
-            && !raw.is_empty()
-        {
-            let path = project_dir.join(raw);
-            if let Ok(id) = images.load_file(Path::new(raw), 0) {
-                self.mwnd.waku.filter_image = Some(id);
-            } else if let Ok(id) = images.load_file(&path, 0) {
-                self.mwnd.waku.filter_image = Some(id);
-            } else if let Ok(id) = images.load_g00(raw, 0) {
-                self.mwnd.waku.filter_image = Some(id);
-            } else if let Ok(id) = images.load_bg(raw) {
-                self.mwnd.waku.filter_image = Some(id);
-            }
-            if let Some(ref id) = self.mwnd.waku.filter_image
-                && let Some(img) = images.get(id)
-            {
-                self.mwnd.waku.filter_size = Some((img.width, img.height));
-            }
-        }
-        if self.mwnd.waku.filter_image.is_none() && self.mwnd.waku.solid_filter_image.is_none() {
-            let (r, g, b, _a) = self.mwnd.waku.filter_color;
-            self.mwnd.waku.solid_filter_image = Some(images.solid_rgba((r, g, b, 255)));
-        }
-        self.mwnd.waku.bg_center = self
-            .mwnd
-            .waku
-            .bg_image
-            .as_ref()
-            .and_then(|id| images.get(id))
-            .map(|img| (img.center_x, img.center_y))
-            .unwrap_or_default();
-        self.mwnd.waku.filter_center = self
-            .mwnd
-            .waku
-            .filter_image
-            .as_ref()
-            .and_then(|id| images.get(id))
-            .map(|img| (img.center_x, img.center_y))
-            .unwrap_or_default();
-
-        if self.mwnd.name.waku.bg_image.is_none()
-            && let Some(raw) = self.mwnd.name.waku.bg_file.as_deref()
-            && !raw.is_empty()
-        {
-            let path = project_dir.join(raw);
-            if let Ok(id) = images.load_file(Path::new(raw), 0) {
-                self.mwnd.name.waku.bg_image = Some(id);
-            } else if let Ok(id) = images.load_file(&path, 0) {
-                self.mwnd.name.waku.bg_image = Some(id);
-            } else if let Ok(id) = images.load_g00(raw, 0) {
-                self.mwnd.name.waku.bg_image = Some(id);
-            } else if let Ok(id) = images.load_bg(raw) {
-                self.mwnd.name.waku.bg_image = Some(id);
-            }
-        }
-        if self.mwnd.name.waku.filter_image.is_none()
-            && let Some(raw) = self.mwnd.name.waku.filter_file.as_deref()
-            && !raw.is_empty()
-        {
-            let path = project_dir.join(raw);
-            if let Ok(id) = images.load_file(Path::new(raw), 0) {
-                self.mwnd.name.waku.filter_image = Some(id);
-            } else if let Ok(id) = images.load_file(&path, 0) {
-                self.mwnd.name.waku.filter_image = Some(id);
-            } else if let Ok(id) = images.load_g00(raw, 0) {
-                self.mwnd.name.waku.filter_image = Some(id);
-            } else if let Ok(id) = images.load_bg(raw) {
-                self.mwnd.name.waku.filter_image = Some(id);
-            }
-            if let Some(ref id) = self.mwnd.name.waku.filter_image
-                && let Some(img) = images.get(id)
-            {
-                self.mwnd.name.waku.filter_size = Some((img.width, img.height));
-            }
-        }
-        if self.mwnd.name.waku.filter_image.is_none()
-            && self.mwnd.name.waku.solid_filter_image.is_none()
-        {
-            let (r, g, b, _a) = self.mwnd.name.waku.filter_color;
-            self.mwnd.name.waku.solid_filter_image = Some(images.solid_rgba((r, g, b, 255)));
         }
         let name_bg_size = self
             .mwnd
@@ -3497,29 +3614,11 @@ impl UiRuntime {
             .waku
             .bg_image
             .as_ref()
-            .and_then(|id| images.original_size(id));
+            .and_then(|id| images.original_size(*id));
         if self.mwnd.name.waku.bg_size != name_bg_size {
             self.mwnd.name.waku.bg_size = name_bg_size;
             self.mwnd.name.text_dirty = true;
         }
-        self.mwnd.name.waku.bg_center = self
-            .mwnd
-            .name
-            .waku
-            .bg_image
-            .as_ref()
-            .and_then(|id| images.get(id))
-            .map(|img| (img.center_x, img.center_y))
-            .unwrap_or_default();
-        self.mwnd.name.waku.filter_center = self
-            .mwnd
-            .name
-            .waku
-            .filter_image
-            .as_ref()
-            .and_then(|id| images.get(id))
-            .map(|img| (img.center_x, img.center_y))
-            .unwrap_or_default();
     }
 
     fn refresh_face_image(
@@ -3555,10 +3654,10 @@ impl UiRuntime {
             return;
         }
         let path = project_dir.join(raw);
-        if let Some(path) = crate::resource::resolve_game_file(&path).ok().flatten()
-            && let Ok(id) = images.load_file(&path, 0)
-        {
-            self.mwnd.face.image = Some(id);
+        if let Some(path) = crate::resource::resolve_game_file(&path).ok().flatten() {
+            if let Ok(id) = images.load_file(&path, 0) {
+                self.mwnd.face.image = Some(id);
+            }
         }
     }
 
@@ -3614,20 +3713,19 @@ impl UiRuntime {
             loaded = Some(id);
         } else {
             let path = project_dir.join(&raw);
-            if let Some(path) = crate::resource::resolve_game_file(&path).ok().flatten()
-                && let Ok(id) = images.load_file(&path, pat.max(0) as usize)
-            {
-                loaded = Some(id);
+            if let Some(path) = crate::resource::resolve_game_file(&path).ok().flatten() {
+                if let Ok(id) = images.load_file(&path, pat.max(0) as usize) {
+                    loaded = Some(id);
+                }
             }
         }
 
-        self.mwnd.key_icon.image = loaded.clone();
+        self.mwnd.key_icon.image = loaded;
         self.mwnd.key_icon.file = Some(raw);
         self.mwnd.key_icon.cached_mode = self.mwnd.key_icon.mode;
         self.mwnd.key_icon.cached_pat = pat;
-        self.mwnd.key_icon.size = loaded
-            .as_ref()
-            .and_then(|id| images.get(id).map(|img| (img.width, img.height)));
+        self.mwnd.key_icon.size =
+            loaded.and_then(|id| images.get(id).map(|img| (img.width, img.height)));
     }
 
     fn refresh_emoji_images(
@@ -3675,6 +3773,20 @@ impl UiRuntime {
         }
     }
 
+    fn invalidate_mwnd_text_images(&mut self) {
+        self.mwnd.msg.text_dirty = true;
+        self.mwnd.name.text_dirty = true;
+        for runtime in self
+            .mwnd
+            .msg
+            .glyph_layers
+            .iter_mut()
+            .chain(self.mwnd.name.glyph_layers.iter_mut())
+        {
+            runtime.rasterized_glyph = None;
+        }
+    }
+
     fn refresh_projected_glyph_layers(
         font_cache: &crate::text_render::FontCache,
         images: &mut crate::image_manager::ImageManager,
@@ -3696,6 +3808,7 @@ impl UiRuntime {
                 runtime.shadow_offset = (0, 0);
                 runtime.fuchi_offset = (0, 0);
                 runtime.body_offset = (0, 0);
+                runtime.rasterized_glyph = None;
                 continue;
             };
 
@@ -3717,10 +3830,14 @@ impl UiRuntime {
                 },
             };
 
+            if runtime.rasterized_glyph == Some(positioned) {
+                continue;
+            }
+
             if glyph.shadow {
                 if let Some(render) = font_cache.render_single_glyph_layer_into(
                     images,
-                    runtime.shadow_image.clone(),
+                    runtime.shadow_image,
                     positioned,
                     TextSpriteLayer::Shadow,
                 ) {
@@ -3738,7 +3855,7 @@ impl UiRuntime {
             if glyph.fuchi {
                 if let Some(render) = font_cache.render_single_glyph_layer_into(
                     images,
-                    runtime.fuchi_image.clone(),
+                    runtime.fuchi_image,
                     positioned,
                     TextSpriteLayer::Fuchi,
                 ) {
@@ -3755,7 +3872,7 @@ impl UiRuntime {
 
             if let Some(render) = font_cache.render_single_glyph_layer_into(
                 images,
-                runtime.body_image.clone(),
+                runtime.body_image,
                 positioned,
                 TextSpriteLayer::Body,
             ) {
@@ -3765,6 +3882,7 @@ impl UiRuntime {
                 runtime.body_image = None;
                 runtime.body_offset = (0, 0);
             }
+            runtime.rasterized_glyph = Some(positioned);
         }
     }
 
@@ -3784,7 +3902,7 @@ impl UiRuntime {
                 self.mwnd.msg.shadow_image = if msg_style.shadow {
                     self.font_cache.render_mwnd_text_layer_styled_into(
                         images,
-                        self.mwnd.msg.shadow_image.clone(),
+                        self.mwnd.msg.shadow_image,
                         &visible_text,
                         font_size,
                         mw,
@@ -3800,7 +3918,7 @@ impl UiRuntime {
                 self.mwnd.msg.fuchi_image = if msg_style.fuchi {
                     self.font_cache.render_mwnd_text_layer_styled_into(
                         images,
-                        self.mwnd.msg.fuchi_image.clone(),
+                        self.mwnd.msg.fuchi_image,
                         &visible_text,
                         font_size,
                         mw,
@@ -3815,7 +3933,7 @@ impl UiRuntime {
                 };
                 self.mwnd.msg.text_image = self.font_cache.render_mwnd_text_layer_styled_into(
                     images,
-                    self.mwnd.msg.text_image.clone(),
+                    self.mwnd.msg.text_image,
                     &visible_text,
                     font_size,
                     mw,
@@ -3857,7 +3975,7 @@ impl UiRuntime {
                 self.mwnd.name.shadow_image = if name_style.shadow {
                     self.font_cache.render_mwnd_text_layer_styled_into(
                         images,
-                        self.mwnd.name.shadow_image.clone(),
+                        self.mwnd.name.shadow_image,
                         name_text,
                         font_size,
                         mw,
@@ -3873,7 +3991,7 @@ impl UiRuntime {
                 self.mwnd.name.fuchi_image = if name_style.fuchi {
                     self.font_cache.render_mwnd_text_layer_styled_into(
                         images,
-                        self.mwnd.name.fuchi_image.clone(),
+                        self.mwnd.name.fuchi_image,
                         name_text,
                         font_size,
                         mw,
@@ -3888,7 +4006,7 @@ impl UiRuntime {
                 };
                 self.mwnd.name.text_image = self.font_cache.render_mwnd_text_layer_styled_into(
                     images,
-                    self.mwnd.name.text_image.clone(),
+                    self.mwnd.name.text_image,
                     name_text,
                     font_size,
                     mw,
@@ -3932,8 +4050,8 @@ impl UiRuntime {
             self.editbox.focused_bg_image = Some(images.solid_rgba((0, 120, 215, 255)));
         }
 
-        let normal_bg_image = &self.editbox.bg_image;
-        let focused_bg_image = &self.editbox.focused_bg_image;
+        let normal_bg_image = self.editbox.bg_image;
+        let focused_bg_image = self.editbox.focused_bg_image;
         let mut active_keys: Vec<(u32, usize)> = Vec::new();
         for (form_id, list) in editbox_lists.iter() {
             for (idx, eb) in list.boxes.iter().enumerate() {
@@ -3982,7 +4100,7 @@ impl UiRuntime {
                 {
                     entry.text_image = self.font_cache.render_editbox_into(
                         images,
-                        entry.text_image.clone(),
+                        entry.text_image,
                         &eb.text,
                         eb.cursor_pos,
                         rendered_selection,
@@ -4015,9 +4133,9 @@ impl UiRuntime {
                 {
                     s.visible = true;
                     s.image_id = if focused {
-                        focused_bg_image.clone()
+                        focused_bg_image
                     } else {
-                        normal_bg_image.clone()
+                        normal_bg_image
                     };
                     s.fit = SpriteFit::PixelRect;
                     s.size_mode = SpriteSizeMode::Explicit {
@@ -4034,7 +4152,7 @@ impl UiRuntime {
                     .and_then(|l| l.sprite_mut(text_sprite))
                 {
                     s.visible = entry.text_image.is_some();
-                    s.image_id = entry.text_image.clone();
+                    s.image_id = entry.text_image;
                     s.fit = SpriteFit::PixelRect;
                     if entry.text_image.is_some() {
                         s.size_mode = SpriteSizeMode::Intrinsic;
@@ -4059,19 +4177,21 @@ impl UiRuntime {
             entry.last_focused = false;
             entry.last_caret_visible = false;
             entry.caret_blink_started_at = None;
-            if let Some(sprite_id) = entry.bg_sprite
-                && let Some(s) = layers
+            if let Some(sprite_id) = entry.bg_sprite {
+                if let Some(s) = layers
                     .layer_mut(ui_layer)
                     .and_then(|l| l.sprite_mut(sprite_id))
-            {
-                s.visible = false;
+                {
+                    s.visible = false;
+                }
             }
-            if let Some(sprite_id) = entry.text_sprite
-                && let Some(s) = layers
+            if let Some(sprite_id) = entry.text_sprite {
+                if let Some(s) = layers
                     .layer_mut(ui_layer)
                     .and_then(|l| l.sprite_mut(sprite_id))
-            {
-                s.visible = false;
+                {
+                    s.visible = false;
+                }
             }
         }
     }
@@ -4215,12 +4335,13 @@ impl UiRuntime {
             return;
         };
         let mut hide = |slot: Option<SpriteId>| {
-            if let Some(sprite_id) = slot
-                && let Some(s) = layers
+            if let Some(sprite_id) = slot {
+                if let Some(s) = layers
                     .layer_mut(ui_layer)
                     .and_then(|l| l.sprite_mut(sprite_id))
-            {
-                s.visible = false;
+                {
+                    s.visible = false;
+                }
             }
         };
         hide(self.msg_back.waku_sprite);
@@ -4252,10 +4373,10 @@ impl UiRuntime {
         ui_layer: LayerId,
         button: &mut MsgBackButtonRuntime,
     ) -> SpriteId {
-        if let Some(id) = button.sprite
-            && layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some()
-        {
-            return id;
+        if let Some(id) = button.sprite {
+            if layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some() {
+                return id;
+            }
         }
         let sprite_id = layers
             .layer_mut(ui_layer)
@@ -4270,7 +4391,7 @@ impl UiRuntime {
         project_dir: &Path,
         file: Option<&String>,
         pattern: u32,
-    ) -> Option<ImageHandle> {
+    ) -> Option<ImageId> {
         let raw = file.map(|s| s.trim()).filter(|s| !s.is_empty())?;
         if let Ok(id) = images.load_g00(raw, pattern) {
             return Some(id);
@@ -4279,10 +4400,10 @@ impl UiRuntime {
             return Some(id);
         }
         let path = project_dir.join(raw);
-        if let Some(path) = crate::resource::resolve_game_file(&path).ok().flatten()
-            && let Ok(id) = images.load_file(&path, pattern as usize)
-        {
-            return Some(id);
+        if let Some(path) = crate::resource::resolve_game_file(&path).ok().flatten() {
+            if let Ok(id) = images.load_file(&path, pattern as usize) {
+                return Some(id);
+            }
         }
         None
     }
@@ -4300,11 +4421,9 @@ impl UiRuntime {
         button.image = Self::load_msg_back_image(images, project_dir, file, pattern);
         button.size = button
             .image
-            .as_ref()
             .and_then(|id| images.get(id).map(|img| (img.width, img.height)));
         button.center = button
             .image
-            .as_ref()
             .and_then(|id| images.get(id).map(|img| (img.center_x, img.center_y)));
         button.cached_file = file.cloned();
         button.cached_pattern = pattern;
@@ -4313,9 +4432,9 @@ impl UiRuntime {
     fn apply_msg_back_pct_anchor(
         sprite: &mut Sprite,
         images: &crate::image_manager::ImageManager,
-        image: Option<ImageHandle>,
+        image: Option<ImageId>,
     ) {
-        if let Some(img) = image.as_ref().and_then(|id| images.get(id)) {
+        if let Some(img) = image.and_then(|id| images.get(id)) {
             sprite.object_anchor = true;
             sprite.texture_center_x = img.center_x as f32;
             sprite.texture_center_y = img.center_y as f32;
@@ -4342,7 +4461,7 @@ impl UiRuntime {
             .and_then(|l| l.sprite_mut(sprite_id))
         {
             s.visible = button.image.is_some();
-            s.image_id = button.image.clone();
+            s.image_id = button.image;
             s.fit = SpriteFit::PixelRect;
             s.size_mode = SpriteSizeMode::Intrinsic;
             s.x = projection.window_x + pos.0 + visual.dx;
@@ -4362,7 +4481,7 @@ impl UiRuntime {
             s.color_g = 0;
             s.color_b = 0;
             s.mask_mode = 0;
-            Self::apply_msg_back_pct_anchor(s, images, button.image.clone());
+            Self::apply_msg_back_pct_anchor(s, images, button.image);
             s.dst_clip = None;
             s.src_clip = None;
         }
@@ -4373,12 +4492,13 @@ impl UiRuntime {
         ui_layer: LayerId,
         button: &MsgBackButtonRuntime,
     ) {
-        if let Some(sprite_id) = button.sprite
-            && let Some(s) = layers
+        if let Some(sprite_id) = button.sprite {
+            if let Some(s) = layers
                 .layer_mut(ui_layer)
                 .and_then(|l| l.sprite_mut(sprite_id))
-        {
-            s.visible = false;
+            {
+                s.visible = false;
+            }
         }
     }
 
@@ -4398,7 +4518,7 @@ impl UiRuntime {
             .and_then(|l| l.sprite_mut(sprite_id))
         {
             s.visible = button.image.is_some();
-            s.image_id = button.image.clone();
+            s.image_id = button.image;
             s.fit = SpriteFit::PixelRect;
             s.size_mode = SpriteSizeMode::Intrinsic;
             s.x = pos.0 + visual.dx;
@@ -4418,7 +4538,7 @@ impl UiRuntime {
             s.color_g = 0;
             s.color_b = 0;
             s.mask_mode = 0;
-            Self::apply_msg_back_pct_anchor(s, images, button.image.clone());
+            Self::apply_msg_back_pct_anchor(s, images, button.image);
             s.dst_clip = clip;
             s.src_clip = None;
         }
@@ -4512,7 +4632,7 @@ impl UiRuntime {
             .and_then(|l| l.sprite_mut(waku_sprite))
         {
             s.visible = self.msg_back.waku_image.is_some();
-            s.image_id = self.msg_back.waku_image.clone();
+            s.image_id = self.msg_back.waku_image;
             s.fit = SpriteFit::PixelRect;
             s.size_mode = if self.msg_back.waku_image.is_some() {
                 SpriteSizeMode::Intrinsic
@@ -4537,7 +4657,7 @@ impl UiRuntime {
             s.color_g = 0;
             s.color_b = 0;
             s.mask_mode = 0;
-            Self::apply_msg_back_pct_anchor(s, images, self.msg_back.waku_image.clone());
+            Self::apply_msg_back_pct_anchor(s, images, self.msg_back.waku_image);
             s.dst_clip = None;
             s.src_clip = None;
         }
@@ -4545,8 +4665,7 @@ impl UiRuntime {
         let filter_image = self
             .msg_back
             .filter_image
-            .clone()
-            .or(self.msg_back.solid_filter_image.clone());
+            .or(self.msg_back.solid_filter_image);
         if let Some(s) = layers
             .layer_mut(ui_layer)
             .and_then(|l| l.sprite_mut(filter_sprite))
@@ -4582,7 +4701,7 @@ impl UiRuntime {
             s.color_b = 0;
             s.mask_mode = 0;
             if self.msg_back.filter_image.is_some() {
-                Self::apply_msg_back_pct_anchor(s, images, self.msg_back.filter_image.clone());
+                Self::apply_msg_back_pct_anchor(s, images, self.msg_back.filter_image);
             } else {
                 s.object_anchor = false;
                 s.texture_center_x = 0.0;
@@ -4641,7 +4760,7 @@ impl UiRuntime {
             let render_text = entry.text.replace('\u{0007}', "\n");
             runtime.image = self.font_cache.render_mwnd_text_styled_into(
                 images,
-                runtime.image.clone(),
+                runtime.image,
                 &render_text,
                 projection.moji_size.max(1) as f32,
                 entry.width.max(1),
@@ -4654,7 +4773,7 @@ impl UiRuntime {
                 .and_then(|l| l.sprite_mut(sprite_id))
             {
                 s.visible = runtime.image.is_some();
-                s.image_id = runtime.image.clone();
+                s.image_id = runtime.image;
                 s.fit = SpriteFit::PixelRect;
                 if runtime.image.is_some() {
                     s.size_mode = SpriteSizeMode::Intrinsic;
@@ -4689,12 +4808,13 @@ impl UiRuntime {
             }
         }
         for i in projection.text_entries.len()..self.msg_back.text_entries.len() {
-            if let Some(sprite_id) = self.msg_back.text_entries[i].sprite
-                && let Some(s) = layers
+            if let Some(sprite_id) = self.msg_back.text_entries[i].sprite {
+                if let Some(s) = layers
                     .layer_mut(ui_layer)
                     .and_then(|l| l.sprite_mut(sprite_id))
-            {
-                s.visible = false;
+                {
+                    s.visible = false;
+                }
             }
         }
 
@@ -4820,19 +4940,21 @@ impl UiRuntime {
     ) {
         if !self.sys.active {
             if let Some(ui_layer) = self.mwnd.layer {
-                if let Some(sprite_id) = self.sys.bg_sprite
-                    && let Some(s) = layers
+                if let Some(sprite_id) = self.sys.bg_sprite {
+                    if let Some(s) = layers
                         .layer_mut(ui_layer)
                         .and_then(|l| l.sprite_mut(sprite_id))
-                {
-                    s.visible = false;
+                    {
+                        s.visible = false;
+                    }
                 }
-                if let Some(sprite_id) = self.sys.text_sprite
-                    && let Some(s) = layers
+                if let Some(sprite_id) = self.sys.text_sprite {
+                    if let Some(s) = layers
                         .layer_mut(ui_layer)
                         .and_then(|l| l.sprite_mut(sprite_id))
-                {
-                    s.visible = false;
+                    {
+                        s.visible = false;
+                    }
                 }
             }
             return;
@@ -4847,7 +4969,7 @@ impl UiRuntime {
 
         if let Some(s) = layers.layer_mut(ui_layer).and_then(|l| l.sprite_mut(bg)) {
             s.visible = self.sys.active;
-            s.image_id = self.sys.bg_image.clone();
+            s.image_id = self.sys.bg_image;
             s.fit = SpriteFit::PixelRect;
             s.size_mode = SpriteSizeMode::Explicit {
                 width: w,
@@ -4860,29 +4982,21 @@ impl UiRuntime {
 
         if let Some(s) = layers.layer_mut(ui_layer).and_then(|l| l.sprite_mut(text)) {
             s.visible = self.sys.active && self.sys.text_image.is_some();
-            s.image_id = self.sys.text_image.clone();
+            s.image_id = self.sys.text_image;
             s.fit = SpriteFit::PixelRect;
             s.size_mode = SpriteSizeMode::Explicit {
                 width: w.saturating_sub(80),
                 height: h.saturating_sub(80),
             };
-            s.x = SYS_OVERLAY_TEXT_X;
-            s.y = SYS_OVERLAY_TEXT_Y;
+            s.x = 40;
+            s.y = 40;
             s.order = 2_000_010;
         }
 
         if self.sys.text_dirty {
-            let (line_count, line_pitch) = self.font_cache.text_line_metrics(
-                &self.sys.text,
-                24.0,
-                w.saturating_sub(80),
-                h.saturating_sub(80),
-            );
-            self.sys.line_count = line_count;
-            self.sys.line_pitch = line_pitch;
             self.sys.text_image = self.font_cache.render_text_into(
                 images,
-                self.sys.text_image.clone(),
+                self.sys.text_image,
                 &self.sys.text,
                 24.0,
                 w.saturating_sub(80),
@@ -4892,7 +5006,7 @@ impl UiRuntime {
         }
         if let Some(s) = layers.layer_mut(ui_layer).and_then(|l| l.sprite_mut(text)) {
             s.visible = self.sys.active && self.sys.text_image.is_some();
-            s.image_id = self.sys.text_image.clone();
+            s.image_id = self.sys.text_image;
         }
     }
 
@@ -4901,10 +5015,10 @@ impl UiRuntime {
         layers: &mut crate::layer::LayerManager,
         ui_layer: LayerId,
     ) -> SpriteId {
-        if let Some(id) = self.sys.bg_sprite
-            && layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some()
-        {
-            return id;
+        if let Some(id) = self.sys.bg_sprite {
+            if layers.layer(ui_layer).and_then(|l| l.sprite(id)).is_some() {
+                return id;
+            }
         }
         let sprite_id = layers
             .layer_mut(ui_layer)
@@ -4915,20 +5029,60 @@ impl UiRuntime {
     }
 }
 
-fn auto_mode_timing(script: &ScriptRuntimeState, syscom: &SyscomRuntimeState) -> (i64, i64) {
-    let moji_wait = if script.auto_mode_moji_wait >= 0 {
-        script.auto_mode_moji_wait
-    } else {
-        syscom.auto_mode_moji_wait()
+fn auto_mode_delay_ms(
+    script: &ScriptRuntimeState,
+    syscom: &SyscomRuntimeState,
+    message_len: usize,
+    voice_auto_wait: bool,
+) -> u64 {
+    use crate::runtime::constants::elm_value::{
+        SYSCOM_GET_AUTO_MODE_MIN_WAIT, SYSCOM_GET_AUTO_MODE_MOJI_WAIT,
     };
-    let min_wait = if script.auto_mode_min_wait >= 0 {
+    let configured = |key, default| syscom.config_int.get(&key).copied().unwrap_or(default).max(0);
+    let min_wait = configured(
+        SYSCOM_GET_AUTO_MODE_MIN_WAIT,
+        syscom.original_config.auto_mode_min_wait,
+    );
+    if voice_auto_wait {
+        return min_wait as u64;
+    }
+    let base = if script.auto_mode_flag && script.auto_mode_min_wait >= 0 {
         script.auto_mode_min_wait
     } else {
-        syscom.auto_mode_min_wait()
+        min_wait
     };
-    let moji_wait = if moji_wait >= 0 { moji_wait } else { 80 };
-    let min_wait = if min_wait >= 0 { min_wait } else { 0 };
-    (moji_wait, min_wait)
+    let per_char = if script.auto_mode_flag && script.auto_mode_moji_wait >= 0 {
+        script.auto_mode_moji_wait
+    } else {
+        configured(
+            SYSCOM_GET_AUTO_MODE_MOJI_WAIT,
+            syscom.original_config.auto_mode_moji_wait,
+        )
+    };
+    let count = if script.auto_mode_moji_cnt > 0 {
+        script.auto_mode_moji_cnt
+    } else {
+        message_len as i64
+    };
+    base.saturating_add(per_char.saturating_mul(count)) as u64
+}
+
+#[test]
+fn auto_delay_uses_config_then_script_count_and_post_voice_minimum() {
+    use crate::runtime::constants::elm_value::{
+        SYSCOM_GET_AUTO_MODE_MIN_WAIT, SYSCOM_GET_AUTO_MODE_MOJI_WAIT,
+    };
+    let mut script = ScriptRuntimeState::default();
+    let mut syscom = SyscomRuntimeState::default();
+    syscom.config_int.insert(SYSCOM_GET_AUTO_MODE_MOJI_WAIT, 31);
+    syscom.config_int.insert(SYSCOM_GET_AUTO_MODE_MIN_WAIT, 452);
+    assert_eq!(auto_mode_delay_ms(&script, &syscom, 10, false), 762);
+    script.auto_mode_flag = true;
+    script.auto_mode_moji_wait = 50;
+    script.auto_mode_min_wait = 100;
+    script.auto_mode_moji_cnt = 3;
+    assert_eq!(auto_mode_delay_ms(&script, &syscom, 10, false), 250);
+    assert_eq!(auto_mode_delay_ms(&script, &syscom, 10, true), 452);
 }
 
 fn message_speed_ms(script: &ScriptRuntimeState, syscom: &SyscomRuntimeState) -> Option<u64> {
@@ -4976,7 +5130,6 @@ impl UiRuntime {
         }
     }
 }
-
 #[cfg(test)]
 mod projection_dirty_tests {
     use super::*;
@@ -4999,7 +5152,7 @@ mod projection_dirty_tests {
             center_y: -80,
             rgba: vec![255; 1240 * 240 * 4],
         });
-        ui.set_message_bg(image.clone());
+        ui.set_message_bg(image);
         ui.set_message_filter(Some(image));
         ui.refresh_waku_images(&mut images, Path::new("."));
 
@@ -5055,7 +5208,7 @@ mod projection_dirty_tests {
             window_size: Some((1280, 320)),
             name_waku_no: Some(0),
             name_window_pos: (10, -50),
-            name_window_rect: (0, 0, 300, 100),
+            name_window_size: (300, 100),
             name_filter_margin: Some((0, 0, 0, 0)),
             ..Default::default()
         });
@@ -5066,7 +5219,7 @@ mod projection_dirty_tests {
             center_y: -20,
             rgba: vec![255; 300 * 100 * 4],
         });
-        ui.mwnd.name.waku.bg_image = Some(image.clone());
+        ui.mwnd.name.waku.bg_image = Some(image);
         ui.mwnd.name.waku.filter_image = Some(image);
         ui.refresh_waku_images(&mut images, Path::new("."));
         ui.sync_layout(&mut layers, 1280, 960);
@@ -5115,7 +5268,6 @@ mod projection_dirty_tests {
             name_window_align: 1,
             name_window_pos: (618, 39),
             name_window_size: (556, 54),
-            name_window_rect: (-278, 0, 278, 54),
             name_message_pos: (0, 9),
             name_filter_margin: Some((0, 0, 0, 0)),
             ..Default::default()
@@ -5128,7 +5280,7 @@ mod projection_dirty_tests {
             center_y: 0,
             rgba: vec![0; 276 * 54 * 4],
         });
-        ui.mwnd.name.waku.bg_image = Some(short_img.clone());
+        ui.mwnd.name.waku.bg_image = Some(short_img);
         ui.mwnd.name.waku.filter_image = Some(short_img);
         ui.refresh_waku_images(&mut images, Path::new("."));
         ui.sync_layout(&mut layers, 1920, 1080);
@@ -5149,7 +5301,7 @@ mod projection_dirty_tests {
             center_y: 0,
             rgba: vec![0; 580 * 54 * 4],
         });
-        ui.mwnd.name.waku.bg_image = Some(long_img.clone());
+        ui.mwnd.name.waku.bg_image = Some(long_img);
         ui.mwnd.name.waku.filter_image = Some(long_img);
         ui.refresh_waku_images(&mut images, Path::new("."));
         ui.sync_layout(&mut layers, 1920, 1080);

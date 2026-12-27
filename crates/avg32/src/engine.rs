@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 
 use crate::game::Avg32Game;
 use crate::menu::SystemAction;
@@ -45,14 +45,28 @@ pub struct Avg32Engine {
 
 impl Avg32Engine {
     pub fn open(root: impl AsRef<Path>, options: EngineOptions) -> Result<Self> {
+        Self::open_with_save_dir(root, options, None)
+    }
+
+    pub fn open_with_save_dir(
+        root: impl AsRef<Path>,
+        options: EngineOptions,
+        save_dir: Option<&Path>,
+    ) -> Result<Self> {
         crate::nls::set(options.nls);
         let game = Avg32Game::open(root)?;
+        if save_dir.is_some() && !game.ini.save_file.is_empty()
+            && (game.ini.save_file.contains(['/', '\\', ':'])
+                || matches!(game.ini.save_file.as_str(), "." | ".."))
+        {
+            bail!("AVG32 save filename must be a single path component");
+        }
         let clock = if options.virtual_clock {
             Clock::Virtual(0)
         } else {
             Clock::Real(web_time::Instant::now())
         };
-        let mut sys = System::new(game, clock, options.audio, options.persist);
+        let mut sys = System::new_with_save_dir(game, clock, options.audio, options.persist, save_dir);
         let start = sys.ini().start_seen;
         let scn = Scenario::new(&mut sys, start);
         Ok(Self {

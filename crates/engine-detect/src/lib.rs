@@ -5,7 +5,7 @@
 //!
 //! | Engine      | Evidence |
 //! |-------------|----------|
-//! | SiglusEngine | `Scene.pck` or `Gameexe.dat` |
+//! | SiglusEngine | `Scene.pck`, `Gameexe.dat`, or the Chinese release names `SceneZH.pck`, `GameexeZH.dat` |
 //! | UK2         | `UK2.CFG`, or `.MES` files with the `<< UK2 TEXT Ver1.00 >>` header |
 //! | AVG32       | `Gameexe.ini` plus a `PACL` `SEEN.TXT` or loose `TPC32` `SEEN###.TXT` scenes |
 //! | RealLive    | `Gameexe.ini` plus a 10000-entry `SEEN.TXT` table of scenarios with the `0x1d0`/`0x1cc` header, or loose `SEEN####.TXT` scenes |
@@ -15,6 +15,7 @@
 
 use std::fmt;
 use std::io;
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,9 +52,9 @@ pub struct GameLayout {
     pub kind: EngineKind,
     /// `Gameexe.ini` (AVG32, RealLive; some Siglus games ship one too).
     pub gameexe_ini: Option<PathBuf>,
-    /// `Gameexe.dat` (Siglus).
+    /// `Gameexe.dat` or `GameexeZH.dat` (Siglus).
     pub gameexe_dat: Option<PathBuf>,
-    /// `Scene.pck` (Siglus).
+    /// `Scene.pck` or `SceneZH.pck` (Siglus).
     pub scene_pck: Option<PathBuf>,
     /// `SEEN.TXT` scenario archive (AVG32, RealLive).
     pub seen_archive: Option<PathBuf>,
@@ -86,8 +87,12 @@ pub fn detect_game_root(root: impl AsRef<Path>) -> io::Result<GameLayout> {
     }
     let mut layout = GameLayout {
         gameexe_ini: find_case_insensitive(&root, "Gameexe.ini"),
-        gameexe_dat: find_case_insensitive(&root, "Gameexe.dat"),
-        scene_pck: find_case_insensitive(&root, "Scene.pck"),
+        gameexe_dat: ["Gameexe.dat", "GameexeZH.dat"]
+            .into_iter()
+            .find_map(|name| find_case_insensitive(&root, name)),
+        scene_pck: ["Scene.pck", "SceneZH.pck"]
+            .into_iter()
+            .find_map(|name| find_case_insensitive(&root, name)),
         seen_archive: None,
         seen_directory: None,
         pdt_root: ["PDT", "DAT/PDT"]
@@ -225,22 +230,38 @@ fn foldname(gameexe: &[u8]) -> Option<(String, String)> {
 }
 
 fn classify_seen_archive(path: &Path) -> EngineKind {
-    let Ok(data) = game_fs::read(path) else {
+    let Ok(mut file) = game_fs::open(path) else {
         return EngineKind::Unknown;
     };
-    if data.starts_with(AVG32_ARCHIVE_MAGIC) {
+    let mut magic = [0; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return EngineKind::Unknown;
+    }
+    if magic == AVG32_ARCHIVE_MAGIC {
         return EngineKind::Avg32;
     }
-    if data.len() >= REALLIVE_TOC_ENTRIES * 8 {
+    let table_size = REALLIVE_TOC_ENTRIES * 8;
+    let Ok(file_size) = file.seek(SeekFrom::End(0)) else {
+        return EngineKind::Unknown;
+    };
+    if file_size >= table_size as u64 && file.seek(SeekFrom::Start(0)).is_ok() {
+        let mut data = vec![0; table_size];
+        if file.read_exact(&mut data).is_err() {
+            return EngineKind::Unknown;
+        }
         let mut valid = 0;
         for index in 0..REALLIVE_TOC_ENTRIES {
             let at = index * 8;
-            let offset = u32_at(&data, at) as usize;
-            let length = u32_at(&data, at + 4) as usize;
-            if offset == 0 || length < 4 || offset.saturating_add(length) > data.len() {
+            let offset = u64::from(u32_at(&data, at));
+            let length = u64::from(u32_at(&data, at + 4));
+            if offset < table_size as u64 || length < 4 || offset + length > file_size {
                 continue;
             }
-            if !REALLIVE_HEADER_SIZES.contains(&u32_at(&data, offset)) {
+            let mut header = [0; 4];
+            if file.seek(SeekFrom::Start(offset)).is_err()
+                || file.read_exact(&mut header).is_err()
+                || !REALLIVE_HEADER_SIZES.contains(&u32::from_le_bytes(header))
+            {
                 return EngineKind::Unknown;
             }
             valid += 1;
@@ -409,6 +430,23 @@ mod tests {
         let layout = detect_game_root(&dir.0).unwrap();
         assert_eq!(layout.kind, EngineKind::Siglus);
         assert!(layout.scene_pck.is_some());
+    }
+
+    #[test]
+    fn detects_localized_siglus() {
+        let dir = TempDir::new("siglus_zh");
+        dir.write("GAMEEXEZH.DAT", b"\0");
+        dir.write("SceneZH.pck", b"\0");
+        let layout = detect_game_root(&dir.0).unwrap();
+        assert_eq!(layout.kind, EngineKind::Siglus);
+        assert_eq!(
+            file_name(layout.gameexe_dat.as_deref().unwrap()),
+            "GAMEEXEZH.DAT"
+        );
+        assert_eq!(
+            file_name(layout.scene_pck.as_deref().unwrap()),
+            "SceneZH.pck"
+        );
     }
 
     #[test]

@@ -44,7 +44,7 @@ fn default_for_ret_form(ret_form: i64) -> Value {
 }
 
 fn anim_skip_trace_enabled() -> bool {
-    env_is_set!("SG_DEBUG")
+    crate::perf_flags::is_set("SG_DEBUG")
 }
 
 fn screen_event_state(ev: &crate::runtime::int_event::IntEvent) -> String {

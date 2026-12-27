@@ -11,74 +11,18 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use kira::Volume;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
+#[cfg(not(target_arch = "wasm32"))]
+use kira::sound::{
+    FromFileError,
+    streaming::{StreamingSoundData, StreamingSoundHandle},
+};
 use kira::tween::Tween;
-
-#[cfg(not(target_arch = "wasm32"))]
-type StreamingSoundData = kira::sound::streaming::StreamingSoundData<kira::sound::FromFileError>;
-#[cfg(not(target_arch = "wasm32"))]
-type StreamingSoundHandle =
-    kira::sound::streaming::StreamingSoundHandle<kira::sound::FromFileError>;
-
-/// Plain OGG sounds at least this large (roughly ten seconds or more:
-/// ambience and long loops) are decoded while they play. Decoded in full
-/// they cost ~375 KiB per second as Kira frames, 15 MiB for one of
-/// GameData's loops.
-#[cfg(not(target_arch = "wasm32"))]
-const STREAM_OGG_MIN_BYTES: u64 = 256 * 1024;
-
-/// A playing slot sound: short sounds are decoded up front, long OGG ones
-/// stream.
-#[derive(Debug)]
-enum SlotHandle {
-    Static(StaticSoundHandle),
-    #[cfg(not(target_arch = "wasm32"))]
-    Streaming(StreamingSoundHandle),
-}
-
-impl SlotHandle {
-    fn set_volume(&mut self, volume: Volume, tween: Tween) {
-        match self {
-            Self::Static(handle) => handle.set_volume(volume, tween),
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::Streaming(handle) => handle.set_volume(volume, tween),
-        }
-    }
-
-    fn pause(&mut self, tween: Tween) {
-        match self {
-            Self::Static(handle) => handle.pause(tween),
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::Streaming(handle) => handle.pause(tween),
-        }
-    }
-
-    fn resume(&mut self, tween: Tween) {
-        match self {
-            Self::Static(handle) => handle.resume(tween),
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::Streaming(handle) => handle.resume(tween),
-        }
-    }
-
-    fn stop(&mut self, tween: Tween) {
-        match self {
-            Self::Static(handle) => handle.stop(tween),
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::Streaming(handle) => handle.stop(tween),
-        }
-    }
-}
-
-/// Sound data for `SfxEngine::start_in_slot`.
-enum SlotSound {
-    Static(StaticSoundData),
-    #[cfg(not(target_arch = "wasm32"))]
-    Streaming(StreamingSoundData),
-}
 
 use crate::audio::bgm::{
     KoeSource, decode_bgm_to_wav_bytes, decode_ovk_entry_by_no_to_wav_bytes, resolve_koe_source,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::audio::bgm::{BgmContainer, extract_ogg_bytes};
 use crate::audio::{AudioHub, TrackKind};
 
 fn decode_koe_no_for_project(project_dir: &Path, koe_no: i64) -> Result<Vec<u8>> {
@@ -95,7 +39,7 @@ fn decode_koe_no_for_project(project_dir: &Path, koe_no: i64) -> Result<Vec<u8>>
                 .wav_bytes
         }
     };
-    if env_is_set!("SG_AUDIO_TRACE") {
+    if std::env::var_os("SG_AUDIO_TRACE").is_some() {
         eprintln!(
             "[SG_AUDIO_TRACE] koe resolved koe_no={} source={:?} wav_ms={:?}",
             koe_no,
@@ -165,6 +109,47 @@ pub(crate) fn wav_duration_ms(wav: &[u8]) -> Option<u64> {
     }
     let ds = data_size? as u64;
     Some((ds * 1000) / (br as u64))
+}
+
+#[derive(Debug)]
+enum SlotHandle {
+    Static(StaticSoundHandle),
+    #[cfg(not(target_arch = "wasm32"))]
+    Streaming(StreamingSoundHandle<FromFileError>),
+}
+
+impl SlotHandle {
+    fn set_volume(&mut self, volume: Volume, tween: Tween) {
+        match self {
+            Self::Static(handle) => handle.set_volume(volume, tween),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streaming(handle) => handle.set_volume(volume, tween),
+        }
+    }
+
+    fn pause(&mut self, tween: Tween) {
+        match self {
+            Self::Static(handle) => handle.pause(tween),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streaming(handle) => handle.pause(tween),
+        }
+    }
+
+    fn resume(&mut self, tween: Tween) {
+        match self {
+            Self::Static(handle) => handle.resume(tween),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streaming(handle) => handle.resume(tween),
+        }
+    }
+
+    fn stop(&mut self, tween: Tween) {
+        match self {
+            Self::Static(handle) => handle.stop(tween),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Streaming(handle) => handle.stop(tween),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -247,6 +232,41 @@ impl Slot {
         self.last_name.is_some()
     }
 
+    fn start(
+        &mut self,
+        mut handle: Option<SlotHandle>,
+        display_name: &str,
+        duration_ms: u64,
+        loop_flag: bool,
+        fade_in_ms: i64,
+        ready_only: bool,
+    ) {
+        if let Some(handle) = &mut handle {
+            let amplitude = self.amplitude();
+            if ready_only {
+                handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
+                handle.pause(Tween::default());
+            } else if fade_in_ms > 0 {
+                handle.set_volume(Volume::Amplitude(0.0), Tween::default());
+                handle.set_volume(Volume::Amplitude(amplitude), Self::tween_for_ms(fade_in_ms));
+            } else {
+                handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
+            }
+        }
+
+        let now = Instant::now();
+        self.handle = handle;
+        self.duration_ms = Some(duration_ms);
+        self.looping = loop_flag;
+        self.last_name = Some(display_name.to_string());
+        self.ready_only = ready_only;
+        self.fade_until = None;
+        self.paused_at = ready_only.then_some(now);
+        self.resume_at = None;
+        self.resume_fade_ms = 0;
+        self.until = (!ready_only && !loop_flag).then(|| now + Duration::from_millis(duration_ms));
+    }
+
     fn resume_now(&mut self, fade_ms: i64) {
         if !self.has_source() || self.fade_until.is_some() {
             self.resume_at = None;
@@ -257,13 +277,12 @@ impl Slot {
         let now = Instant::now();
         let was_ready = self.ready_only;
         if let Some(mut handle) = self.handle.take() {
+            let amplitude = self.amplitude();
             if fade_ms > 0 {
-                let amplitude = self.amplitude();
                 handle.set_volume(Volume::Amplitude(0.0), Tween::default());
                 handle.resume(Tween::default());
                 handle.set_volume(Volume::Amplitude(amplitude), Self::tween_for_ms(fade_ms));
             } else {
-                let amplitude = self.amplitude();
                 handle.resume(Tween::default());
                 handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
             }
@@ -305,12 +324,10 @@ impl Slot {
         }
 
         let fully_paused = self.paused_at.is_some_and(|at| now >= at);
-        if !self.looping
-            && !self.ready_only
-            && !fully_paused
-            && self.until.is_some_and(|at| now >= at)
-        {
-            self.clear();
+        if !self.looping && !self.ready_only && !fully_paused {
+            if self.until.is_some_and(|at| now >= at) {
+                self.clear();
+            }
         }
     }
 
@@ -359,12 +376,23 @@ pub struct SfxEngine {
     volume_raw: u8,
     track_kind: TrackKind,
     slots: Vec<Slot>,
-    /// `streamed_ogg_duration_ms` results by file.
-    #[cfg(not(target_arch = "wasm32"))]
-    streamed_durations: HashMap<PathBuf, Option<u64>>,
 }
 
 impl SfxEngine {
+    pub(crate) fn shift_host_clock(&mut self, delta: Duration) {
+        for slot in &mut self.slots {
+            for time in [
+                &mut slot.until,
+                &mut slot.paused_at,
+                &mut slot.fade_until,
+                &mut slot.resume_at,
+            ] {
+                if let Some(at) = time {
+                    *at += delta;
+                }
+            }
+        }
+    }
     pub fn new(
         project_dir: PathBuf,
         sub_dir: impl Into<String>,
@@ -377,8 +405,6 @@ impl SfxEngine {
             volume_raw: 255,
             track_kind,
             slots: (0..slot_cnt).map(|_| Slot::default()).collect(),
-            #[cfg(not(target_arch = "wasm32"))]
-            streamed_durations: HashMap::new(),
         }
     }
 
@@ -492,28 +518,78 @@ impl SfxEngine {
             bail!("slot out of range: {slot}");
         }
         let path = self.resolve_path(file_name)?;
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(bytes) = self.streamable_ogg(&path)? {
-            let duration_ms = self.streamed_ogg_duration_ms(&path, &bytes)?;
-            let data = StreamingSoundData::from_cursor(Cursor::new(bytes))
-                .with_context(|| format!("kira: open OGG stream: {}", path.display()))?;
-            self.start_in_slot(
-                audio,
-                slot,
-                file_name,
-                Some(SlotSound::Streaming(data)),
-                duration_ms,
-                loop_flag,
-                fade_in_ms,
-                ready_only,
-            )?;
-            return Ok(path);
-        }
-        let wav = self.decode_to_wav(&path)?;
-        self.play_decoded_wav_in_slot_with_options(
-            audio, slot, file_name, wav, loop_flag, fade_in_ms, ready_only,
+        self.play_path_in_slot_with_options(
+            audio, slot, file_name, &path, loop_flag, fade_in_ms, ready_only,
         )?;
         Ok(path)
+    }
+
+    fn play_path_in_slot_with_options(
+        &mut self,
+        audio: &mut AudioHub,
+        slot: usize,
+        display_name: &str,
+        path: &Path,
+        loop_flag: bool,
+        fade_in_ms: i64,
+        ready_only: bool,
+    ) -> Result<()> {
+        if slot >= self.slots.len() {
+            bail!("slot out of range: {slot}");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.track_kind == TrackKind::Pcm
+            && (loop_flag || ready_only)
+            && matches!(
+                BgmContainer::from_path(path),
+                BgmContainer::Ogg | BgmContainer::Owp | BgmContainer::Ovk
+            )
+        {
+            // PCMCH loops can be minutes long and are restarted during load.
+            // Use the same streaming backend as BGM for their Vorbis data.
+            let prepared = extract_ogg_bytes(path, None).and_then(|(bytes, _)| {
+                StreamingSoundData::from_cursor(Cursor::new(bytes))
+                    .context("kira: prepare PCMCH playback stream")
+            });
+            match prepared {
+                Ok(mut data) => {
+                    let duration_ms = data.duration().as_millis() as u64;
+                    if loop_flag {
+                        data = data.loop_region(0.0..);
+                    } else {
+                        data = data.fade_in_tween(Slot::tween_for_ms(4));
+                    }
+                    self.stop_slot(slot, None)?;
+                    let handle = if audio.is_enabled() {
+                        Some(SlotHandle::Streaming(
+                            audio.play_streaming(self.track_kind, data)?,
+                        ))
+                    } else {
+                        None
+                    };
+                    self.slots[slot].start(
+                        handle,
+                        display_name,
+                        duration_ms,
+                        loop_flag,
+                        fade_in_ms,
+                        ready_only,
+                    );
+                    return Ok(());
+                }
+                Err(error) => {
+                    log::debug!(
+                        "PCMCH stream preparation failed for {}: {error:#}",
+                        path.display()
+                    );
+                }
+            }
+        }
+
+        let wav = self.decode_to_wav(path)?;
+        self.play_decoded_wav_in_slot_with_options(
+            audio, slot, display_name, wav, loop_flag, fade_in_ms, ready_only,
+        )
     }
 
     pub fn play_koe_no_in_slot(
@@ -587,130 +663,27 @@ impl SfxEngine {
         if slot >= self.slots.len() {
             bail!("slot out of range: {slot}");
         }
-        let duration_ms = wav_duration_ms(&wav).or(Some(2000));
-        let sound = if audio.is_enabled() {
-            Some(SlotSound::Static(
-                StaticSoundData::from_cursor(Cursor::new(wav)).context("kira: decode WAV bytes")?,
-            ))
-        } else {
-            None
-        };
-        self.start_in_slot(
-            audio,
-            slot,
-            display_name,
-            sound,
-            duration_ms,
-            loop_flag,
-            fade_in_ms,
-            ready_only,
-        )
-    }
+        let duration_ms = wav_duration_ms(&wav).unwrap_or(2000);
 
-    /// A streamed OGG's length as the whole-file decode measured it (the
-    /// WAV `decode_to_wav` made): script waits end by it, and the stream's
-    /// own length can be tens of milliseconds longer. Counted once per file.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn streamed_ogg_duration_ms(&mut self, path: &Path, bytes: &[u8]) -> Result<Option<u64>> {
-        if let Some(&duration) = self.streamed_durations.get(path) {
-            return Ok(duration);
-        }
-        let (channels, sample_rate, samples) =
-            siglus_assets::vorbis::ogg_vorbis_decoded_len(Cursor::new(bytes))
-                .with_context(|| format!("measure ogg: {}", path.display()))?;
-        // As `pcm16_to_wav_bytes` sizes the WAV and `wav_duration_ms` reads
-        // it back.
-        let data_size = u64::from((samples * 2) as u32);
-        let byte_rate = sample_rate.saturating_mul(u32::from(channels.saturating_mul(2)));
-        let duration = (byte_rate != 0)
-            .then(|| data_size * 1000 / u64::from(byte_rate))
-            .or(Some(2000));
-        self.streamed_durations.insert(path.to_path_buf(), duration);
-        Ok(duration)
-    }
-
-    /// The file's bytes when it is played as a stream (see
-    /// `STREAM_OGG_MIN_BYTES`). Encrypted OWP/OVK and small files are
-    /// decoded whole.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn streamable_ogg(&self, path: &Path) -> Result<Option<Vec<u8>>> {
-        let is_ogg = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("ogg"));
-        if !is_ogg {
-            return Ok(None);
-        }
-        let bytes = crate::resource::read_file_bytes(path)
-            .with_context(|| format!("read ogg: {}", path.display()))?;
-        Ok((bytes.len() as u64 >= STREAM_OGG_MIN_BYTES).then_some(bytes))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn start_in_slot(
-        &mut self,
-        audio: &mut AudioHub,
-        slot: usize,
-        display_name: &str,
-        sound: Option<SlotSound>,
-        duration_ms: Option<u64>,
-        loop_flag: bool,
-        fade_in_ms: i64,
-        ready_only: bool,
-    ) -> Result<()> {
         // C_tnm_player::reinit/release_sound discards the previous slot source.
         self.stop_slot(slot, None)?;
 
-        let mut handle = None;
-        if let Some(sound) = sound.filter(|_| audio.is_enabled()) {
-            let mut new_handle = match sound {
-                SlotSound::Static(mut data) => {
-                    if loop_flag {
-                        data = data.loop_region(0.0..);
-                    }
-                    SlotHandle::Static(audio.play_static(self.track_kind, data)?)
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                SlotSound::Streaming(mut data) => {
-                    if loop_flag {
-                        data = data.loop_region(0.0..);
-                    }
-                    SlotHandle::Streaming(audio.play_streaming(self.track_kind, data)?)
-                }
-            };
-            let amplitude = self.slots[slot].amplitude();
-            if ready_only {
-                new_handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
-                new_handle.pause(Tween::default());
-            } else if fade_in_ms > 0 {
-                new_handle.set_volume(Volume::Amplitude(0.0), Tween::default());
-                new_handle.set_volume(Volume::Amplitude(amplitude), Slot::tween_for_ms(fade_in_ms));
+        let handle = if audio.is_enabled() {
+            let mut data =
+                StaticSoundData::from_cursor(Cursor::new(wav)).context("kira: decode WAV bytes")?;
+            if loop_flag {
+                data = data.loop_region(0.0..);
             } else {
-                // Natural one-shot playback stays at the requested amplitude until
-                // EOF. The previous implementation scheduled a zero-volume tween
-                // here, which made long voice lines decay while they were playing.
-                new_handle.set_volume(Volume::Amplitude(amplitude), Tween::default());
+                // Smooth the onset of a one-shot without changing its recorded envelope.
+                data = data.fade_in_tween(Slot::tween_for_ms(4));
             }
-            handle = Some(new_handle);
-        }
-
-        let now = Instant::now();
-        let s = &mut self.slots[slot];
-        s.handle = handle;
-        s.duration_ms = duration_ms;
-        s.looping = loop_flag;
-        s.last_name = Some(display_name.to_string());
-        s.ready_only = ready_only;
-        s.fade_until = None;
-        s.paused_at = ready_only.then_some(now);
-        s.resume_at = None;
-        s.resume_fade_ms = 0;
-        s.until = if ready_only || loop_flag {
-            None
+            Some(SlotHandle::Static(audio.play_static(self.track_kind, data)?))
         } else {
-            duration_ms.map(|ms| now + Duration::from_millis(ms))
+            None
         };
-
+        self.slots[slot].start(
+            handle, display_name, duration_ms, loop_flag, fade_in_ms, ready_only,
+        );
         Ok(())
     }
 
@@ -902,6 +875,9 @@ pub struct PcmEngine {
 }
 
 impl PcmEngine {
+    pub(crate) fn shift_host_clock(&mut self, delta: Duration) {
+        self.inner.shift_host_clock(delta);
+    }
     pub fn new(project_dir: PathBuf) -> Self {
         // The original has one independent global PCM player plus a 16-entry
         // PCMCH list. Keep them separate internally; channel N maps to N + 1.
@@ -997,6 +973,27 @@ impl PcmEngine {
             display_name,
             wav,
             loop_flag,
+        )
+    }
+
+    pub(crate) fn play_path_in_slot_with_options(
+        &mut self,
+        audio: &mut AudioHub,
+        channel: usize,
+        display_name: &str,
+        path: &Path,
+        loop_flag: bool,
+        fade_in_ms: i64,
+        ready_only: bool,
+    ) -> Result<()> {
+        self.inner.play_path_in_slot_with_options(
+            audio,
+            Self::channel_slot(channel),
+            display_name,
+            path,
+            loop_flag,
+            fade_in_ms,
+            ready_only,
         )
     }
 
@@ -1155,9 +1152,7 @@ fn load_koe_mouth_volume_table(
         (&bytes[..], false)
     };
     let units: Vec<u16> = payload
-        .as_chunks::<2>()
-        .0
-        .iter()
+        .chunks_exact(2)
         .map(|pair| {
             if big_endian {
                 u16::from_be_bytes([pair[0], pair[1]])
@@ -1187,12 +1182,6 @@ fn load_koe_mouth_volume_table(
         .collect()
 }
 
-type PendingKoeDecode = (
-    (i64, u16),
-    String,
-    std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
-);
-
 pub struct KoeEngine {
     inner: SfxEngine,
     current_koe_no: i64,
@@ -1202,19 +1191,19 @@ pub struct KoeEngine {
     mouth_volume_table: Vec<f32>,
     /// Asynchronous decode in flight: the voice is decoded on a worker thread
     /// so a 300ms Vorbis decode never freezes the frame loop.
-    pending_decode: Option<PendingKoeDecode>,
-    /// Decoded/JITAN-converted voice cache keyed by (koe_no, jitan_rate).
-    /// The original re-runs JITAN when the configured rate changes.
-    decode_cache: HashMap<(i64, u16), std::sync::Arc<Vec<u8>>>,
+    pending_decode: Option<(
+        (String, i64, u16),
+        std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+    )>,
+    /// Decoded voice cache keyed by koe_no. Title/loop voices repeat often.
+    decode_cache: HashMap<(String, i64, u16), std::sync::Arc<Vec<u8>>>,
+    jitan_rate: u16,
 }
 
 impl KoeEngine {
-    /// HUD-only accounting for decoded voice data retained by the KOE cache.
-    pub fn debug_cache_memory(&self) -> (usize, usize) {
-        let bytes = self.decode_cache.values().map(|wav| wav.len()).sum();
-        (bytes, self.decode_cache.len())
+    pub(crate) fn shift_host_clock(&mut self, delta: Duration) {
+        self.inner.shift_host_clock(delta);
     }
-
     pub fn new(project_dir: PathBuf) -> Self {
         // Original engine: C_elm_koe owns one active voice player and stops it
         // before starting the next KOE.
@@ -1224,6 +1213,7 @@ impl KoeEngine {
             mouth_volume_table: Vec::new(),
             pending_decode: None,
             decode_cache: HashMap::new(),
+            jitan_rate: 100,
         }
     }
 
@@ -1241,41 +1231,46 @@ impl KoeEngine {
         audio: &mut AudioHub,
         koe_no: i64,
         current_append_dir: &str,
-        jitan_rate: u16,
+        rate: u16,
     ) -> Result<()> {
         // C_tnm_player::play_koe starts with reinit(): clear the old player
         // metadata and mouth table before resolving/loading the new voice.
         let _ = self.stop(None);
         self.current_koe_no = -1;
         self.mouth_volume_table.clear();
+        self.jitan_rate = rate.clamp(100, 400);
 
         if koe_no < 0 {
             return Ok(());
         }
 
-        // C_jitan_cnv::convert clamps its low-level input to 100..400.  Normal
-        // configuration commands clamp JITAN_SPEED to 100..300, but preserving
-        // the converter clamp also matches loaded/legacy config values.
-        let jitan_rate = jitan_rate.clamp(100, 400);
-        let cache_key = (koe_no, jitan_rate);
-        if let Some(wav) = self.decode_cache.get(&cache_key).cloned() {
+        let key = (current_append_dir.to_owned(), koe_no, self.jitan_rate);
+        if let Some(wav) = self.decode_cache.get(&key).cloned() {
             self.finish_koe_start(audio, koe_no, current_append_dir, (*wav).clone())?;
             return Ok(());
         }
 
-        // Decode and perform the original on-memory JITAN conversion on the
-        // worker.  This mirrors elm_sound_player.cpp: decode KOE first, then
-        // construct a mono time-compressed memory sound before playback.
+        // Decode on a worker thread; the slot starts playing as soon as the
+        // bytes are ready (tick()). The original player loads the mouth CSV
+        // only after the voice stream has been prepared, but before play().
         let project_dir = self.inner.project_dir.clone();
-        let append_dir = current_append_dir.to_string();
+        let rate = self.jitan_rate;
         let (tx, rx) = std::sync::mpsc::channel();
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
             let result = decode_koe_no_for_project(&project_dir, koe_no)
-                .and_then(|wav| crate::audio::jitan::convert_koe_wav(wav, jitan_rate))
+                .and_then(|wav| crate::audio::jitan::compress_wav(wav, rate))
                 .map_err(|err| format!("{err:#}"));
             let _ = tx.send(result);
         });
-        self.pending_decode = Some((cache_key, append_dir, rx));
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = decode_koe_no_for_project(&project_dir, koe_no)
+                .and_then(|wav| crate::audio::jitan::compress_wav(wav, rate))
+                .map_err(|err| format!("{err:#}"));
+            let _ = tx.send(result);
+        });
+        self.pending_decode = Some((key, rx));
         Ok(())
     }
 
@@ -1302,25 +1297,17 @@ impl KoeEngine {
     }
 
     pub fn tick(&mut self, audio: &mut AudioHub) {
-        let Some((cache_key, append_dir, rx)) = self.pending_decode.take() else {
+        let Some((key, rx)) = self.pending_decode.take() else {
             return;
         };
-        let koe_no = cache_key.0;
-        // Virtual-clock replays wait for the decode, so the frame a voice
-        // starts on does not depend on the worker thread's speed.
-        #[cfg(feature = "virtual-clock")]
-        let received = rx
-            .recv()
-            .map_err(|_| std::sync::mpsc::TryRecvError::Disconnected);
-        #[cfg(not(feature = "virtual-clock"))]
-        let received = rx.try_recv();
-        match received {
+        let koe_no = key.1;
+        match rx.try_recv() {
             Ok(Ok(wav)) => {
                 if self.decode_cache.len() < 24 {
                     self.decode_cache
-                        .insert(cache_key, std::sync::Arc::new(wav.clone()));
+                        .insert(key.clone(), std::sync::Arc::new(wav.clone()));
                 }
-                if let Err(err) = self.finish_koe_start(audio, koe_no, &append_dir, wav) {
+                if let Err(err) = self.finish_koe_start(audio, koe_no, &key.0, wav) {
                     log::warn!("koe async start failed koe_no={koe_no}: {err:#}");
                 }
             }
@@ -1328,7 +1315,7 @@ impl KoeEngine {
                 log::warn!("koe async decode failed koe_no={koe_no}: {err}");
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                self.pending_decode = Some((cache_key, append_dir, rx));
+                self.pending_decode = Some((key, rx));
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 log::warn!("koe async decode worker died koe_no={koe_no}");
@@ -1357,7 +1344,12 @@ impl KoeEngine {
         if !self.inner.is_playing_slot(0) {
             return 0.0;
         }
-        let frame = (self.inner.slot_play_pos_ms(0).saturating_mul(60) / 1000) as usize;
+        let frame = (self
+            .inner
+            .slot_play_pos_ms(0)
+            .saturating_mul(self.jitan_rate as u64)
+            .saturating_mul(60)
+            / 100_000) as usize;
         self.mouth_volume_table.get(frame).copied().unwrap_or(0.0)
     }
 
@@ -1384,6 +1376,9 @@ pub struct SeEngine {
 }
 
 impl SeEngine {
+    pub(crate) fn shift_host_clock(&mut self, delta: Duration) {
+        self.inner.shift_host_clock(delta);
+    }
     pub fn new(project_dir: PathBuf) -> Self {
         // Original engine: TNM_SE_PLAYER_CNT = 16.
         Self {
@@ -1469,5 +1464,46 @@ impl SeEngine {
 
     pub fn last_name(&self) -> Option<&str> {
         self.inner.last_name_slot(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Slot, SlotHandle};
+    use kira::Frame;
+    use kira::manager::backend::mock::{MockBackend, MockBackendSettings};
+    use kira::manager::{AudioManager, AudioManagerSettings};
+    use kira::sound::static_sound::StaticSoundData;
+
+    #[test]
+    fn one_shot_keeps_its_level_until_the_recording_ends() {
+        let mut audio = AudioManager::<MockBackend>::new(AudioManagerSettings {
+            backend_settings: MockBackendSettings { sample_rate: 1000 },
+            ..Default::default()
+        })
+        .unwrap();
+        let sound = StaticSoundData {
+            sample_rate: 1000,
+            frames: vec![Frame::from_mono(0.25); 1000].into(),
+            settings: Default::default(),
+            slice: None,
+        };
+        let handle = audio.play(sound).unwrap();
+        let mut slot = Slot::default();
+        slot.start(
+            Some(SlotHandle::Static(handle)),
+            "voice",
+            1000,
+            false,
+            0,
+            false,
+        );
+
+        let mixer = audio.backend_mut();
+        mixer.on_start_processing();
+        let samples: Vec<_> = (0..950).map(|_| mixer.process().left).collect();
+        let (early, late) = (samples[100], samples[900]);
+        assert!(early > 0.1);
+        assert!((early - late).abs() < 0.0001, "early={early}, late={late}");
     }
 }

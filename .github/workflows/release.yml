@@ -173,107 +173,6 @@ jobs:
           path: dist/wasm/siglus_rs-wasm.zip
           if-no-files-found: error
 
-  vita_image:
-    name: vita build image
-    uses: ./.github/workflows/vita-image.yml
-    permissions:
-      contents: read
-      packages: write
-
-  vita:
-    name: psvita (vpk)
-    needs: vita_image
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: read
-      packages: read
-    # VitaSDK, libvita2d, the pinned nightly and cargo-vita
-    # (platform/vita/docker/Dockerfile).
-    container:
-      image: ${{ needs.vita_image.outputs.image }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    env:
-      # The workflow's desktop RUSTFLAGS would replace the ones cargo-vita
-      # sets for the Vita target.
-      RUSTFLAGS: ""
-    # Steps in a container run under `sh` unless told otherwise.
-    defaults:
-      run:
-        shell: bash
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: platform/vita/player
-
-      - name: Build VPK
-        run: |
-          set -euo pipefail
-          cd platform/vita/player
-          cargo vita build vpk -- --release
-          mkdir -p ../../../dist/vita
-          cp target/armv7-sony-vita-newlibeabihf/release/siglus_vita_player.vpk \
-            ../../../dist/vita/siglus-psvita.vpk
-
-      - name: Upload VPK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: siglus-psvita
-          path: dist/vita/siglus-psvita.vpk
-          if-no-files-found: error
-
-  switch_image:
-    name: switch build image
-    uses: ./.github/workflows/switch-image.yml
-    permissions:
-      contents: read
-      packages: write
-
-  switch:
-    name: switch (nro)
-    needs: switch_image
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: read
-      packages: read
-    # devkitA64, libnx, deko3d, uam and the pinned nightly
-    # (platform/switch/docker/Dockerfile).
-    container:
-      image: ${{ needs.switch_image.outputs.image }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    env:
-      # The Makefile sets the Switch target's RUSTFLAGS itself.
-      RUSTFLAGS: ""
-    defaults:
-      run:
-        shell: bash
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Build NRO
-        run: |
-          set -euo pipefail
-          make -C platform/switch/runtime
-          mkdir -p dist/switch
-          cp platform/switch/runtime/siglus_switch.nro dist/switch/siglus-switch.nro
-
-      - name: Upload NRO artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: siglus-switch
-          path: dist/switch/siglus-switch.nro
-          if-no-files-found: error
-
   macos:
     name: macos (arm64 + x86_64 + universal dmg)
     runs-on: macos-15
@@ -662,9 +561,9 @@ jobs:
           if-no-files-found: error
 
   prerelease:
-    name: Publish GitHub Pre-release (non-tag pushes only)
-    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') && needs.android.outputs.signed == 'true'
-    needs: [meta, linux_x86_64, linux_aarch64, wasm, vita, switch, macos, ios, windows, android]
+    name: Publish GitHub Pre-release (default branch only)
+    if: github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    needs: [meta, linux_x86_64, linux_aarch64, wasm, macos, ios, windows, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -695,7 +594,7 @@ jobs:
           fi
 
           NOTES="$(cat <<EOF
-          Rolling pre-release from non-tag push
+          Rolling pre-release from the default branch
 
           Version: v${{ needs.meta.outputs.version }}
           Commit: ${{ github.sha }}
@@ -713,8 +612,6 @@ jobs:
             _artifacts/siglus-linux-x86_64/siglus-linux-x86_64.tar.gz \
             _artifacts/siglus-linux-aarch64/siglus-linux-aarch64.tar.gz \
             _artifacts/siglus-wasm/siglus_rs-wasm.zip \
-            _artifacts/siglus-psvita/siglus-psvita.vpk \
-            _artifacts/siglus-switch/siglus-switch.nro \
             _artifacts/siglus-macos-arm64/siglus-macos-arm64.app.tar.gz \
             _artifacts/siglus-macos-x86_64/siglus-macos-x86_64.app.tar.gz \
             _artifacts/siglus-macos-universal/Siglus-universal.dmg \
@@ -725,8 +622,8 @@ jobs:
 
   release:
     name: Publish GitHub Release (tags only)
-    if: startsWith(github.ref, 'refs/tags/v') && needs.android.outputs.signed == 'true'
-    needs: [meta, linux_x86_64, linux_aarch64, wasm, vita, switch, macos, ios, windows, android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [meta, linux_x86_64, linux_aarch64, wasm, macos, ios, windows, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write

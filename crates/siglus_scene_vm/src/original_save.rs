@@ -1,7 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
 use std::fs;
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::runtime::globals::SaveSlotState;
@@ -18,11 +16,14 @@ pub const SAVE_FLAG_MAX_CNT: usize = 256;
 const SAVE_FIXED_STRING_CNT: usize = 7;
 pub const SAVE_HEADER_SIZE: usize =
     10 * 4 + SAVE_FIXED_STRING_CNT * 256 * 2 + SAVE_FLAG_MAX_CNT * 4 + 4;
-const LEGACY_SAVE_HEADER_SIZE: usize = SAVE_HEADER_SIZE - 3 * 256 * 2;
-const SPLIT_SAVE_HEADER_SIZE: usize = LEGACY_SAVE_HEADER_SIZE + 4;
 pub const GLOBAL_SAVE_HEADER_SIZE: usize = 12;
 pub const CONFIG_SAVE_HEADER_SIZE: usize = 12;
 pub const READ_SAVE_HEADER_SIZE: usize = 16;
+
+// Older Aether builds could create this exact header-only payload when a
+// SET_SAVE_COMMENT / SET_SAVE_VALUE command targeted an empty slot. A real
+// local save always has a timestamp and a non-empty native local stream.
+const METADATA_ONLY_PLACEHOLDER_PACKED_SIZE: i32 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveKind {
@@ -31,30 +32,8 @@ pub enum SaveKind {
     End,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum LocalSaveLayout {
-    CurrentEnvelope,
-    LegacyEnvelope,
-    LegacySplit { local_ex_data_size: i32 },
-}
-
-impl LocalSaveLayout {
-    fn is_legacy(self) -> bool {
-        !matches!(self, Self::CurrentEnvelope)
-    }
-
-    fn header_size(self) -> usize {
-        match self {
-            Self::CurrentEnvelope => SAVE_HEADER_SIZE,
-            Self::LegacyEnvelope => LEGACY_SAVE_HEADER_SIZE,
-            Self::LegacySplit { .. } => SPLIT_SAVE_HEADER_SIZE,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct OriginalSaveHeader {
-    layout: LocalSaveLayout,
     pub major_version: i32,
     pub minor_version: i32,
     pub year: i32,
@@ -79,7 +58,6 @@ pub struct OriginalSaveHeader {
 impl Default for OriginalSaveHeader {
     fn default() -> Self {
         Self {
-            layout: LocalSaveLayout::CurrentEnvelope,
             major_version: 1,
             minor_version: 0,
             year: 0,
@@ -110,7 +88,6 @@ impl OriginalSaveHeader {
             *dst = slot.values.get(&(idx as i32)).copied().unwrap_or(0) as i32;
         }
         Self {
-            layout: LocalSaveLayout::CurrentEnvelope,
             major_version: 1,
             minor_version: 0,
             year: slot.year as i32,
@@ -127,35 +104,38 @@ impl OriginalSaveHeader {
             message: slot.message.clone(),
             full_message: slot.full_message.clone(),
             comment: slot.comment.clone(),
-            comment2: slot.comment2.clone(),
+            comment2: String::new(),
             flag,
             data_size: packed_size as i32,
         }
     }
 
     pub fn to_slot(&self) -> SaveSlotState {
-        let mut slot = SaveSlotState {
-            header_cache_valid: true,
-            exist: self.major_version == 1 && self.minor_version == 0,
-            year: self.year as i64,
-            month: self.month as i64,
-            day: self.day as i64,
-            weekday: self.weekday as i64,
-            hour: self.hour as i64,
-            minute: self.minute as i64,
-            second: self.second as i64,
-            millisecond: self.millisecond as i64,
-            append_dir: self.append_dir.clone(),
-            append_name: self.append_name.clone(),
-            title: self.title.clone(),
-            message: self.message.clone(),
-            full_message: self.full_message.clone(),
-            comment: self.comment.clone(),
-            comment2: self.comment2.clone(),
-            packed_data_size: self.data_size.max(0) as usize,
-            ..Default::default()
-        };
-
+        let mut slot = SaveSlotState::default();
+        let metadata_only_placeholder = self.data_size == METADATA_ONLY_PLACEHOLDER_PACKED_SIZE
+            && self.year == 0
+            && self.month == 0
+            && self.day == 0
+            && self.hour == 0
+            && self.minute == 0
+            && self.second == 0
+            && self.millisecond == 0;
+        slot.exist =
+            self.major_version == 1 && self.minor_version == 0 && !metadata_only_placeholder;
+        slot.year = self.year as i64;
+        slot.month = self.month as i64;
+        slot.day = self.day as i64;
+        slot.weekday = self.weekday as i64;
+        slot.hour = self.hour as i64;
+        slot.minute = self.minute as i64;
+        slot.second = self.second as i64;
+        slot.millisecond = self.millisecond as i64;
+        slot.append_dir = self.append_dir.clone();
+        slot.append_name = self.append_name.clone();
+        slot.title = self.title.clone();
+        slot.message = self.message.clone();
+        slot.full_message = self.full_message.clone();
+        slot.comment = self.comment.clone();
         for (idx, value) in self.flag.iter().enumerate() {
             if *value != 0 {
                 slot.values.insert(idx as i32, *value as i64);
@@ -165,14 +145,12 @@ impl OriginalSaveHeader {
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let header_size = match bytes.len() {
-            LEGACY_SAVE_HEADER_SIZE => LEGACY_SAVE_HEADER_SIZE,
-            SPLIT_SAVE_HEADER_SIZE => SPLIT_SAVE_HEADER_SIZE,
-            _ => SAVE_HEADER_SIZE,
-        };
-        let legacy_header = header_size != SAVE_HEADER_SIZE;
-        if bytes.len() < header_size {
-            bail!("save header too short: {} < {}", bytes.len(), header_size);
+        if bytes.len() < SAVE_HEADER_SIZE {
+            bail!(
+                "save header too short: {} < {}",
+                bytes.len(),
+                SAVE_HEADER_SIZE
+            );
         }
         let mut rd = Reader::new(bytes);
         let major_version = rd.i32()?;
@@ -185,23 +163,11 @@ impl OriginalSaveHeader {
         let minute = rd.i32()?;
         let second = rd.i32()?;
         let millisecond = rd.i32()?;
-        let append_dir = if legacy_header {
-            String::new()
-        } else {
-            rd.utf16_fixed(SAVE_APPEND_DIR_MAX_LEN)?
-        };
-        let append_name = if legacy_header {
-            String::new()
-        } else {
-            rd.utf16_fixed(SAVE_APPEND_NAME_MAX_LEN)?
-        };
+        let append_dir = rd.utf16_fixed(SAVE_APPEND_DIR_MAX_LEN)?;
+        let append_name = rd.utf16_fixed(SAVE_APPEND_NAME_MAX_LEN)?;
         let title = rd.utf16_fixed(SAVE_TITLE_MAX_LEN)?;
         let message = rd.utf16_fixed(SAVE_MESSAGE_MAX_LEN)?;
-        let full_message = if legacy_header {
-            message.clone()
-        } else {
-            rd.utf16_fixed(SAVE_FULL_MESSAGE_MAX_LEN)?
-        };
+        let full_message = rd.utf16_fixed(SAVE_FULL_MESSAGE_MAX_LEN)?;
         let comment = rd.utf16_fixed(SAVE_COMMENT_MAX_LEN)?;
         let comment2 = rd.utf16_fixed(SAVE_COMMENT2_MAX_LEN)?;
         let mut flag = [0i32; SAVE_FLAG_MAX_CNT];
@@ -209,15 +175,7 @@ impl OriginalSaveHeader {
             *dst = rd.i32()?;
         }
         let data_size = rd.i32()?;
-        let layout = match header_size {
-            SPLIT_SAVE_HEADER_SIZE => LocalSaveLayout::LegacySplit {
-                local_ex_data_size: rd.i32()?,
-            },
-            LEGACY_SAVE_HEADER_SIZE => LocalSaveLayout::LegacyEnvelope,
-            _ => LocalSaveLayout::CurrentEnvelope,
-        };
         Ok(Self {
-            layout,
             major_version,
             minor_version,
             year,
@@ -241,7 +199,7 @@ impl OriginalSaveHeader {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.header_size());
+        let mut out = Vec::with_capacity(SAVE_HEADER_SIZE);
         push_i32(&mut out, self.major_version);
         push_i32(&mut out, self.minor_version);
         push_i32(&mut out, self.year);
@@ -252,59 +210,19 @@ impl OriginalSaveHeader {
         push_i32(&mut out, self.minute);
         push_i32(&mut out, self.second);
         push_i32(&mut out, self.millisecond);
-        if !self.layout.is_legacy() {
-            push_utf16_fixed(&mut out, &self.append_dir, SAVE_APPEND_DIR_MAX_LEN);
-            push_utf16_fixed(&mut out, &self.append_name, SAVE_APPEND_NAME_MAX_LEN);
-        }
+        push_utf16_fixed(&mut out, &self.append_dir, SAVE_APPEND_DIR_MAX_LEN);
+        push_utf16_fixed(&mut out, &self.append_name, SAVE_APPEND_NAME_MAX_LEN);
         push_utf16_fixed(&mut out, &self.title, SAVE_TITLE_MAX_LEN);
         push_utf16_fixed(&mut out, &self.message, SAVE_MESSAGE_MAX_LEN);
-        if !self.layout.is_legacy() {
-            push_utf16_fixed(&mut out, &self.full_message, SAVE_FULL_MESSAGE_MAX_LEN);
-        }
+        push_utf16_fixed(&mut out, &self.full_message, SAVE_FULL_MESSAGE_MAX_LEN);
         push_utf16_fixed(&mut out, &self.comment, SAVE_COMMENT_MAX_LEN);
         push_utf16_fixed(&mut out, &self.comment2, SAVE_COMMENT2_MAX_LEN);
         for v in &self.flag {
             push_i32(&mut out, *v);
         }
         push_i32(&mut out, self.data_size);
-        if let LocalSaveLayout::LegacySplit { local_ex_data_size } = self.layout {
-            push_i32(&mut out, local_ex_data_size);
-        }
-        debug_assert_eq!(out.len(), self.header_size());
+        debug_assert_eq!(out.len(), SAVE_HEADER_SIZE);
         out
-    }
-
-    fn header_size(&self) -> usize {
-        self.layout.header_size()
-    }
-
-    fn from_file_prefix(bytes: &[u8], file_len: usize) -> Result<Self> {
-        // These layouts all use version 1.0. Validate the complete payload
-        // boundary, including both compressed streams in the 3120-byte layout.
-        for size in [
-            SAVE_HEADER_SIZE,
-            LEGACY_SAVE_HEADER_SIZE,
-            SPLIT_SAVE_HEADER_SIZE,
-        ] {
-            if bytes.len() < size {
-                continue;
-            }
-            let header = Self::from_bytes(&bytes[..size])?;
-            let extra = match header.layout {
-                LocalSaveLayout::LegacySplit { local_ex_data_size } => local_ex_data_size,
-                _ => 0,
-            };
-            if header.data_size < 0 || extra < 0 {
-                continue;
-            }
-            let end = size
-                .checked_add(header.data_size as usize)
-                .and_then(|end| end.checked_add(extra as usize));
-            if end == Some(file_len) {
-                return Ok(header);
-            }
-        }
-        bail!("unrecognized or truncated local save layout: file size {file_len}")
     }
 }
 
@@ -418,7 +336,7 @@ impl OriginalLocalSaveEnvelope {
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let mut rd = Reader::new(bytes);
-        read_envelope(&mut rd, true, false)
+        read_envelope(&mut rd, true)
     }
 }
 
@@ -461,23 +379,16 @@ fn write_envelope(out: &mut Vec<u8>, env: &OriginalLocalSaveEnvelope, include_se
 fn read_envelope(
     rd: &mut Reader<'_>,
     include_sel_saves: bool,
-    legacy: bool,
 ) -> Result<OriginalLocalSaveEnvelope> {
     let mut save_id = [0u16; 7];
     for dst in &mut save_id {
         *dst = rd.u16()?;
     }
-    let (append_dir, append_name, title, message, full_message) = if legacy {
-        Default::default()
-    } else {
-        (
-            rd.str_len()?,
-            rd.str_len()?,
-            rd.str_len()?,
-            rd.str_len()?,
-            rd.str_len()?,
-        )
-    };
+    let append_dir = rd.str_len()?;
+    let append_name = rd.str_len()?;
+    let title = rd.str_len()?;
+    let message = rd.str_len()?;
+    let full_message = rd.str_len()?;
     let local_size = rd.i32()?.max(0) as usize;
     let local_stream = rd.take(local_size)?.to_vec();
     let local_ex_size = rd.i32()?.max(0) as usize;
@@ -486,7 +397,7 @@ fn read_envelope(
     if include_sel_saves {
         let sel_save_cnt = rd.i32()?.max(0) as usize;
         for _ in 0..sel_save_cnt {
-            sel_saves.push(read_envelope(rd, false, legacy)?);
+            sel_saves.push(read_envelope(rd, false)?);
         }
     }
     Ok(OriginalLocalSaveEnvelope {
@@ -506,12 +417,6 @@ pub struct OriginalStreamWriter {
     data: Vec<u8>,
 }
 
-impl Default for OriginalStreamWriter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl OriginalStreamWriter {
     pub fn new() -> Self {
         Self { data: Vec::new() }
@@ -523,6 +428,17 @@ impl OriginalStreamWriter {
 
     pub fn push_i32(&mut self, v: i32) {
         push_i32(&mut self.data, v);
+    }
+
+    /// Packed native fields, not a Rust struct with unspecified layout or
+    /// padding. One copy on little-endian hosts; retain portable LE encoding.
+    pub fn push_i32s(&mut self, values: &[i32]) {
+        #[cfg(target_endian = "little")]
+        self.push_raw(bytemuck::cast_slice(values));
+        #[cfg(target_endian = "big")]
+        for &value in values {
+            self.push_i32(value);
+        }
     }
 
     pub fn push_i64(&mut self, v: i64) {
@@ -554,14 +470,16 @@ impl OriginalStreamWriter {
     }
 
     pub fn push_element(&mut self, codes: &[i32]) {
-        for idx in 0..31 {
-            push_i32(&mut self.data, codes.get(idx).copied().unwrap_or(0));
+        let count = codes.len().min(31);
+        for code in &codes[..count] {
+            push_i32(&mut self.data, *code);
         }
-        push_i32(&mut self.data, codes.len().min(31) as i32);
+        self.push_padding((31 - count) * 4);
+        push_i32(&mut self.data, count as i32);
     }
 
     pub fn push_empty_element(&mut self) {
-        self.push_element(&[]);
+        self.push_padding(32 * 4);
     }
 
     pub fn push_empty_proc(&mut self) {
@@ -588,9 +506,11 @@ impl OriginalStreamWriter {
         let jump_pos = self.data.len();
         push_i32(&mut self.data, 0);
         push_i32(&mut self.data, fixed_len as i32);
-        for idx in 0..fixed_len {
-            push_i32(&mut self.data, values.get(idx).copied().unwrap_or(0) as i32);
+        let count = values.len().min(fixed_len);
+        for value in &values[..count] {
+            push_i32(&mut self.data, *value as i32);
         }
+        self.push_padding((fixed_len - count) * 4);
         let end = self.data.len() as i32;
         patch_i32(&mut self.data, jump_pos, end);
     }
@@ -599,12 +519,12 @@ impl OriginalStreamWriter {
         let jump_pos = self.data.len();
         push_i32(&mut self.data, 0);
         push_i32(&mut self.data, fixed_len as i32);
-        for idx in 0..fixed_len {
-            push_str_len(
-                &mut self.data,
-                values.get(idx).map(String::as_str).unwrap_or(""),
-            );
+        let count = values.len().min(fixed_len);
+        for value in &values[..count] {
+            push_str_len(&mut self.data, value);
         }
+        // An absent string is exactly a four-byte zero UTF-16 length.
+        self.push_padding((fixed_len - count) * 4);
         let end = self.data.len() as i32;
         patch_i32(&mut self.data, jump_pos, end);
     }
@@ -712,18 +632,23 @@ impl NativeLocalLayout {
 
 #[derive(Clone)]
 pub struct OriginalStreamReader<'a> {
-    // Native 360-byte settings accompany GAN work and wider choice records.
-    pub(crate) extended_native: bool,
     rd: Reader<'a>,
+    /// Early Rust saves omitted GAN/orbit state and weather POD padding.
+    /// Selected transactionally while reading a stage, never by file name.
+    pub(crate) legacy_object_layout: bool,
+    pub(crate) extended_native: bool,
     pub(crate) layout: NativeLocalLayout,
+    inline_fixed_array_jumps: bool,
 }
 
 impl<'a> OriginalStreamReader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         Self {
             rd: Reader::new(data),
+            legacy_object_layout: false,
             extended_native: false,
             layout: NativeLocalLayout::Current,
+            inline_fixed_array_jumps: false,
         }
     }
 
@@ -739,6 +664,10 @@ impl<'a> OriginalStreamReader<'a> {
         self.rd.u16()
     }
 
+    pub fn u32(&mut self) -> Result<u32> {
+        Ok(self.rd.i32()? as u32)
+    }
+
     pub fn bool(&mut self) -> Result<bool> {
         Ok(self.rd.u8()? != 0)
     }
@@ -748,12 +677,12 @@ impl<'a> OriginalStreamReader<'a> {
     }
 
     pub fn element(&mut self) -> Result<Vec<i32>> {
+        let cap = self.layout.element_capacity();
         let mut codes = [0i32; 31];
-        let capacity = self.layout.element_capacity();
-        for dst in &mut codes[..capacity] {
+        for dst in &mut codes[..cap] {
             *dst = self.rd.i32()?;
         }
-        let cnt = self.rd.i32()?.clamp(0, capacity as i32) as usize;
+        let cnt = self.rd.i32()?.clamp(0, cap as i32) as usize;
         Ok(codes[..cnt].to_vec())
     }
 
@@ -762,10 +691,15 @@ impl<'a> OriginalStreamReader<'a> {
     }
 
     pub fn skip_empty_proc(&mut self) -> Result<()> {
-        self.skip(4)?;
+        let _ = self.i32()?;
         self.skip_element()?;
-        self.skip(8)?;
-        self.skip(self.layout.proc_trailer_bytes())
+        let _ = self.i32()?;
+        let _ = self.i32()?;
+        let _ = self.bool()?;
+        let _ = self.bool()?;
+        let _ = self.bool()?;
+        let _ = self.i32()?;
+        Ok(())
     }
 
     pub fn tid(&mut self) -> Result<[u16; 7]> {
@@ -792,46 +726,25 @@ impl<'a> OriginalStreamReader<'a> {
         &self.rd.data[self.rd.pos..]
     }
 
-    /// Called immediately after the window-button disable bytes. Save headers
-    /// do not distinguish these layouts. Validate the stack and absolute flag
-    /// array boundaries: a voice number can also look like a string length.
-    pub(crate) fn detect_local_layout(&mut self) -> Result<()> {
-        if self.layout.uses_early_records() {
-            return Ok(());
-        }
-        for legacy in [false, true] {
-            if self
-                .check_local_layout(legacy, if legacy { 344 } else { 356 })
-                .is_ok()
-            {
-                self.layout = if legacy {
-                    NativeLocalLayout::Legacy
-                } else {
-                    NativeLocalLayout::Current
-                };
-                return Ok(());
-            }
-        }
-        // Keep existing formats first. The probe also validates all seven
-        // absolute flag-array boundaries before selecting this variant.
-        if self.check_local_layout(false, 360).is_ok() {
-            self.layout = NativeLocalLayout::Current;
-            self.extended_native = true;
-            return Ok(());
-        }
-        bail!(
-            "unsupported or corrupt local save layout at byte {}",
-            self.rd.pos
-        )
+    /// Current read offset inside the stream.
+    pub fn position(&self) -> usize {
+        self.rd.pos
     }
 
-    /// Probe before the optional full-message string and window buttons.
-    /// Early saves omit that string as well as the later font fields.
-    pub(crate) fn detect_early_local_layout(&mut self, button_count: usize) {
-        let mut probe = self.clone();
-        if probe.skip(button_count).is_ok() && probe.check_local_layout(true, 332).is_ok() {
-            self.layout = NativeLocalLayout::Early;
+    /// Jump forward to an absolute offset inside the stream.
+    pub fn seek(&mut self, pos: usize) -> Result<()> {
+        if pos > self.rd.data.len() {
+            bail!("seek out of bounds: want {}, stream {}", pos, self.rd.data.len());
         }
+        if pos < self.rd.pos {
+            bail!("seek backwards: want {}, at {}", pos, self.rd.pos);
+        }
+        self.rd.pos = pos;
+        Ok(())
+    }
+
+    pub fn u8(&mut self) -> Result<u8> {
+        self.rd.u8()
     }
 
     pub(crate) fn check_local_layout(&self, legacy: bool, pod_size: usize) -> Result<()> {
@@ -840,8 +753,6 @@ impl<'a> OriginalStreamReader<'a> {
             probe.string()?;
         }
         probe.skip(pod_size)?;
-        // Integer stack, string stack, and element-point stack. Bound counts
-        // before iterating; this probe must not allocate from untrusted counts.
         for string_stack in [false, true, false] {
             let count = probe.i32()?;
             if count < 0 || count as usize > probe.remaining().len() / 4 {
@@ -855,10 +766,10 @@ impl<'a> OriginalStreamReader<'a> {
                 probe.skip(count as usize * 4)?;
             }
         }
-        probe.skip(12 + 76)?; // Local clocks and system menu POD.
+        probe.skip(12 + 76)?;
         if probe.layout != NativeLocalLayout::ShortElements {
-            probe.string()?; // Fog texture name.
-            probe.skip(44 + 8)?; // Fog event and near/far planes.
+            probe.string()?;
+            probe.skip(44 + 8)?;
         }
         for _ in 0..if probe.layout == NativeLocalLayout::ShortElements {
             6
@@ -889,13 +800,20 @@ impl<'a> OriginalStreamReader<'a> {
     }
 
     pub fn string(&mut self) -> Result<String> {
-        let pos = self.rd.pos;
-        self.rd
-            .str_len()
-            .with_context(|| format!("string at byte {pos}"))
+        self.rd.str_len()
+    }
+
+    /// Some native local saves store fixed-array values inline and use a zero
+    /// boundary instead of an absolute end offset. The caller enables this
+    /// only after recognizing the surrounding local-save stream.
+    pub(crate) fn allow_inline_fixed_array_jumps(&mut self) {
+        self.inline_fixed_array_jumps = true;
     }
 
     fn finish_fixed_array(&mut self, jump: i32) -> Result<()> {
+        if jump == 0 && self.inline_fixed_array_jumps {
+            return Ok(());
+        }
         if jump < 0 {
             bail!("negative fixed-array jump {}", jump);
         }
@@ -920,7 +838,7 @@ impl<'a> OriginalStreamReader<'a> {
 
     pub fn fixed_i32_list(&mut self) -> Result<Vec<i64>> {
         let jump = self.rd.i32()?;
-        let cnt = self.count(1)?;
+        let cnt = self.rd.i32()?.max(0) as usize;
         let mut out = Vec::with_capacity(cnt);
         for _ in 0..cnt {
             out.push(self.rd.i32()? as i64);
@@ -931,7 +849,7 @@ impl<'a> OriginalStreamReader<'a> {
 
     pub fn fixed_str_list(&mut self) -> Result<Vec<String>> {
         let jump = self.rd.i32()?;
-        let cnt = self.count(1)?;
+        let cnt = self.rd.i32()?.max(0) as usize;
         let mut out = Vec::with_capacity(cnt);
         for _ in 0..cnt {
             out.push(self.rd.str_len()?);
@@ -941,7 +859,7 @@ impl<'a> OriginalStreamReader<'a> {
     }
 
     pub fn extend_i32_list(&mut self) -> Result<Vec<i64>> {
-        let cnt = self.count(1)?;
+        let cnt = self.rd.i32()?.max(0) as usize;
         let mut out = Vec::with_capacity(cnt);
         for _ in 0..cnt {
             out.push(self.rd.i32()? as i64);
@@ -967,7 +885,10 @@ impl<'a> OriginalStreamReader<'a> {
         F: FnMut(&mut OriginalStreamReader<'a>) -> Result<T>,
     {
         let jump = self.rd.i32()?;
-        let cnt = self.count(1)?;
+        let cnt = self.rd.i32()?.max(0) as usize;
+        if cnt > self.remaining().len() {
+            bail!("fixed item count exceeds stream");
+        }
         let mut out = Vec::with_capacity(cnt);
         for _ in 0..cnt {
             out.push(read_one(self)?);
@@ -976,11 +897,42 @@ impl<'a> OriginalStreamReader<'a> {
         Ok(out)
     }
 
+    /// Known-layout structures must fill their array exactly. This also makes
+    /// native/legacy probing unambiguous instead of silently skipping omissions.
+    pub fn fixed_items_exact<T, F>(&mut self, mut read_one: F) -> Result<Vec<T>>
+    where
+        F: FnMut(&mut OriginalStreamReader<'a>) -> Result<T>,
+    {
+        let jump = self.i32()?;
+        let cnt = self.i32()?;
+        if cnt < 0
+            || jump < 0
+            || jump as usize > self.rd.data.len()
+            || cnt as usize > self.remaining().len()
+        {
+            bail!("invalid fixed array header");
+        }
+        let mut out = Vec::with_capacity(cnt as usize);
+        for _ in 0..cnt {
+            out.push(read_one(self)?);
+        }
+        if self.rd.pos != jump as usize && !(jump == 0 && self.inline_fixed_array_jumps) {
+            bail!(
+                "fixed array layout mismatch: read through {}, expected {jump}",
+                self.rd.pos
+            );
+        }
+        Ok(out)
+    }
+
     pub fn extend_items<T, F>(&mut self, mut read_one: F) -> Result<Vec<T>>
     where
         F: FnMut(&mut OriginalStreamReader<'a>) -> Result<T>,
     {
-        let cnt = self.count(1)?;
+        let cnt = self.rd.i32()?.max(0) as usize;
+        if cnt > self.remaining().len() {
+            bail!("extended item count exceeds stream");
+        }
         let mut out = Vec::with_capacity(cnt);
         for _ in 0..cnt {
             out.push(read_one(self)?);
@@ -993,7 +945,7 @@ impl<'a> OriginalStreamReader<'a> {
         F: FnMut(&mut OriginalStreamReader<'a>) -> Result<()>,
     {
         let jump = self.rd.i32()?;
-        let cnt = self.count(1)?;
+        let cnt = self.rd.i32()?.max(0) as usize;
         for _ in 0..cnt {
             skip_one(self)?;
         }
@@ -1002,18 +954,37 @@ impl<'a> OriginalStreamReader<'a> {
 }
 
 pub fn save_dir(project_dir: &Path) -> PathBuf {
-    #[cfg(any(feature="nfs",feature="smb"))]
-    if let Ok(Some(user))=game_network::fs::user_root(project_dir) {return user;}
-    #[cfg(target_os = "horizon")]
-    {
-        // An embedded game payload mounts its RomFS read-only, so saves must
-        // live on the SD card. Reuse the runtime's SD layout so a game keeps
-        // its saves whether it is deployed as loose files or packed in an NSP.
-        if project_dir.to_string_lossy().starts_with("romfs:") {
-            return PathBuf::from("sdmc:/switch/siglus_rs/game/savedata");
-        }
+    #[cfg(any(feature = "nfs", feature = "smb"))]
+    if let Ok(Some(root)) = game_network::fs::user_root(project_dir) {
+        return root;
     }
-    project_dir.join("savedata")
+    if let Some(dir) = crate::lang_variant::variant_save_dir(project_dir, "savedata") {
+        return dir;
+    }
+    let default = project_dir.join("savedata");
+    let localized = project_dir.join("savedata_zh");
+    // The official Chinese release keeps its Windows saves here. Keep using
+    // the previous Aether bank if the player has already made saves there.
+    if localized.is_dir() && !has_numbered_save(&default) {
+        return localized;
+    }
+    default
+}
+
+fn has_numbered_save(directory: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
+    };
+    entries.filter_map(|entry| entry.ok()).any(|entry| {
+        let name = entry.file_name();
+        let Some((number, extension)) = name.to_str().and_then(|name| name.split_once('.')) else {
+            return false;
+        };
+        number.len() == 4
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+            && extension.eq_ignore_ascii_case("sav")
+            && !entry.path().is_dir()
+    })
 }
 
 pub fn original_save_no(
@@ -1079,27 +1050,25 @@ pub fn thumb_candidate_paths_with_counts(
 }
 
 pub fn read_header_from_path(path: &Path) -> Result<OriginalSaveHeader> {
-    // Native C_tnm_save_cache::load_cache() reads only
-    // sizeof(S_tnm_save_header). Do not pull the packed local-save payload
-    // into memory just to answer LOAD_SCENE metadata queries.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        let mut file = crate::resource::open_game_file(path)
-            .with_context(|| format!("open save header {}", path.display()))?;
-        let file_len = file.metadata()?.len() as usize;
-        let mut data = vec![0u8; file_len.min(SAVE_HEADER_SIZE)];
-        file.read_exact(&mut data)
-            .with_context(|| format!("read save header {}", path.display()))?;
-        OriginalSaveHeader::from_file_prefix(&data, file_len)
+        use std::io::Read;
+        let resolved = crate::resource::resolve_game_file(path)?
+            .ok_or_else(|| anyhow!("save file not found: {}", path.display()))?;
+        let mut file = fs::File::open(&resolved)
+            .with_context(|| format!("open save header {}", resolved.display()))?;
+        // Menu queries only need the fixed header. Never read the compressed
+        // scene, image state and continuation payload merely to find a date.
+        let mut header = [0; SAVE_HEADER_SIZE];
+        file.read_exact(&mut header)
+            .with_context(|| format!("read save header {}", resolved.display()))?;
+        OriginalSaveHeader::from_bytes(&header)
     }
-
-    // The browser VFS currently exposes whole-file reads only. Preserve that
-    // backend while keeping the native path faithful to C_file::read(header).
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
         let data = crate::resource::read_file_bytes(path)
             .with_context(|| format!("read save header {}", path.display()))?;
-        OriginalSaveHeader::from_file_prefix(&data[..data.len().min(SAVE_HEADER_SIZE)], data.len())
+        OriginalSaveHeader::from_bytes(&data[..data.len().min(SAVE_HEADER_SIZE)])
     }
 }
 
@@ -1117,37 +1086,15 @@ pub fn read_slot_from_path(path: &Path) -> Option<SaveSlotState> {
 }
 
 pub fn write_header_in_place(path: &Path, header: &OriginalSaveHeader) -> Result<()> {
-    // Callers rebuild metadata from SaveSlotState, which does not carry the
-    // on-disk layout. Retain the existing boundary and payload length.
-    let existing = read_header_from_path(path)?;
-    let mut header = header.clone();
-    header.layout = existing.layout;
-    header.data_size = existing.data_size;
-    // C_tnm_save_cache::save_cache() opens the existing file as rb+ and
-    // overwrites only S_tnm_save_header. Keep the packed payload untouched.
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .with_context(|| format!("open save header for update {}", path.display()))?;
-        file.write_all(&header.to_bytes())
-            .with_context(|| format!("write save header {}", path.display()))?;
-        Ok(())
+    let mut data = crate::resource::read_file_bytes(path)
+        .with_context(|| format!("read save file {}", path.display()))?;
+    if data.len() < SAVE_HEADER_SIZE {
+        bail!("save file too short for header update: {}", path.display());
     }
-
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    {
-        let mut data = crate::resource::read_file_bytes(path)
-            .with_context(|| format!("read save file {}", path.display()))?;
-        if data.len() < header.header_size() {
-            bail!("save file too short for header update: {}", path.display());
-        }
-        data[..header.header_size()].copy_from_slice(&header.to_bytes());
-        fs::write(path, data).with_context(|| format!("write save file {}", path.display()))?;
-        crate::resource::invalidate_game_path_cache(path);
-        Ok(())
-    }
+    data[..SAVE_HEADER_SIZE].copy_from_slice(&header.to_bytes());
+    fs::write(path, data).with_context(|| format!("write save file {}", path.display()))?;
+    crate::resource::invalidate_game_path_cache(path);
+    Ok(())
 }
 
 pub fn write_local_save_file(
@@ -1179,63 +1126,20 @@ pub fn read_local_save_file(
 ) -> Result<(OriginalSaveHeader, OriginalLocalSaveEnvelope)> {
     let data = crate::resource::read_file_bytes(path)
         .with_context(|| format!("read save file {}", path.display()))?;
-    if data.len() < LEGACY_SAVE_HEADER_SIZE {
+    if data.len() < SAVE_HEADER_SIZE {
         bail!("save file too short: {}", path.display());
     }
-    let header = OriginalSaveHeader::from_file_prefix(&data, data.len())?;
-    let env = match header.layout {
-        LocalSaveLayout::LegacySplit { local_ex_data_size } => {
-            read_split_local_save(&data, &header, local_ex_data_size)
-        }
-        LocalSaveLayout::CurrentEnvelope | LocalSaveLayout::LegacyEnvelope => {
-            read_enveloped_local_save(&data, &header)
-        }
-    }
-    .with_context(|| format!("decode local save {} ({:?})", path.display(), header.layout))?;
-    Ok((header, env))
-}
-
-fn unpack_local_save_part(data: &[u8], start: usize, size: i32) -> Result<(Vec<u8>, usize)> {
-    anyhow::ensure!(size >= 0, "negative local save payload size: {size}");
-    let end = start
-        .checked_add(size as usize)
+    let header = OriginalSaveHeader::from_bytes(&data[..SAVE_HEADER_SIZE])?;
+    let data_size = header.data_size.max(0) as usize;
+    let end = SAVE_HEADER_SIZE
+        .checked_add(data_size)
         .ok_or_else(|| anyhow!("save data size overflow"))?;
     if end > data.len() {
         bail!("save payload truncated: need {}, have {}", end, data.len());
     }
-    Ok((unpack_buffer(&data[start..end])?, end))
-}
-
-fn read_enveloped_local_save(
-    data: &[u8],
-    header: &OriginalSaveHeader,
-) -> Result<OriginalLocalSaveEnvelope> {
-    let (payload, _) = unpack_local_save_part(data, header.header_size(), header.data_size)?;
-    let mut env = read_envelope(&mut Reader::new(&payload), true, header.layout.is_legacy())?;
-    if header.layout.is_legacy() {
-        env.title = header.title.clone();
-        env.message = header.message.clone();
-        env.full_message = header.full_message.clone();
-    }
-    Ok(env)
-}
-
-fn read_split_local_save(
-    data: &[u8],
-    header: &OriginalSaveHeader,
-    local_ex_data_size: i32,
-) -> Result<OriginalLocalSaveEnvelope> {
-    // This generation stores the raw VM and extra streams in separate LZSS
-    // blocks, without an envelope or selection snapshots. Metadata is in the header.
-    let (local_stream, end) = unpack_local_save_part(data, header.header_size(), header.data_size)
-        .context("unpack local stream")?;
-    let (local_ex_stream, _) = unpack_local_save_part(data, end, local_ex_data_size)
-        .context("unpack local extra stream")?;
-    Ok(OriginalLocalSaveEnvelope::from_slot_with_streams(
-        &header.to_slot(),
-        local_stream,
-        local_ex_stream,
-    ))
+    let payload = unpack_buffer(&data[SAVE_HEADER_SIZE..end])?;
+    let env = OriginalLocalSaveEnvelope::from_bytes(&payload)?;
+    Ok((header, env))
 }
 
 pub fn write_global_save_file(project_dir: &Path, global_stream: &[u8]) -> Result<()> {
@@ -1257,7 +1161,7 @@ pub fn write_global_save_file(project_dir: &Path, global_stream: &[u8]) -> Resul
     Ok(())
 }
 
-pub fn read_global_save_file(project_dir: &Path) -> Result<(OriginalGlobalSaveHeader, Vec<u8>)> {
+pub fn read_global_save_file(project_dir: &Path) -> Result<Vec<u8>> {
     let path = save_dir(project_dir).join("global.sav");
     let data = crate::resource::read_file_bytes(&path)
         .with_context(|| format!("read global save file {}", path.display()))?;
@@ -1265,6 +1169,18 @@ pub fn read_global_save_file(project_dir: &Path) -> Result<(OriginalGlobalSaveHe
         bail!("global save file too short: {}", path.display());
     }
     let header = OriginalGlobalSaveHeader::from_bytes(&data[..GLOBAL_SAVE_HEADER_SIZE])?;
+    // Siglus titles use the same global stream layout across the 1.2, 1.5,
+    // and 2.0 revisions.  Seishoujo ships a native 1.5 global.sav, so reject
+    // only versions whose stream layout is not understood by the loader.
+    let supported = (header.major_version == 2 && header.minor_version == 0)
+        || (header.major_version == 1 && matches!(header.minor_version, 2 | 5));
+    if !supported {
+        bail!(
+            "unsupported global save version {}.{}",
+            header.major_version,
+            header.minor_version
+        );
+    }
     let size = header.global_data_size.max(0) as usize;
     let end = GLOBAL_SAVE_HEADER_SIZE
         .checked_add(size)
@@ -1276,8 +1192,7 @@ pub fn read_global_save_file(project_dir: &Path) -> Result<(OriginalGlobalSaveHe
             data.len()
         );
     }
-    let payload = unpack_buffer(&data[GLOBAL_SAVE_HEADER_SIZE..end])?;
-    Ok((header, payload))
+    unpack_buffer(&data[GLOBAL_SAVE_HEADER_SIZE..end])
 }
 
 /// Write the original per-scene read-flag file (`savedata/read.sav`).
@@ -1362,11 +1277,15 @@ pub fn read_read_save_file(project_dir: &Path) -> Result<Vec<(String, Vec<u8>)>>
     Ok(rows)
 }
 
-pub fn write_config_save_file(project_dir: &Path, config_stream: &[u8]) -> Result<()> {
+pub fn write_config_save_file(
+    project_dir: &Path,
+    minor_version: i32,
+    config_stream: &[u8],
+) -> Result<()> {
     let packed = pack_buffer(config_stream);
     let header = OriginalConfigSaveHeader {
         major_version: 1,
-        minor_version: 4,
+        minor_version,
         config_data_size: packed.len() as i32,
     };
     let path = save_dir(project_dir).join("config.sav");
@@ -1389,7 +1308,7 @@ pub fn read_config_save_file(project_dir: &Path) -> Result<(OriginalConfigSaveHe
         bail!("config save file too short: {}", path.display());
     }
     let header = OriginalConfigSaveHeader::from_bytes(&data[..CONFIG_SAVE_HEADER_SIZE])?;
-    if header.major_version != 1 || header.minor_version < 0 {
+    if header.major_version != 1 || !matches!(header.minor_version, 1..=4) {
         bail!(
             "unsupported config save version {}.{}",
             header.major_version,
@@ -1412,7 +1331,7 @@ pub fn read_config_save_file(project_dir: &Path) -> Result<(OriginalConfigSaveHe
 }
 
 pub fn pack_buffer(src: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + src.len() + src.len().div_ceil(8));
+    let mut out = Vec::with_capacity(8 + src.len() + (src.len() + 7) / 8);
     push_u32(&mut out, 0);
     push_u32(&mut out, src.len() as u32);
     for chunk in src.chunks(8) {
@@ -1530,10 +1449,134 @@ fn push_u32(out: &mut Vec<u8>, v: u32) {
 }
 
 fn push_str_len(out: &mut Vec<u8>, s: &str) {
+    if s.is_empty() {
+        push_i32(out, 0);
+        return;
+    }
     let utf16: Vec<u16> = s.encode_utf16().collect();
     push_i32(out, utf16.len().min(i32::MAX as usize) as i32);
     for ch in utf16 {
         out.extend_from_slice(&ch.to_le_bytes());
+    }
+}
+
+#[cfg(test)]
+mod writer_fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn padded_elements_match_scalar_format_including_truncation() {
+        for count in [0, 1, 12, 31, 32, 40] {
+            let codes: Vec<_> = (0..count).map(|i| -1000 + i as i32).collect();
+            let mut expected = vec![0xaa];
+            for i in 0..31 {
+                push_i32(&mut expected, codes.get(i).copied().unwrap_or(0));
+            }
+            push_i32(&mut expected, codes.len().min(31) as i32);
+            let mut writer = OriginalStreamWriter::new();
+            writer.push_raw(&[0xaa]);
+            writer.push_element(&codes);
+            assert_eq!(writer.into_inner(), expected);
+        }
+        let mut writer = OriginalStreamWriter::new();
+        writer.push_empty_element();
+        assert_eq!(writer.into_inner(), vec![0; 128]);
+    }
+
+    #[test]
+    fn padded_lists_keep_absolute_jumps_integer_wrapping_and_utf16() {
+        let ints = [i64::MIN, -1, 0, 1, i64::MAX];
+        let strings: Vec<String> = ["", "ASCII", "中文", "𝄞", "e\u{301}"]
+            .map(String::from)
+            .into();
+        for len in [0, 2, 5, 1000] {
+            let mut writer = OriginalStreamWriter::new();
+            writer.push_raw(&[0xaa, 0xbb, 0xcc]);
+            writer.push_fixed_i32_list(&ints, len);
+            writer.push_fixed_str_list(&strings, len);
+            let mut expected = vec![0xaa, 0xbb, 0xcc];
+            let jump = expected.len();
+            push_i32(&mut expected, 0);
+            push_i32(&mut expected, len as i32);
+            for i in 0..len {
+                push_i32(&mut expected, ints.get(i).copied().unwrap_or(0) as i32);
+            }
+            let end = expected.len() as i32;
+            patch_i32(&mut expected, jump, end);
+            let jump = expected.len();
+            push_i32(&mut expected, 0);
+            push_i32(&mut expected, len as i32);
+            for i in 0..len {
+                let units: Vec<_> = strings
+                    .get(i)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .encode_utf16()
+                    .collect();
+                push_i32(&mut expected, units.len() as i32);
+                for unit in units {
+                    expected.extend_from_slice(&unit.to_le_bytes());
+                }
+            }
+            let end = expected.len() as i32;
+            patch_i32(&mut expected, jump, end);
+            assert_eq!(writer.into_inner(), expected, "fixed length {len}");
+        }
+    }
+
+    #[test]
+    fn legacy_metadata_only_placeholders_are_not_loadable_slots() {
+        let empty = SaveSlotState::default();
+        let env = OriginalLocalSaveEnvelope::empty_from_slot(&empty);
+        let packed = pack_buffer(&env.to_bytes());
+        assert_eq!(packed.len() as i32, METADATA_ONLY_PLACEHOLDER_PACKED_SIZE);
+
+        let placeholder = OriginalSaveHeader::from_slot(&empty, packed.len());
+        assert!(!placeholder.to_slot().exist);
+
+        let stamped = OriginalSaveHeader {
+            year: 2026,
+            month: 9,
+            day: 16,
+            ..placeholder
+        };
+        assert!(stamped.to_slot().exist);
+    }
+
+    #[test]
+    fn zero_fixed_array_boundary_keeps_contiguous_values() {
+        let bytes = [
+            0, 0, 0, 0, // No jump table for this inline array.
+            2, 0, 0, 0, // Two values.
+            17, 0, 0, 0, 29, 0, 0, 0, 91, 0, 0, 0, // Following field.
+        ];
+        let mut unrelated = OriginalStreamReader::new(&bytes);
+        assert!(unrelated.fixed_i32_list().is_err());
+
+        let mut rd = OriginalStreamReader::new(&bytes);
+        rd.allow_inline_fixed_array_jumps();
+        assert_eq!(rd.fixed_i32_list().unwrap(), [17, 29]);
+        assert_eq!(rd.i32().unwrap(), 91);
+
+        let mut exact = OriginalStreamReader::new(&bytes);
+        assert!(exact.fixed_items_exact(|rd| rd.i32()).is_err());
+        let mut exact = OriginalStreamReader::new(&bytes);
+        exact.allow_inline_fixed_array_jumps();
+        assert_eq!(exact.fixed_items_exact(|rd| rd.i32()).unwrap(), [17, 29]);
+        assert_eq!(exact.i32().unwrap(), 91);
+
+        let mut wrong_boundary = bytes;
+        wrong_boundary[0] = 20;
+        let mut exact = OriginalStreamReader::new(&wrong_boundary);
+        exact.allow_inline_fixed_array_jumps();
+        assert!(exact.fixed_items_exact(|rd| rd.i32()).is_err());
+
+        let mut malformed = OriginalStreamReader::new(&[
+            24, 0, 0, 0, // Boundary past the stream.
+            1, 0, 0, 0, 17, 0, 0, 0,
+        ]);
+        malformed.allow_inline_fixed_array_jumps();
+        assert!(malformed.fixed_i32_list().is_err());
     }
 }
 
@@ -1612,10 +1655,15 @@ impl<'a> Reader<'a> {
     }
 
     fn str_len(&mut self) -> Result<String> {
-        let offset = self.pos;
         let len = self.i32()?;
+        // `C_stream::push_str_len` writes -1 for a null TSTR, which the native
+        // `pop_str_len` reads back as an empty string. Native saves use it for
+        // strings the game never assigned (e.g. an unset font name).
+        if len == -1 {
+            return Ok(String::new());
+        }
         if len < 0 {
-            bail!("negative string length {} at byte offset {}", len, offset);
+            bail!("negative string length {} at offset {}", len, self.pos - 4);
         }
         let len = len as usize;
         let bytes = self.take(len * 2)?;
@@ -1652,241 +1700,3 @@ const TPC_ANGOU_TABLE: [u8; 256] = [
     0xf0, 0xa1, 0xe0, 0x30, 0x44, 0x00, 0x83, 0xc4, 0x08, 0x85, 0xc0, 0x75, 0x56, 0x8b, 0x1d, 0xd0,
     0xb0, 0x43, 0x00, 0x85, 0xff, 0x76, 0x49, 0x81, 0xff, 0x00, 0x00, 0x04, 0x00, 0x6a, 0x00, 0x76,
 ];
-
-#[cfg(test)]
-mod local_layout_tests {
-    use super::*;
-
-    fn local_prefix(legacy: bool, voice: i32, font: &str) -> (Vec<u8>, usize) {
-        let mut w = OriginalStreamWriter::new();
-        // Exercise absolute array jumps with a nonzero header length.
-        w.push_padding(19);
-        let start = w.position();
-        if !legacy {
-            w.push_str(font);
-        }
-        w.push_i32(voice);
-        w.push_padding(if legacy { 340 } else { 352 });
-        w.push_i32(2);
-        w.push_i32(-1);
-        w.push_i32(123);
-        w.push_i32(1);
-        w.push_str("stack value");
-        w.push_i32(1);
-        w.push_i32(0);
-        w.push_padding(12 + 76);
-        w.push_str("fog");
-        w.push_padding(44 + 8);
-        for _ in 0..7 {
-            w.push_fixed_i32_list(&[1, -1, 3], 3);
-        }
-        (w.into_inner(), start)
-    }
-
-    #[test]
-    fn early_local_layout_skips_buttons_and_has_no_message_or_font_string() {
-        for button_count in [0, 19, 32] {
-            let mut w = OriginalStreamWriter::new();
-            w.push_padding(23);
-            let start = w.position();
-            w.push_padding(button_count);
-            w.push_i32(-1); // Current voice, not a string length.
-            w.push_padding(328);
-            for _ in 0..3 {
-                w.push_i32(0);
-            }
-            w.push_padding(12 + 76);
-            w.push_str("");
-            w.push_padding(44 + 8);
-            for _ in 0..7 {
-                w.push_fixed_i32_list(&[3, 5], 2);
-            }
-            let mut bytes = w.into_inner();
-            let mut rd = OriginalStreamReader::new(&bytes);
-            rd.skip(start).unwrap();
-            rd.detect_early_local_layout(button_count);
-            assert!(rd.layout.uses_early_records() && (rd.layout != NativeLocalLayout::Current));
-            assert_eq!(rd.remaining().len(), bytes.len() - start);
-            rd.skip(button_count).unwrap();
-            rd.detect_local_layout().unwrap();
-            assert_eq!(rd.i32().unwrap(), -1);
-
-            bytes.pop();
-            let mut rd = OriginalStreamReader::new(&bytes);
-            rd.skip(start).unwrap();
-            rd.detect_early_local_layout(button_count);
-            assert!(!rd.layout.uses_early_records());
-        }
-    }
-
-    #[test]
-    fn split_header_loads_both_streams_and_preserves_them_on_metadata_update() {
-        let local = vec![17; 2048];
-        let extra = vec![3, 7, 0, 9];
-        let packed_local = pack_buffer(&local);
-        let packed_extra = pack_buffer(&extra);
-        let mut header = OriginalSaveHeader {
-            layout: LocalSaveLayout::LegacySplit {
-                local_ex_data_size: packed_extra.len() as i32,
-            },
-            data_size: packed_local.len() as i32,
-            title: "saved scene".into(),
-            message: "saved message".into(),
-            year: 2013,
-            month: 7,
-            day: 26,
-            ..Default::default()
-        };
-
-        let mut bytes = header.to_bytes();
-        assert_eq!(bytes.len(), 3120);
-        bytes.extend_from_slice(&packed_local);
-        bytes.extend_from_slice(&packed_extra);
-        let dir =
-            std::env::temp_dir().join(format!("siglus-split-save-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("0001.sav");
-        fs::write(&path, &bytes).unwrap();
-        let (restored_header, env) = read_local_save_file(&path).unwrap();
-        assert_eq!(restored_header.header_size(), 3120);
-        assert_eq!(env.title, header.title);
-        assert_eq!(env.full_message, header.message);
-        assert_eq!(env.save_id[..3], [2013, 7, 26]);
-        assert_eq!(env.local_stream, local);
-        assert_eq!(env.local_ex_stream, extra);
-        // Header caches reconstruct the latest header type. Preserve the
-        // original layout and both lengths when applying that metadata.
-        let mut updated = OriginalSaveHeader {
-            comment: "edited".into(),
-            ..Default::default()
-        };
-
-        write_header_in_place(&path, &updated).unwrap();
-        let after = fs::read(&path).unwrap();
-        assert_eq!(after.len(), bytes.len());
-        assert_eq!(&after[3112..], &bytes[3112..]);
-        let (restored_header, env) = read_local_save_file(&path).unwrap();
-        assert_eq!(restored_header.comment, "edited");
-        assert_eq!(env.local_stream, local);
-        assert_eq!(env.local_ex_stream, extra);
-        // A missing byte in either stream must not trigger a fallback to a
-        // different header and report a misleading LZSS error.
-        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
-        assert!(
-            read_local_save_file(&path)
-                .unwrap_err()
-                .to_string()
-                .contains("truncated local save layout")
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn legacy_header_and_envelope_load_and_metadata_update_preserves_payload() {
-        // The early native envelope stores only IDs and streams, including its
-        // selection snapshots. Text metadata exists only in the 3116-byte header.
-        let mut payload = Vec::new();
-        for index in 0..2u16 {
-            for value in [2022, 6, 6, 18, 24, index, 740] {
-                push_u16(&mut payload, value);
-            }
-            push_i32(&mut payload, 3);
-            payload.extend_from_slice(&[index as u8, 7, 9]);
-            push_i32(&mut payload, 1024);
-            payload.extend_from_slice(&[4, 5]);
-            payload.resize(payload.len() + 1022, 0);
-            if index == 0 {
-                push_i32(&mut payload, 1);
-            }
-        }
-        let packed = pack_buffer(&payload);
-        let mut header = Vec::new();
-        for value in [1, 0, 2022, 6, 6, 1, 18, 24, 0, 740] {
-            push_i32(&mut header, value);
-        }
-        for value in ["saved scene", "saved message", "comment", "comment2"] {
-            push_utf16_fixed(&mut header, value, 256);
-        }
-        for value in 0..256 {
-            push_i32(&mut header, value);
-        }
-        push_i32(&mut header, packed.len() as i32);
-        assert_eq!(header.len(), 3116);
-        let mut bytes = header;
-        bytes.extend_from_slice(&packed);
-        assert!(bytes.len() > SAVE_HEADER_SIZE);
-        let dir =
-            std::env::temp_dir().join(format!("siglus-early-save-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("0001.sav");
-        fs::write(&path, &bytes).unwrap();
-        let (header, env) = read_local_save_file(&path).unwrap();
-        assert!(header.layout.is_legacy());
-        assert_eq!(header.flag[255], 255);
-        assert_eq!(env.title, "saved scene");
-        assert_eq!(env.full_message, "saved message");
-        assert_eq!(env.local_stream, [0, 7, 9]);
-        assert_eq!(env.local_ex_stream.len(), 1024);
-        assert_eq!(&env.local_ex_stream[..2], &[4, 5]);
-        assert_eq!(env.sel_saves.len(), 1);
-        assert_eq!(env.sel_saves[0].local_stream, [1, 7, 9]);
-        assert_eq!(env.sel_saves[0].save_id[5], 1);
-        // Match the cache path: it reconstructs a current-format header.
-        let mut updated = OriginalSaveHeader {
-            comment: "edited".to_owned(),
-            ..Default::default()
-        };
-
-        write_header_in_place(&path, &updated).unwrap();
-        let after = fs::read(&path).unwrap();
-        assert_eq!(after.len(), bytes.len());
-        assert_eq!(&after[3116..], &bytes[3116..]);
-        let (header, env) = read_local_save_file(&path).unwrap();
-        assert_eq!(header.comment, "edited");
-        assert_eq!(env.local_stream, [0, 7, 9]);
-        let modern_path = dir.join("0002.sav");
-        let slot = SaveSlotState::default();
-        let mut modern =
-            OriginalLocalSaveEnvelope::from_slot_with_streams(&slot, vec![1, 2], vec![3]);
-        modern.full_message = "complete message".to_owned();
-        write_local_save_file(&modern_path, &slot, &modern).unwrap();
-        let (header, restored) = read_local_save_file(&modern_path).unwrap();
-        assert!(!header.layout.is_legacy());
-        assert_eq!(restored.full_message, modern.full_message);
-        assert_eq!(restored.local_stream, modern.local_stream);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn local_layout_uses_boundaries_not_voice_number_as_string_length() {
-        for legacy in [false, true] {
-            for voice in [-1, 0, 1, 240] {
-                for font in ["", "Test Font"] {
-                    let (bytes, start) = local_prefix(legacy, voice, font);
-                    let mut rd = OriginalStreamReader::new(&bytes);
-                    rd.skip(start).unwrap();
-                    let remaining = rd.remaining().len();
-                    rd.detect_local_layout().unwrap();
-                    assert_eq!((rd.layout != NativeLocalLayout::Current), legacy);
-                    assert_eq!(rd.remaining().len(), remaining);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn local_layout_rejects_truncated_or_invalid_flag_boundaries() {
-        for legacy in [false, true] {
-            let (mut bytes, start) = local_prefix(legacy, -1, "");
-            let boundary = bytes.len() - 20;
-            bytes[boundary..boundary + 4].copy_from_slice(&0i32.to_le_bytes());
-            let mut rd = OriginalStreamReader::new(&bytes);
-            rd.skip(start).unwrap();
-            assert!(rd.detect_local_layout().is_err());
-            bytes.truncate(boundary);
-            let mut rd = OriginalStreamReader::new(&bytes);
-            rd.skip(start).unwrap();
-            assert!(rd.detect_local_layout().is_err());
-        }
-    }
-}

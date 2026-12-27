@@ -19,45 +19,24 @@ use siglus_assets::scene_pck::{ScenePck, ScenePckDecodeOptions};
 
 use crate::render::Renderer;
 use crate::runtime::forms::syscom as syscom_form;
+#[cfg(target_vendor = "apple")]
+use crate::runtime::globals::GameWipe;
 use crate::runtime::globals::{
     SyscomPendingProc, SyscomPendingProcKind, SystemMessageBoxButton, SystemMessageBoxModalState,
-    WipeState,
 };
 use crate::runtime::input::{VmKey, VmMouseButton};
 use crate::runtime::wait::VmWait;
-use crate::runtime::{BacklogWipe, CommandContext, FrameCaptureBackendRef, ProcKind, native_ui};
+use crate::runtime::{CommandContext, FrameCaptureBackendRef, ProcKind, native_ui};
 use crate::scene_stream::SceneStream;
 use crate::vm::{SceneVm, VmConfig};
 
 const FRAME_INTERVAL_MS: u32 = 16;
-
-// The Switch shell can persist these markers even when a startup abort occurs
-// before Rust's normal stderr is usable. Keep the instrumentation out of every
-// other target and at the actual fallible/allocation boundaries.
-#[cfg(target_os = "horizon")]
-macro_rules! switch_startup_marker {
-    ($message:expr) => {
-        crate::switch_host::report_switch_marker($message)
-    };
-}
-#[cfg(target_os = "vita")]
-unsafe extern "C" {
-    fn siglus_vita_log_marker(message: *const u8);
-}
-#[cfg(target_os = "vita")]
-macro_rules! switch_startup_marker {
-    ($message:expr) => {
-        unsafe { siglus_vita_log_marker($message.as_ptr()) }
-    };
-}
-#[cfg(not(any(target_os = "horizon", target_os = "vita")))]
-macro_rules! switch_startup_marker {
-    ($message:expr) => {};
-}
+const RETURN_TO_MENU_SE: i64 = 6;
 
 #[derive(Debug, Clone)]
 pub struct SiglusHostConfig {
     pub project_dir: PathBuf,
+    pub cache_dir: Option<PathBuf>,
     pub scene_name: Option<String>,
     pub scene_id: Option<usize>,
     pub width: Option<u32>,
@@ -68,6 +47,7 @@ impl SiglusHostConfig {
     pub fn new(project_dir: PathBuf) -> Self {
         Self {
             project_dir,
+            cache_dir: None,
             scene_name: None,
             scene_id: None,
             width: None,
@@ -80,61 +60,11 @@ impl SiglusHostConfig {
 struct BootConfig {
     start_scene: String,
     start_z: i32,
-    menu_scene: String,
+    menu_scene: Option<String>,
     menu_z: i32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProcType {
-    Script,
-    StartWarning,
-    SyscomWarning,
-    MsgBack,
-    BacklogLoad([u16; 7]),
-    BacklogWipe(BacklogWipe),
-    ReturnToMenu,
-    GameEndWipe,
-    Disp,
-    EndGame,
-    GameTimerStart,
-    TimeWait,
-}
-
-#[derive(Debug, Clone)]
-struct ProcFrame {
-    ty: ProcType,
-    option: i32,
-    deadline_frame: Option<u32>,
-}
-
-#[derive(Debug, Default)]
-struct ProcFlow {
-    stack: Vec<ProcFrame>,
-    booted_menu: bool,
-    pending_syscom_proc: Option<SyscomPendingProc>,
-}
-
-impl ProcFlow {
-    fn push(&mut self, ty: ProcType, option: i32) {
-        self.stack.push(ProcFrame {
-            ty,
-            option,
-            deadline_frame: None,
-        });
-    }
-
-    fn pop(&mut self) {
-        let _ = self.stack.pop();
-    }
-
-    fn top(&self) -> Option<&ProcFrame> {
-        self.stack.last()
-    }
-
-    fn top_mut(&mut self) -> Option<&mut ProcFrame> {
-        self.stack.last_mut()
-    }
-}
+use crate::runtime::flow::{HostFlowSnapshot, ProcFlow, ProcType};
 
 /// Button values follow SYSTEM.MESSAGEBOX_* VM semantics.
 #[repr(i32)]
@@ -197,6 +127,7 @@ impl native_ui::NativeUiBackend for CNativeUiBackend {
 
 pub struct SiglusHost {
     config: SiglusHostConfig,
+    base_canvas_size: (u32, u32),
     boot: BootConfig,
     flow: ProcFlow,
     renderer: Rc<RefCell<Renderer>>,
@@ -206,10 +137,14 @@ pub struct SiglusHost {
     script_resume_after_redraw: bool,
     suppress_render_once: bool,
     syscom_suspended_waits: Vec<(usize, VmWait, String)>,
+    #[cfg(any(feature = "nfs", feature = "smb"))]
+    network_mount: Option<game_network::fs::Mount>,
+    host_paused_at: Option<Instant>,
     pending_exit: bool,
     last_step: Option<Instant>,
-    #[cfg(any(feature="nfs", feature="smb"))]
-    network_mount:Option<game_network::fs::Mount>,
+    last_platform_window: Option<(i64, i64)>,
+    last_platform_cursor_visible: Option<bool>,
+    last_mouse_move_at: Instant,
 }
 
 fn find_scene_pck_for_host(project_dir: &Path) -> Result<PathBuf> {
@@ -262,44 +197,47 @@ impl SiglusHost {
     pub fn new_with_resources(mut config:SiglusHostConfig,renderer:Renderer, source:game_network::Directory,user_root:&std::path::Path)->anyhow::Result<Self> {
         let mount=game_network::fs::Mount::from_directory(source,user_root)?;
         config.project_dir=mount.path().to_owned();
-        let mut host=Self::new_with_renderer_sync(config,renderer)?;
+        let mut host=pollster::block_on(Self::new_with_renderer(config, renderer))?;
         host.network_mount=Some(mount);
         Ok(host)
     }
 
     pub async fn new_with_renderer(config: SiglusHostConfig, renderer: Renderer) -> Result<Self> {
-        Self::new_with_renderer_sync(config, renderer)
-    }
-
-    /// Synchronous constructor for native hosts which own their event loop and
-    /// do not use a desktop async executor (Horizon/libnx in particular).
-    pub fn new_with_renderer_sync(config: SiglusHostConfig, renderer: Renderer) -> Result<Self> {
-        #[cfg(any(feature="nfs",feature="smb"))]
-        if game_network::fs::is_remote(config.project_dir.as_path()) {
-            game_network::fs::user_root(config.project_dir.as_path())?.ok_or_else(||anyhow::anyhow!("network runtime requires an explicit local user root"))?;
+        #[cfg(any(feature = "nfs", feature = "smb"))]
+        if game_network::fs::is_remote(&config.project_dir) {
+            game_network::fs::user_root(&config.project_dir)?
+                .context("network runtime requires an explicit local user root")?;
         }
+        crate::resource::invalidate_game_path_cache(&config.project_dir);
+        let adapter_description = renderer.adapter_description.clone();
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let preloaded_emote_key = crate::emote_key::preload_emote_key_with_cache(&config.project_dir, config.cache_dir.as_deref());
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let preloaded_emote_key =
+            load_key_toml_config(&config.project_dir)?.and_then(|cfg| cfg.emote_key);
 
-        switch_startup_marker!(b"siglus_switch: host initial-size begin\n\0");
         let initial_size = Self::resolve_initial_size(&config);
-        switch_startup_marker!(b"siglus_switch: host initial-size complete\n\0");
-        switch_startup_marker!(b"siglus_switch: host boot-config begin\n\0");
         let boot = Self::resolve_boot_config(&config);
-        switch_startup_marker!(b"siglus_switch: host boot-config complete\n\0");
         let mut flow = ProcFlow::default();
         flow.push(ProcType::Script, 0);
         flow.push(ProcType::StartWarning, 0);
-        let chihaya_display_adapter_name = renderer.adapter_name();
         let renderer = Rc::new(RefCell::new(renderer));
-        switch_startup_marker!(b"siglus_switch: host vm-init begin\n\0");
         let mut vm = Self::init_vm(&config, &boot, initial_size)?;
-        switch_startup_marker!(b"siglus_switch: host vm-init complete\n\0");
-        vm.ctx.globals.system.chihaya_display_adapter_name = chihaya_display_adapter_name;
+        vm.ctx
+            .globals
+            .system
+            .spec_info
+            .push_str(&format!("\nGPU: {adapter_description}"));
+        if preloaded_emote_key.is_some() {
+            vm.ctx.emote_key = preloaded_emote_key;
+        }
         let capture_backend: FrameCaptureBackendRef = renderer.clone();
         vm.ctx.set_frame_capture_backend(Some(capture_backend));
         Ok(Self {
             #[cfg(any(feature="nfs", feature="smb"))]
             network_mount:None,
             config,
+            base_canvas_size: initial_size,
             boot,
             flow,
             renderer,
@@ -309,8 +247,12 @@ impl SiglusHost {
             script_resume_after_redraw: false,
             suppress_render_once: false,
             syscom_suspended_waits: Vec::new(),
+            host_paused_at: None,
             pending_exit: false,
             last_step: None,
+            last_platform_window: None,
+            last_platform_cursor_visible: None,
+            last_mouse_move_at: Instant::now(),
         })
     }
 
@@ -333,6 +275,37 @@ impl SiglusHost {
             .ctx
             .submit_native_messagebox_result(request_id, value);
         self.script_needs_pump = true;
+    }
+
+    pub fn set_platform_request_callback(
+        &mut self,
+        callback: Option<crate::runtime::platform::RequestCallback>,
+        user_data: *mut c_void,
+    ) {
+        self.vm.ctx.platform.set_callback(callback, user_data);
+    }
+
+    pub(crate) fn set_log_sink(&mut self, sink: crate::runtime::platform::LogSink) {
+        self.vm.ctx.platform.log = sink;
+    }
+
+    pub fn submit_platform_response(&mut self, operation: &str, argument: &str) -> Result<bool> {
+        let handled = match operation {
+            "siglus_capture_file" => {
+                syscom_form::complete_capture_file_dialog(&mut self.vm.ctx, argument)?
+            }
+            "siglus_tweet"
+            | "siglus_joypad_config"
+            | "siglus_font_config"
+            | "siglus_movie_config" => {
+                syscom_form::complete_host_dialog(&mut self.vm.ctx, operation, argument)?
+            }
+            _ => false,
+        };
+        if handled {
+            self.script_needs_pump = true;
+        }
+        Ok(handled)
     }
 
     pub fn resize(&mut self, width: u32, height: u32, scale_factor: f32) {
@@ -378,13 +351,12 @@ impl SiglusHost {
         (self.vm.ctx.screen_w.max(1), self.vm.ctx.screen_h.max(1))
     }
 
-    /// On-demand accounting for movie frames and decoded PCM retained by the VM.
-    pub fn movie_memory_stats(&self) -> crate::movie::MovieMemoryStats {
-        self.vm.ctx.movie.debug_memory_stats()
-    }
-
-    pub fn debug_status_summary(&mut self) -> String {
-        let blocked = self.vm.is_blocked();
+    pub fn debug_status_summary(&self) -> String {
+        // Checking an elapsed wait can clear it. Only the frame pump may
+        // advance that state, otherwise it can miss the wakeup.
+        let wait = &self.vm.ctx.wait;
+        let blocked =
+            wait.waiting_for_key() || wait.needs_runtime_poll() || wait.system_modal_active();
         let movie_playing = self.vm.ctx.globals.mov.playing;
         let movie_file = self.vm.ctx.globals.mov.file_name.clone();
         let movie_timer = self.vm.ctx.globals.mov.timer_ms;
@@ -405,105 +377,155 @@ impl SiglusHost {
         )
     }
 
-    fn native_messagebox_pending(&self) -> bool {
-        self.vm
-            .ctx
-            .globals
-            .system
-            .messagebox_modal
-            .as_ref()
-            .map(|modal| modal.native_pending)
-            .unwrap_or(false)
-    }
-
-    fn proc_top_needs_poll(top: Option<ProcType>, modal_open: bool, msg_back_open: bool) -> bool {
-        match top {
-            Some(
-                ProcType::GameEndWipe
-                | ProcType::BacklogLoad(_)
-                | ProcType::BacklogWipe(_)
-                | ProcType::TimeWait
-                | ProcType::StartWarning
-                | ProcType::Disp
-                | ProcType::ReturnToMenu
-                | ProcType::EndGame
-                | ProcType::GameTimerStart,
-            ) => true,
-            Some(ProcType::SyscomWarning) => !modal_open,
-            Some(ProcType::MsgBack) => !msg_back_open,
-            Some(ProcType::Script) | None => false,
-        }
-    }
-
-    fn proc_needs_poll(&self) -> bool {
-        Self::proc_top_needs_poll(
-            self.flow.top().map(|frame| frame.ty),
-            self.vm.ctx.globals.system.messagebox_modal.is_some(),
-            self.vm.ctx.globals.syscom.msg_back_open,
-        )
-    }
-
     /// Step one frame and present when needed. Returns true if the engine requested exit.
     pub fn step(&mut self, dt_ms: u32) -> Result<bool> {
-        let _ = dt_ms;
-        self.last_step = Some(Instant::now());
+        let _perf = crate::perf_trace::Span::new("host.step");
         if self.pending_exit {
             return Ok(true);
         }
-        if self.native_messagebox_pending() {
+        if self.host_paused_at.is_some()
+            || self.vm.ctx.globals.system.messagebox_modal.as_ref().is_some_and(|modal| modal.native_pending)
+        {
             return Ok(false);
         }
+        let _ = dt_ms;
+        self.last_step = Some(Instant::now());
         if self.script_needs_pump
+            || self.vm.ctx.globals.syscom.pending_proc.is_some()
             || self.vm.ctx.wait.needs_runtime_poll()
-            || self.proc_needs_poll()
+            || self
+                .flow
+                .top()
+                .is_some_and(|p| matches!(p.ty, ProcType::Native | ProcType::GameEndWipe | ProcType::TimeWait))
         {
-            #[cfg(target_os = "vita")]
-            let start = Instant::now();
             self.pump_vm()?;
-            #[cfg(target_os = "vita")]
-            crate::render::vita_stats::phase(crate::render::vita_stats::PUMP, start);
         }
-        // eng_main.cpp checks game_end_flag before the presentation phase.
         if self.pending_exit {
             return Ok(true);
         }
+        self.apply_platform_window_state();
         self.redraw()?;
         // An idle script/proc stack is not END_GAME. Platform hosts destroy
         // the session on true, so report only an explicit exit request.
         Ok(self.pending_exit)
     }
 
-    pub fn mouse_move(&mut self, x: f64, y: f64) {
-        if self.native_messagebox_pending() {
-            return;
+    pub fn set_host_paused(&mut self, paused: bool) {
+        if paused {
+            if self.host_paused_at.is_some() {
+                return;
+            }
+            self.host_paused_at = Some(Instant::now());
+            self.vm.ctx.globals.system.active_flag = false;
+            self.vm.ctx.input.clear_all();
+            self.vm.ctx.script_input.clear_all();
+        } else if let Some(start) = self.host_paused_at.take() {
+            let delta = start.elapsed();
+            self.vm.ctx.resume_host_clock(delta);
+            for (_, wait, _) in &mut self.syscom_suspended_waits {
+                if let Some(until) = &mut wait.until {
+                    *until += delta;
+                }
+            }
+            self.vm.ctx.globals.system.active_flag = true;
+            self.script_needs_pump = true;
         }
+        self.vm.ctx.movie.pause_host_movie(paused);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::aether_audio_bridge::set_host_paused(paused);
+    }
+
+    pub fn mouse_move(&mut self, x: f64, y: f64) {
+        self.last_mouse_move_at = Instant::now();
         self.vm
             .ctx
             .on_mouse_move(x.round() as i32, y.round() as i32);
         self.script_needs_pump = true;
     }
 
-    pub fn mouse_down(&mut self, button: VmMouseButton) {
-        if self.native_messagebox_pending() {
+    fn apply_platform_window_state(&mut self) {
+        use crate::runtime::forms::codes::syscom_op::*;
+        let ctx = &mut self.vm.ctx;
+        if !ctx.platform.available() {
             return;
         }
+        let config = |key, default| {
+            ctx.globals
+                .syscom
+                .config_int
+                .get(&key)
+                .copied()
+                .unwrap_or(default)
+        };
+        let mode = config(GET_WINDOW_MODE, 0);
+        let size_mode = config(GET_WINDOW_MODE_SIZE, 0);
+        if self.last_platform_window != Some((mode, size_mode)) {
+            let (width, height) = match size_mode {
+                1 => (640, 480),
+                2 => (800, 600),
+                3 => (1024, 768),
+                4 => (1280, 720),
+                5 => (1366, 768),
+                6 => (1600, 900),
+                7 => (1920, 1080),
+                _ => (ctx.screen_w, ctx.screen_h),
+            };
+            ctx.platform.request(
+                "siglus_window_state",
+                &[
+                    ("mode", &mode.to_string()),
+                    ("width", &width.to_string()),
+                    ("height", &height.to_string()),
+                ],
+            );
+            self.last_platform_window = Some((mode, size_mode));
+        }
+        let script = &ctx.globals.script;
+        let hide_on = if script.mouse_cursor_hide_onoff >= 0 {
+            script.mouse_cursor_hide_onoff
+        } else {
+            config(GET_MOUSE_CURSOR_HIDE_ONOFF, 0)
+        };
+        let hide_time = if script.mouse_cursor_hide_time >= 0 {
+            script.mouse_cursor_hide_time
+        } else {
+            config(GET_MOUSE_CURSOR_HIDE_TIME, 5000)
+        };
+        let visible = !script.cursor_disp_off
+            && !(hide_on != 0
+                && hide_time > 0
+                && self.last_mouse_move_at.elapsed().as_millis() >= hide_time as u128);
+        ctx.globals.script.cursor_runtime_visible = visible;
+        let native_visible =
+            visible && !(ctx.has_active_custom_mouse_cursor() && ctx.input.has_mouse_position());
+        if self.last_platform_cursor_visible != Some(native_visible) {
+            ctx.platform.request(
+                "siglus_cursor_visible",
+                &[("visible", if native_visible { "1" } else { "0" })],
+            );
+            self.last_platform_cursor_visible = Some(native_visible);
+        }
+    }
+
+    pub fn mouse_down(&mut self, button: VmMouseButton) {
         self.vm.ctx.on_mouse_down(button);
         self.script_needs_pump = true;
     }
 
     pub fn mouse_up(&mut self, button: VmMouseButton) {
-        if self.native_messagebox_pending() {
-            return;
-        }
         self.vm.ctx.on_mouse_up(button);
         self.script_needs_pump = true;
     }
 
     pub fn mouse_wheel(&mut self, delta_y: i32) {
-        if self.native_messagebox_pending() {
-            return;
-        }
         self.vm.ctx.on_mouse_wheel(delta_y);
+        self.script_needs_pump = true;
+    }
+
+    pub fn cancel_pointer(&mut self) {
+        self.vm.ctx.input.clear_mouse();
+        self.vm.ctx.globals.selbtn.pressed_index = None;
+        self.vm.ctx.globals.selbtn.pressed_inside = false;
         self.script_needs_pump = true;
     }
 
@@ -518,9 +540,6 @@ impl SiglusHost {
     }
 
     pub fn key_down(&mut self, key: VmKey) {
-        if self.native_messagebox_pending() {
-            return;
-        }
         self.vm.ctx.on_key_down(key);
         self.script_needs_pump = true;
     }
@@ -561,21 +580,7 @@ impl SiglusHost {
     }
 
     pub fn key_up(&mut self, key: VmKey) {
-        if self.native_messagebox_pending() {
-            return;
-        }
         self.vm.ctx.on_key_up(key);
-        self.script_needs_pump = true;
-    }
-
-    /// Record a native controller edge without converting it into keyboard
-    /// activity. Platform backends may additionally send a compatibility key,
-    /// but should call this last so JOYPAD remains the active input family.
-    pub fn joypad_button(&mut self, button: usize, down: bool) {
-        if self.native_messagebox_pending() {
-            return;
-        }
-        self.vm.ctx.on_joypad_button(button, down);
         self.script_needs_pump = true;
     }
 
@@ -585,15 +590,21 @@ impl SiglusHost {
         }
     }
 
+    pub fn joypad_button(&mut self, button: usize, pressed: bool) {
+        if self.vm.ctx.globals.system.messagebox_modal.as_ref().is_some_and(|modal| modal.native_pending) {
+            return;
+        }
+        self.vm.ctx.on_joypad_button(button, pressed);
+        self.vm.ctx.sync_script_input_from_runtime();
+        self.script_needs_pump = true;
+    }
+
     /// Mobile host key entry point with desktop `KeyboardInput` semantics:
     /// mapped platform codes go to `on_key_down` (repeat presses of
     /// Enter/Space/Escape are dropped after a menu reset), unmapped codes fall
     /// back to the wait-key notification unless an editbox wants raw keyboard
     /// input, and editboxes that accept direct text also receive the typed text.
     pub fn key_event(&mut self, code: i32, text: Option<&str>, is_repeat: bool) {
-        if self.native_messagebox_pending() {
-            return;
-        }
         match vm_key_from_platform_code(code) {
             Some(key) => {
                 if !is_repeat || !matches!(key, VmKey::Enter | VmKey::Space | VmKey::Escape) {
@@ -615,6 +626,7 @@ impl SiglusHost {
         self.script_needs_pump = true;
     }
 
+    /// Whether the focused editbox takes typed text directly from the host.
     pub fn editbox_accepts_direct_text(&self) -> bool {
         self.vm.ctx.editbox_accepts_direct_text()
     }
@@ -625,40 +637,34 @@ impl SiglusHost {
         self.vm.ctx.focused_editbox_ime_area()
     }
 
-    pub fn notify_wait_key(&mut self) {
-        if self.native_messagebox_pending() {
-            return;
-        }
-        self.vm.ctx.notify_wait_key();
-        self.script_needs_pump = true;
-    }
-
     pub fn text_input(&mut self, text: &str) {
-        if self.native_messagebox_pending() {
-            return;
-        }
         self.vm.ctx.on_text_input(text);
         self.script_needs_pump = true;
     }
 
     pub fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
-        if self.native_messagebox_pending() {
-            return;
-        }
         self.vm.ctx.on_ime_preedit(text, cursor);
         self.script_needs_pump = true;
     }
 
     pub fn ime_disabled(&mut self) {
-        if self.native_messagebox_pending() {
-            return;
-        }
         self.vm.ctx.on_ime_disabled();
         self.script_needs_pump = true;
     }
 
     pub fn renderer_mut(&mut self) -> RefMut<'_, Renderer> {
         self.renderer.borrow_mut()
+    }
+
+    fn native_messagebox_pending(&self) -> bool {
+        self.vm
+            .ctx
+            .globals
+            .system
+            .messagebox_modal
+            .as_ref()
+            .map(|modal| modal.native_pending)
+            .unwrap_or(false)
     }
 
     /// Persist the original END_SAVE snapshot and global save before host teardown
@@ -679,6 +685,7 @@ impl SiglusHost {
         now
     }
 
+
     pub fn vm_mut(&mut self) -> &mut SceneVm<'static> {
         &mut self.vm
     }
@@ -692,6 +699,13 @@ impl SiglusHost {
             config.width.unwrap_or(cfg_size.0),
             config.height.unwrap_or(cfg_size.1),
         )
+    }
+
+    /// Game-native `(width, height)` from Gameexe SCREEN_SIZE, if declared.
+    pub fn gameexe_screen_size_pub(&self) -> Option<(u32, u32)> {
+        Self::try_load_gameexe(&self.config.project_dir)
+            .as_ref()
+            .and_then(Self::gameexe_screen_size)
     }
 
     fn gameexe_screen_size(cfg: &GameexeConfig) -> Option<(u32, u32)> {
@@ -723,12 +737,11 @@ impl SiglusHost {
             .as_ref()
             .and_then(|cfg| Self::gameexe_scene_entry(cfg, "START_SCENE"))
             .unwrap_or_else(|| ("_start".to_string(), 0));
-        // C_tnm_ini::C_tnm_ini() defaults MENU_SCENE to "_menu" and only
-        // overwrites it when Gameexe provides #MENU_SCENE.
         let (menu_scene, menu_z) = cfg
             .as_ref()
             .and_then(|cfg| Self::gameexe_scene_entry(cfg, "MENU_SCENE"))
-            .unwrap_or_else(|| ("_menu".to_string(), 0));
+            .map(|(s, z)| (Some(s), z))
+            .unwrap_or((None, 0));
         BootConfig {
             start_scene: config.scene_name.clone().unwrap_or(default_start),
             start_z: default_start_z,
@@ -737,8 +750,38 @@ impl SiglusHost {
         }
     }
 
+    fn find_gameexe_path(project_dir: &Path) -> Option<PathBuf> {
+        let candidates = [
+            "Gameexe.dat",
+            "Gameexe.ini",
+            "gameexe.dat",
+            "gameexe.ini",
+            "GameexeEN.dat",
+            "GameexeEN.ini",
+            "GameexeZH.dat",
+            "GameexeZH.ini",
+            "GameexeZHTW.dat",
+            "GameexeZHTW.ini",
+            "GameexeDE.dat",
+            "GameexeDE.ini",
+            "GameexeES.dat",
+            "GameexeES.ini",
+            "GameexeFR.dat",
+            "GameexeFR.ini",
+            "GameexeID.dat",
+            "GameexeID.ini",
+        ];
+        for name in candidates {
+            let p = project_dir.join(name);
+            if let Some(path) = crate::resource::resolve_game_file(&p).ok().flatten() {
+                return Some(path);
+            }
+        }
+        None
+    }
+
     fn try_load_gameexe(project_dir: &Path) -> Option<GameexeConfig> {
-        let path = crate::resource::find_initial_gameexe_path(project_dir).ok()?;
+        let path = Self::find_gameexe_path(project_dir)?;
         let raw = crate::resource::read_file_bytes(&path).ok()?;
         if path
             .extension()
@@ -759,26 +802,22 @@ impl SiglusHost {
         initial_size: (u32, u32),
     ) -> Result<SceneVm<'static>> {
         let project_dir = config.project_dir.clone();
-        switch_startup_marker!(b"siglus_switch: vm scene-pck-path begin\n\0");
         let scene_pck_path = find_scene_pck_for_host(&project_dir)?;
-        switch_startup_marker!(b"siglus_switch: vm scene-pck-path complete\n\0");
         let opt = load_scene_pck_decode_options(&project_dir)?;
-        switch_startup_marker!(b"siglus_switch: vm scene-pck-open begin\n\0");
         let pck = {
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             {
                 let bytes = crate::resource::read_file_bytes(&scene_pck_path)
                     .with_context(|| format!("read scene.pck: {}", scene_pck_path.display()))?;
-                ScenePck::load_lazy_from_bytes(bytes, &opt)
+                ScenePck::load_and_rebuild_from_bytes(bytes, &opt)
                     .with_context(|| format!("open scene.pck: {}", scene_pck_path.display()))?
             }
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             {
-                ScenePck::load_lazy(&scene_pck_path, &opt)
+                ScenePck::load_and_rebuild(&scene_pck_path, &opt)
                     .with_context(|| format!("open scene.pck: {}", scene_pck_path.display()))?
             }
         };
-        switch_startup_marker!(b"siglus_switch: vm scene-pck-open complete\n\0");
 
         let scene_no = if let Some(id) = config.scene_id {
             id
@@ -788,40 +827,53 @@ impl SiglusHost {
             pck.find_scene_no(&boot.start_scene).unwrap_or(0)
         };
 
-        let (owner, range) = pck
-            .scn_data_shared(scene_no)
+        let chunk = pck
+            .scn_data_slice(scene_no)
             .with_context(|| format!("scene_id out of range: {}", scene_no))?;
-        switch_startup_marker!(b"siglus_switch: vm scene-stream begin\n\0");
-        let mut stream =
-            SceneStream::new_shared_range_with_string_codec(owner, range, pck.string_codec)?;
-        switch_startup_marker!(b"siglus_switch: vm scene-stream complete\n\0");
+        let chunk_leaked: &'static [u8] = Box::leak(chunk.to_vec().into_boxed_slice());
+        let mut stream = SceneStream::new_with_string_codec(chunk_leaked, pck.string_codec)?;
         let start_z = if config.scene_id.is_some() || config.scene_name.is_some() {
             0
         } else {
             boot.start_z
         };
         stream.jump_to_z_label(start_z.max(0) as usize)?;
-        switch_startup_marker!(b"siglus_switch: vm command-context begin\n\0");
         let mut ctx = CommandContext::new(project_dir);
-        switch_startup_marker!(b"siglus_switch: vm command-context complete\n\0");
         let active_append = ctx.globals.append_dir.clone();
-        switch_startup_marker!(b"siglus_switch: vm scene-metadata begin\n\0");
         ctx.install_scene_metadata(&active_append, &pck)?;
-        switch_startup_marker!(b"siglus_switch: vm scene-metadata complete\n\0");
         ctx.screen_w = initial_size.0;
         ctx.screen_h = initial_size.1;
-        switch_startup_marker!(b"siglus_switch: vm create begin\n\0");
-        let mut vm = SceneVm::with_config(VmConfig::from_env(), stream, ctx);
-        vm.install_initial_scene_pck(pck, active_append);
-        switch_startup_marker!(b"siglus_switch: vm create complete\n\0");
-        // C_tnm_eng::init_global() loads global/read/config save data before
-        // start() calls tnm_init_local() and enters the boot scene.
+        if false {
+            match crate::runtime::forms::syscom::load_global_save(&mut ctx) {
+                Ok(()) => {
+                    let g1000 = ctx
+                        .globals
+                        .int_lists
+                        .get(&(crate::runtime::forms::codes::ELM_GLOBAL_G as u32))
+                        .and_then(|g| g.get(1000))
+                        .copied()
+                        .unwrap_or(-1);
+                    eprintln!("[SG_BOOT] global save loaded, g[1000]={g1000}");
+                }
+                Err(e) => eprintln!("[SG_BOOT] global save load failed: {e:#}"),
+            }
+        }
+        let mut vm = SceneVm::with_config(VmConfig::from_env(), stream, ctx).with_scene_pack(pck);
+        if config.scene_id.is_none() {
+            let scene_name = config
+                .scene_name
+                .clone()
+                .unwrap_or_else(|| boot.start_scene.clone());
+            vm.restart_scene_name(&scene_name, start_z)?;
+        }
+        // C++ C_tnm_eng::init() loads the global save (g/z/m flags, system
+        // data) before the boot scene logic runs; _start checks g[1000] to
+        // decide title vs first-run flow. It must run AFTER scene activation,
+        // which (re)builds the global int lists for the boot scene.
         if config.scene_id.is_none() && config.scene_name.is_none() {
-            switch_startup_marker!(b"siglus_switch: vm global-save begin\n\0");
             crate::runtime::forms::syscom::load_global_save(&mut vm.ctx)
                 .context("load global save during engine initialization")?;
-            switch_startup_marker!(b"siglus_switch: vm global-save complete\n\0");
-            if env_is_set!("SG_BOOT_TRACE") {
+            if std::env::var_os("SG_BOOT_TRACE").is_some() {
                 let g1000 = vm
                     .ctx
                     .globals
@@ -833,15 +885,6 @@ impl SiglusHost {
                 eprintln!("[SG_BOOT] global save initialization complete, g[1000]={g1000}");
             }
         }
-        if config.scene_id.is_none() {
-            switch_startup_marker!(b"siglus_switch: vm restart-scene begin\n\0");
-            let scene_name = config
-                .scene_name
-                .clone()
-                .unwrap_or_else(|| boot.start_scene.clone());
-            vm.restart_scene_name(&scene_name, start_z)?;
-            switch_startup_marker!(b"siglus_switch: vm restart-scene complete\n\0");
-        }
         Ok(vm)
     }
 
@@ -852,7 +895,7 @@ impl SiglusHost {
         self.vm.ctx.script_input.use_current();
         self.syscom_suspended_waits
             .push((flow_depth, saved_wait, key.to_string()));
-        if env_is_set!("SG_PROC_FLOW_TRACE") {
+        if std::env::var_os("SG_PROC_FLOW_TRACE").is_some() {
             eprintln!(
                 "[SG_PROC_FLOW] host suspend_wait_for_syscom_excall key={} flow_depth={} saved_count={} scene={:?} line={}",
                 key,
@@ -885,7 +928,7 @@ impl SiglusHost {
                 crate::runtime::forms::syscom::CAPTURE_PRIOR_SAVE,
             );
         }
-        if env_is_set!("SG_PROC_FLOW_TRACE") {
+        if std::env::var_os("SG_PROC_FLOW_TRACE").is_some() {
             eprintln!(
                 "[SG_PROC_FLOW] host restore_wait_after_syscom_excall popped_depth={} remaining={} scene={:?} line={}",
                 popped_depth,
@@ -903,16 +946,11 @@ impl SiglusHost {
 
         self.vm.ctx.globals.syscom.menu_open = false;
         self.vm.ctx.globals.syscom.menu_kind = None;
-        if !matches!(
-            proc.kind,
-            SyscomPendingProcKind::MsgBack
-                | SyscomPendingProcKind::BacklogLoad
-                | SyscomPendingProcKind::BacklogLoadCall
-        ) {
+        if !matches!(proc.kind, SyscomPendingProcKind::MsgBack | SyscomPendingProcKind::BacklogLoad) {
             self.vm.ctx.globals.syscom.msg_back_open = false;
         }
 
-        if env_is_set!("SG_PROC_FLOW_TRACE") {
+        if std::env::var_os("SG_PROC_FLOW_TRACE").is_some() {
             eprintln!(
                 "[SG_PROC_FLOW] host consume_syscom_pending kind={:?} before scene={:?} line={} flow={:?}",
                 proc.kind,
@@ -939,109 +977,33 @@ impl SiglusHost {
                 }
                 Ok(true)
             }
-            SyscomPendingProcKind::RestartScene => {
+            SyscomPendingProcKind::ReturnToSel => {
+                if !self.vm.has_sel_point() {
+                    return Ok(false);
+                }
                 if proc.warning {
                     self.begin_syscom_warning(proc);
                 } else {
-                    self.perform_restart_from_scene()?;
+                    self.vm.queue_return_to_selection(&mut self.flow, &proc);
                 }
                 Ok(true)
             }
-            SyscomPendingProcKind::ReturnToSel => {
-                if self.vm.restore_last_sel_point() {
-                    self.flow.stack.clear();
-                    self.flow.push(ProcType::GameTimerStart, 0);
-                    self.flow.push(ProcType::Script, 0);
+            SyscomPendingProcKind::Save | SyscomPendingProcKind::QuickSave | SyscomPendingProcKind::EndSave => {
+                if proc.warning {
+                    self.begin_syscom_warning(proc);
+                } else {
+                    self.vm.apply_syscom_save(&proc)?;
+                }
+                Ok(true)
+            }
+            SyscomPendingProcKind::Load | SyscomPendingProcKind::QuickLoad
+            | SyscomPendingProcKind::InnerLoad | SyscomPendingProcKind::BacklogLoad => {
+                if proc.warning {
+                    self.begin_syscom_warning(proc);
                     Ok(true)
                 } else {
-                    self.vm.ctx.unknown.record_note(
-                        "SYSCOM.RETURN_TO_SEL requested without an in-memory SELPOINT snapshot",
-                    );
-                    Ok(false)
+                    Ok(self.vm.queue_syscom_load(&mut self.flow, &proc))
                 }
-            }
-            SyscomPendingProcKind::Save => {
-                if proc.warning {
-                    self.begin_syscom_warning(proc);
-                } else {
-                    crate::runtime::forms::syscom::menu_save_slot(
-                        &mut self.vm.ctx,
-                        false,
-                        proc.save_id.max(0) as usize,
-                    );
-                    crate::runtime::forms::syscom::write_global_save(&self.vm.ctx);
-                }
-                Ok(true)
-            }
-            SyscomPendingProcKind::Load => {
-                if proc.warning {
-                    self.begin_syscom_warning(proc);
-                } else {
-                    crate::runtime::forms::syscom::menu_load_slot(
-                        &mut self.vm.ctx,
-                        false,
-                        proc.save_id.max(0) as usize,
-                    );
-                }
-                Ok(true)
-            }
-            SyscomPendingProcKind::QuickSave => {
-                if proc.warning {
-                    self.begin_syscom_warning(proc);
-                } else {
-                    crate::runtime::forms::syscom::menu_save_slot(
-                        &mut self.vm.ctx,
-                        true,
-                        proc.save_id.max(0) as usize,
-                    );
-                    crate::runtime::forms::syscom::write_global_save(&self.vm.ctx);
-                }
-                Ok(true)
-            }
-            SyscomPendingProcKind::QuickLoad => {
-                if proc.warning {
-                    self.begin_syscom_warning(proc);
-                } else {
-                    crate::runtime::forms::syscom::menu_load_slot(
-                        &mut self.vm.ctx,
-                        true,
-                        proc.save_id.max(0) as usize,
-                    );
-                }
-                Ok(true)
-            }
-            SyscomPendingProcKind::BacklogLoadCall => {
-                let Some(tid) = proc.save_tid else {
-                    self.vm.ctx.unknown.record_note(
-                        "MSGBK.LOAD_CALL did not carry the original seven-WORD backlog target",
-                    );
-                    return Ok(false);
-                };
-                match self.vm.start_msg_back_load_call(tid) {
-                    Ok(true) => Ok(true),
-                    Ok(false) => {
-                        self.vm.ctx.unknown.record_note(&format!(
-                            "MSGBK.LOAD_CALL did not resolve a callable user command for target {:?}",
-                            tid
-                        ));
-                        Ok(false)
-                    }
-                    Err(error) => {
-                        self.vm.ctx.unknown.record_note(&format!(
-                            "MSGBK.LOAD_CALL target {:?} could not be entered: {error:#}",
-                            tid
-                        ));
-                        Ok(false)
-                    }
-                }
-            }
-            SyscomPendingProcKind::BacklogLoad => {
-                if proc.warning {
-                    self.begin_syscom_warning(proc);
-                } else {
-                    self.queue_backlog_load(proc);
-                }
-                Ok(true)
             }
             SyscomPendingProcKind::MsgBack => {
                 if self.vm.ctx.globals.syscom.msg_back_open {
@@ -1065,6 +1027,7 @@ impl SiglusHost {
                 }
             }
             SyscomPendingProcKind::OpenSave => {
+                syscom_form::sync_save_slots_from_disk(&mut self.vm.ctx, false);
                 if self.vm.call_syscom_configured_scene("SAVE_SCENE")? {
                     self.ensure_requested_script_proc();
                     self.suspend_wait_for_syscom_excall("SAVE_SCENE");
@@ -1078,6 +1041,7 @@ impl SiglusHost {
                 }
             }
             SyscomPendingProcKind::OpenLoad => {
+                syscom_form::sync_save_slots_from_disk(&mut self.vm.ctx, false);
                 if self.vm.call_syscom_configured_scene("LOAD_SCENE")? {
                     self.ensure_requested_script_proc();
                     self.suspend_wait_for_syscom_excall("LOAD_SCENE");
@@ -1090,10 +1054,12 @@ impl SiglusHost {
                     Ok(true)
                 }
             }
-            SyscomPendingProcKind::OpenConfig | SyscomPendingProcKind::OpenConfigDialog => {
-                if proc.kind == SyscomPendingProcKind::OpenConfig
-                    && self.vm.call_syscom_configured_scene("CONFIG_SCENE")?
-                {
+            SyscomPendingProcKind::OpenConfigDialog => {
+                syscom_form::open_fallback_dialog(&mut self.vm.ctx, proc.kind);
+                Ok(true)
+            }
+            SyscomPendingProcKind::OpenConfig => {
+                if self.vm.call_syscom_configured_scene("CONFIG_SCENE")? {
                     self.ensure_requested_script_proc();
                     self.suspend_wait_for_syscom_excall("CONFIG_SCENE");
                     Ok(true)
@@ -1106,9 +1072,14 @@ impl SiglusHost {
     }
 
     fn ensure_requested_script_proc(&mut self) {
+        if let Some(hook) = self.vm.take_suspended_scene_request() {
+            self.flow.push(ProcType::Script, 0);
+            self.suspend_wait_for_syscom_excall(hook);
+            self.script_needs_pump = true;
+        }
         let requested = self.vm.take_script_proc_request();
         if requested {
-            if env_is_set!("SG_PROC_FLOW_TRACE") {
+            if std::env::var_os("SG_PROC_FLOW_TRACE").is_some() {
                 eprintln!(
                     "[SG_PROC_FLOW] host ensure_requested_script_proc push before scene={:?} line={} flow={:?}",
                     self.vm.current_scene_name(),
@@ -1117,7 +1088,7 @@ impl SiglusHost {
                 );
             }
             self.flow.push(ProcType::Script, 0);
-            if env_is_set!("SG_PROC_FLOW_TRACE") {
+            if std::env::var_os("SG_PROC_FLOW_TRACE").is_some() {
                 eprintln!(
                     "[SG_PROC_FLOW] host ensure_requested_script_proc push after flow={:?}",
                     self.flow.stack
@@ -1142,7 +1113,7 @@ impl SiglusHost {
                 value: 1,
             },
         ];
-        let text = self.syscom_warning_text(kind);
+        let text = syscom_form::warning_text(&self.vm.ctx, kind);
         let title = self.vm.ctx.game_title();
         if let Some(backend) = self.vm.ctx.native_ui_backend.as_ref() {
             self.vm.ctx.globals.system.messagebox_modal = Some(SystemMessageBoxModalState {
@@ -1184,59 +1155,6 @@ impl SiglusHost {
         self.flow.push(ProcType::SyscomWarning, 0);
     }
 
-    fn syscom_warning_text(&self, kind: SyscomPendingProcKind) -> String {
-        let keys: &[&str] = match kind {
-            SyscomPendingProcKind::EndGame => &[
-                "#WARNINGINFO.GAMEEND_WARNING_STR",
-                "WARNINGINFO.GAMEEND_WARNING_STR",
-            ],
-            SyscomPendingProcKind::ReturnToSel => &[
-                "#WARNINGINFO.RETURNSEL_WARNING_STR",
-                "WARNINGINFO.RETURNSEL_WARNING_STR",
-                "#WARNINGINFO.RETURNMENU_WARNING_STR",
-                "WARNINGINFO.RETURNMENU_WARNING_STR",
-            ],
-            SyscomPendingProcKind::RestartScene => &[
-                "#WARNINGINFO.SCENESTART_WARNING_STR",
-                "WARNINGINFO.SCENESTART_WARNING_STR",
-            ],
-            SyscomPendingProcKind::Save | SyscomPendingProcKind::QuickSave => &[
-                "#WARNINGINFO.SAVE_WARNING_STR",
-                "WARNINGINFO.SAVE_WARNING_STR",
-            ],
-            SyscomPendingProcKind::Load | SyscomPendingProcKind::QuickLoad => &[
-                "#WARNINGINFO.LOAD_WARNING_STR",
-                "WARNINGINFO.LOAD_WARNING_STR",
-            ],
-            SyscomPendingProcKind::BacklogLoad => {
-                &["#LOADINFO.MSGBK_WARNING_STR", "LOADINFO.MSGBK_WARNING_STR"]
-            }
-            _ => &[
-                "#WARNINGINFO.RETURNMENU_WARNING_STR",
-                "WARNINGINFO.RETURNMENU_WARNING_STR",
-            ],
-        };
-        let default = match kind {
-            SyscomPendingProcKind::EndGame => "終了してもよろしいですか？",
-            SyscomPendingProcKind::ReturnToSel => "前の選択肢に戻ってもよろしいですか？",
-            SyscomPendingProcKind::RestartScene => "途中から始めてもよろしいですか？",
-            SyscomPendingProcKind::Save | SyscomPendingProcKind::QuickSave => {
-                "セーブデータを上書きしてもよろしいですか？"
-            }
-            SyscomPendingProcKind::Load | SyscomPendingProcKind::QuickLoad => {
-                "セーブデータをロードしてもよろしいですか？"
-            }
-            SyscomPendingProcKind::BacklogLoad => "ロードしてもよろしいですか？",
-            _ => "タイトルに戻ってもよろしいですか？",
-        };
-        let cfg = self.vm.ctx.tables.gameexe.as_ref();
-        keys.iter()
-            .find_map(|key| cfg.and_then(|c| c.get_unquoted(key)))
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| default.to_string())
-    }
-
     fn return_to_menu_warning_text(&self) -> String {
         let cfg = self.vm.ctx.tables.gameexe.as_ref();
         [
@@ -1248,40 +1166,6 @@ impl SiglusHost {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| "タイトルに戻ってもよろしいですか？".to_string())
-    }
-
-    fn load_wipe_params(&self) -> (i32, i32) {
-        fn parse_pair(raw: &str) -> Option<(i32, i32)> {
-            let nums: Vec<i32> = raw
-                .split(|c: char| !(c == '-' || c.is_ascii_digit()))
-                .filter(|s| !s.is_empty())
-                .filter_map(|s| s.parse::<i32>().ok())
-                .collect();
-            if nums.len() >= 2 {
-                Some((nums[0], nums[1]))
-            } else {
-                None
-            }
-        }
-        let cfg = self.vm.ctx.tables.gameexe.as_ref();
-        for key in ["LOAD.WIPE", "LOAD . WIPE", "#LOAD.WIPE", "#LOAD . WIPE"] {
-            if let Some(pair) = cfg.and_then(|c| c.get_value(key)).and_then(parse_pair) {
-                return pair;
-            }
-        }
-        (0, 1000)
-    }
-
-    fn queue_backlog_load(&mut self, proc: SyscomPendingProc) {
-        let vm = &mut self.vm;
-        let Some(tid) = vm.ctx.accept_backlog_load(&proc) else {
-            return;
-        };
-        self.flow.push(ProcType::BacklogLoad(tid), 0);
-        if proc.fade_out {
-            self.flow.push(ProcType::BacklogWipe(BacklogWipe::Out), 0);
-            self.flow.push(ProcType::Disp, 0);
-        }
     }
 
     fn queue_end_game_proc(&mut self, proc: SyscomPendingProc) {
@@ -1310,38 +1194,26 @@ impl SiglusHost {
             self.flow.push(ProcType::GameEndWipe, 0);
             self.flow.push(ProcType::Disp, 0);
         }
-    }
-
-    fn start_game_end_wipe(&mut self) {
-        let (wipe_type, wipe_time) = self.load_wipe_params();
-        if self.vm.ctx.globals.wipe.is_some() {
-            self.vm.ctx.finish_wipe_runtime();
+        if proc.se_play {
+            self.vm.ctx.play_se_from_table(RETURN_TO_MENU_SE);
         }
-        let stage_form_id = if self.vm.ctx.ids.form_global_stage != 0 {
-            self.vm.ctx.ids.form_global_stage
-        } else {
-            crate::runtime::forms::codes::FORM_GLOBAL_STAGE
-        };
-        self.vm.ctx.globals.start_wipe(WipeState::new(
-            stage_form_id,
-            None,
-            None,
-            wipe_type,
-            wipe_time,
-            0,
-            0,
-            Vec::new(),
-            i32::MIN,
-            i32::MAX,
-            i32::MIN,
-            i32::MAX,
-            false,
-            0,
-            0,
-        ));
     }
 
-    fn finish_runtime_load(&mut self) {
+    fn finish_runtime_load(&mut self) -> Result<()> {
+        self.vm.take_runtime_load_completed();
+        // Loading can happen while the save/load menu is active. The menu may
+        // have switched the renderer to a Display-Fit logical size/viewport;
+        // its exit code never runs after a load because the script stream is
+        // replaced by the loaded one, so the loaded scene would keep rendering
+        // into the menu's geometry (restored bg covering only part of the
+        // frame, base color exposed on the other side). Always resume on the
+        // game base canvas with the full-surface viewport.
+        {
+            let (base_w, base_h) = self.base_canvas_size;
+            self.renderer.borrow_mut().resize_with_logical_viewport(
+                base_w, base_h, 1.0, base_w, base_h, 0, 0, base_w, base_h,
+            );
+        }
         self.renderer.borrow_mut().clear_runtime_image_textures();
         self.flow.stack.clear();
         self.flow.pending_syscom_proc = None;
@@ -1352,64 +1224,55 @@ impl SiglusHost {
         self.vm.ctx.globals.syscom.menu_open = false;
         self.vm.ctx.globals.syscom.menu_kind = None;
         self.vm.ctx.globals.syscom.msg_back_open = false;
-        self.flow.push(ProcType::GameTimerStart, 0);
-        self.flow.push(ProcType::Script, 0);
+        if let Some(mut saved) = self.vm.ctx.host_flow_snapshot.take() {
+            saved.rebase_host_frame(self.redraw_count);
+            self.flow = saved.flow;
+            self.syscom_suspended_waits = saved.suspended_waits;
+        } else {
+            self.flow.push(ProcType::GameTimerStart, 0);
+            self.flow.push(ProcType::Script, 0);
+        }
+        self.vm.queue_load_transition(&mut self.flow)?;
+        self.ensure_requested_script_proc();
         self.script_needs_pump = true;
+        Ok(())
     }
 
     fn perform_return_to_menu(&mut self, leave_msgbk: bool) -> Result<()> {
-        let target_scene = self.boot.menu_scene.clone();
-        let target_z = self.boot.menu_z;
+        let target_scene = self
+            .boot
+            .menu_scene
+            .as_deref()
+            .unwrap_or(self.boot.start_scene.as_str())
+            .to_string();
+        let target_z = if self.boot.menu_scene.is_some() {
+            self.boot.menu_z
+        } else {
+            self.boot.start_z
+        };
         let saved_msgbk = if leave_msgbk {
             Some(self.vm.ctx.globals.msgbk_forms.clone())
         } else {
             None
         };
-        // eng_scene.cpp::tnm_scene_proc_restart_from_menu_scene() always returns
-        // to the initial Select.ini append, reloads Scene.pck, then resolves the
-        // configured MENU_SCENE.  SceneVm reloads its package cache when append
-        // changes, so resetting the append before restart preserves that ordering.
-        self.vm.ctx.reset_active_append_to_initial();
         self.vm.restart_scene_name(&target_scene, target_z)?;
         self.renderer.borrow_mut().clear_runtime_image_textures();
         if let Some(msgbk) = saved_msgbk {
             self.vm.ctx.globals.msgbk_forms = msgbk;
         }
         self.vm.ctx.globals.finish_wipe();
+        self.syscom_suspended_waits.clear();
         self.flow.stack.clear();
         self.flow.pending_syscom_proc = None;
         self.flow.booted_menu = true;
-        // C++ tnm_scene_proc_restart_func() pushes SCRIPT first, then
-        // tnm_return_to_menu_proc() pushes GAME_TIMER_START on top of it.
-        self.flow.push(ProcType::Script, 0);
         self.flow.push(ProcType::GameTimerStart, 0);
-        Ok(())
-    }
-
-    fn perform_restart_from_scene(&mut self) -> Result<()> {
-        let (target_scene, target_z) = self
-            .vm
-            .ctx
-            .pending_scene_restart
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("GLOBAL.RETURNMENU scene restart missing target"))?;
-
-        // eng_syscom.cpp::tnm_syscom_restart_from_scene() saves global state only
-        // after the SCENESTART warning has been accepted, then restarts the named
-        // scene without resetting the active append.
-        crate::runtime::forms::syscom::write_global_save(&self.vm.ctx);
-        self.vm.restart_scene_name(&target_scene, target_z)?;
-        self.renderer.borrow_mut().clear_runtime_image_textures();
-        self.vm.ctx.globals.finish_wipe();
-        self.flow.stack.clear();
-        self.flow.pending_syscom_proc = None;
         self.flow.push(ProcType::Script, 0);
-        self.script_needs_pump = true;
         Ok(())
     }
 
     fn pump_vm(&mut self) -> Result<()> {
-        if env_is_set!("SG_PROC_FLOW_TRACE") {
+        let _perf = crate::perf_trace::Span::new("vm.pump");
+        if std::env::var_os("SG_PROC_FLOW_TRACE").is_some() {
             eprintln!(
                 "[SG_PROC_FLOW] host pump_vm start script_needs_pump={} scene={:?} line={} flow={:?} pending_proc={:?}",
                 self.script_needs_pump,
@@ -1423,7 +1286,8 @@ impl SiglusHost {
         self.ensure_requested_script_proc();
 
         self.vm.process_pending_button_actions()?;
-        if env_is_set!("SG_PROC_FLOW_TRACE") {
+        self.ensure_requested_script_proc();
+        if std::env::var_os("SG_PROC_FLOW_TRACE").is_some() {
             eprintln!(
                 "[SG_PROC_FLOW] host pump_vm after_process_button_actions scene={:?} line={} flow={:?} pending_proc={:?}",
                 self.vm.current_scene_name(),
@@ -1439,10 +1303,11 @@ impl SiglusHost {
 
         self.vm.begin_script_proc_pump();
 
-        // An empty stack is idle, not suspended: redraw can still queue a
-        // return-to-menu after the script has halted.
-        while let Some(proc) = self.flow.top().cloned() {
-            if env_is_set!("SG_PROC_FLOW_TRACE") {
+        loop {
+            let Some(proc) = self.flow.top().cloned() else {
+                break;
+            };
+            if std::env::var_os("SG_PROC_FLOW_TRACE").is_some() {
                 eprintln!(
                     "[SG_PROC_FLOW] host pump_vm loop top proc={:?} scene={:?} line={} flow={:?}",
                     proc,
@@ -1453,11 +1318,35 @@ impl SiglusHost {
             }
 
             match proc.ty {
+                ProcType::Native => {
+                    let done = self
+                        .vm
+                        .poll_native_proc(&proc.native_record, proc.native_started)?;
+                    if self.vm.take_runtime_load_completed() {
+                        self.finish_runtime_load()?;
+                        continue;
+                    }
+                    if done {
+                        self.flow.pop();
+                        self.consume_syscom_pending_proc()?;
+                        self.ensure_requested_script_proc();
+                        continue;
+                    }
+                    if let Some(top) = self.flow.top_mut() {
+                        top.native_started = true;
+                    }
+                    break;
+                }
                 ProcType::Script => {
+                    self.vm.ctx.host_flow_snapshot = Some(HostFlowSnapshot {
+                        flow: self.flow.clone(),
+                        suspended_waits: self.syscom_suspended_waits.clone(),
+                        host_frame: self.redraw_count,
+                    });
                     let proc_gen_before = self.vm.proc_generation();
                     let running = self.vm.run_script_proc_continue()?;
                     if self.vm.take_runtime_load_completed() {
-                        self.finish_runtime_load();
+                        self.finish_runtime_load()?;
                         continue;
                     }
                     let proc_boundary = self.vm.proc_generation() != proc_gen_before;
@@ -1481,7 +1370,10 @@ impl SiglusHost {
                     }
                     if !running || halted {
                         self.flow.pop();
-                        if !self.flow.booted_menu && cur_scene == self.boot.start_scene {
+                        if !self.flow.booted_menu
+                            && cur_scene == self.boot.start_scene
+                            && self.boot.menu_scene.is_some()
+                        {
                             self.flow.push(ProcType::ReturnToMenu, 0);
                         }
                         continue;
@@ -1557,7 +1449,6 @@ impl SiglusHost {
                             if let Some(wait) = self.flow.top_mut() {
                                 wait.deadline_frame = Some(cur.saturating_add(60));
                             }
-                            self.script_resume_after_redraw = true;
                         }
                         _ => {
                             self.flow.pop();
@@ -1588,56 +1479,28 @@ impl SiglusHost {
                                 SyscomPendingProcKind::ReturnToMenu => {
                                     self.queue_return_to_menu_proc(proc);
                                 }
-                                SyscomPendingProcKind::RestartScene => {
-                                    self.perform_restart_from_scene()?;
+                                SyscomPendingProcKind::ReturnToSel => {
+                                    self.vm.queue_return_to_selection(&mut self.flow, &proc);
                                 }
-                                SyscomPendingProcKind::Save => {
-                                    crate::runtime::forms::syscom::menu_save_slot(
-                                        &mut self.vm.ctx,
-                                        false,
-                                        proc.save_id.max(0) as usize,
-                                    );
-                                    crate::runtime::forms::syscom::write_global_save(&self.vm.ctx);
+                                SyscomPendingProcKind::Save | SyscomPendingProcKind::QuickSave
+                                | SyscomPendingProcKind::EndSave => {
+                                    self.vm.apply_syscom_save(&proc)?;
                                 }
-                                SyscomPendingProcKind::Load => {
-                                    crate::runtime::forms::syscom::menu_load_slot(
-                                        &mut self.vm.ctx,
-                                        false,
-                                        proc.save_id.max(0) as usize,
-                                    );
+                                SyscomPendingProcKind::Load | SyscomPendingProcKind::QuickLoad
+                                | SyscomPendingProcKind::InnerLoad | SyscomPendingProcKind::BacklogLoad => {
+                                    self.vm.queue_syscom_load(&mut self.flow, &proc);
                                 }
-                                SyscomPendingProcKind::QuickSave => {
-                                    crate::runtime::forms::syscom::menu_save_slot(
-                                        &mut self.vm.ctx,
-                                        true,
-                                        proc.save_id.max(0) as usize,
-                                    );
-                                    crate::runtime::forms::syscom::write_global_save(&self.vm.ctx);
-                                }
-                                SyscomPendingProcKind::QuickLoad => {
-                                    crate::runtime::forms::syscom::menu_load_slot(
-                                        &mut self.vm.ctx,
-                                        true,
-                                        proc.save_id.max(0) as usize,
-                                    );
-                                }
-                                SyscomPendingProcKind::BacklogLoad => self.queue_backlog_load(proc),
                                 _ => {}
                             }
                         }
-                    } else if matches!(
-                        pending.as_ref().map(|proc| proc.kind),
-                        Some(SyscomPendingProcKind::RestartScene)
-                    ) {
-                        self.vm.ctx.pending_scene_restart = None;
-                    } else if matches!(
-                        pending.as_ref().map(|proc| proc.kind),
-                        Some(SyscomPendingProcKind::Save)
-                    ) {
-                        crate::runtime::forms::syscom::free_runtime_save_thumb_capture(
-                            &mut self.vm.ctx,
-                            crate::runtime::forms::syscom::CAPTURE_PRIOR_SAVE,
-                        );
+                    } else if let Some(proc) = pending {
+                        self.vm.finish_syscom_result(&proc, false);
+                        if proc.kind == SyscomPendingProcKind::Save {
+                            syscom_form::free_runtime_save_thumb_capture(
+                                &mut self.vm.ctx,
+                                syscom_form::CAPTURE_PRIOR_SAVE,
+                            );
+                        }
                     }
                     continue;
                 }
@@ -1653,56 +1516,29 @@ impl SiglusHost {
                     self.script_resume_after_redraw = true;
                     break;
                 }
-                ProcType::BacklogWipe(direction) => {
-                    let vm = &mut self.vm;
-                    if vm.ctx.poll_backlog_wipe(direction) {
-                        self.flow.pop();
-                        continue;
-                    }
-                    self.script_resume_after_redraw = true;
-                    break;
-                }
-                ProcType::BacklogLoad(tid) => {
-                    self.flow.pop();
-                    let vm = &mut self.vm;
-                    if !vm.restore_backlog_snapshot(tid)? {
-                        continue;
-                    }
-                    let _ = vm.take_runtime_load_completed();
-                    self.finish_runtime_load();
-                    // tnm_backlog_load_proc runs one frame before fading in.
-                    self.flow.push(ProcType::BacklogWipe(BacklogWipe::In), 0);
-                    self.script_needs_pump = false;
-                    self.script_resume_after_redraw = true;
-                    self.suppress_render_once = true;
-                    break;
-                }
                 ProcType::GameEndWipe => {
                     let mut start = false;
-                    if let Some(top) = self.flow.top_mut()
-                        && top.option == 0
-                    {
-                        top.option = 1;
-                        start = true;
+                    if let Some(top) = self.flow.top_mut() {
+                        if top.option == 0 {
+                            top.option = 1;
+                            start = true;
+                        }
                     }
                     if start {
-                        self.start_game_end_wipe();
-                        self.script_resume_after_redraw = true;
+                        self.vm.start_game_end_wipe();
                         break;
                     }
                     if self.vm.ctx.globals.wipe_done() {
+                        self.vm.ctx.finish_wipe_runtime();
                         self.flow.pop();
                         continue;
                     }
-                    self.script_resume_after_redraw = true;
                     break;
                 }
                 ProcType::ReturnToMenu => {
                     let leave_msgbk = proc.option != 0;
                     self.perform_return_to_menu(leave_msgbk)?;
-                    // Original tnm_return_to_menu_proc() returns false here:
-                    // leave frame_main_proc and present once before the new
-                    // GAME_TIMER_START/SCRIPT stack is resumed.
+                    // Present the restored menu before resuming its script.
                     self.script_resume_after_redraw = true;
                     break;
                 }
@@ -1723,35 +1559,20 @@ impl SiglusHost {
                         self.flow.pop();
                         continue;
                     }
-                    self.script_resume_after_redraw = true;
                     break;
                 }
             }
             break;
         }
+        self.vm.ctx.globals.syscom.msg_back_input_suspended =
+            self.vm.ctx.globals.syscom.msg_back_open
+                && self.flow.top().is_some_and(|p| p.ty != ProcType::MsgBack);
         Ok(())
     }
 
     fn redraw(&mut self) -> Result<()> {
-        #[cfg(target_os = "horizon")]
-        let (switch_trace_frame, switch_trace_enabled) = {
-            // Per-phase tracing was useful while locating the title-screen
-            // stall, but it opened and appended to the SD log several times
-            // per frame. Keep the call sites available for future diagnosis
-            // without imposing that I/O on release gameplay.
-            (0_u32, false)
-        };
-        #[cfg(target_os = "horizon")]
-        if switch_trace_enabled {
-            let scene = self.vm.current_scene_name().map(str::to_owned);
-            let line = self.vm.current_line_no();
-            let blocked = self.vm.is_blocked();
-            crate::switch_host::report_switch_diagnostic(&format!(
-                "siglus_switch: host-trace frame={} phase=redraw-begin scene={:?} line={} blocked={}\n",
-                switch_trace_frame, scene, line, blocked,
-            ));
-        }
-        if env_is_set!("SG_PROC_FLOW_TRACE") {
+        let _perf = crate::perf_trace::Span::new("host.redraw");
+        if std::env::var_os("SG_PROC_FLOW_TRACE").is_some() {
             eprintln!(
                 "[SG_PROC_FLOW] host redraw start scene={:?} line={} flow={:?} pending_proc={:?}",
                 self.vm.current_scene_name(),
@@ -1765,60 +1586,19 @@ impl SiglusHost {
         // pump it here before tick_frame(), otherwise the redraw for the same input
         // can show stale pre-script object/event state for one frame.
         if self.script_needs_pump {
-            #[cfg(target_os = "horizon")]
-            if switch_trace_enabled {
-                crate::switch_host::report_switch_diagnostic(&format!(
-                    "siglus_switch: host-trace frame={} phase=pump-vm-begin\n",
-                    switch_trace_frame
-                ));
-            }
-            #[cfg(target_os = "vita")]
-            let start = Instant::now();
             self.pump_vm()?;
-            #[cfg(target_os = "vita")]
-            crate::render::vita_stats::phase(crate::render::vita_stats::PUMP, start);
-            #[cfg(target_os = "horizon")]
-            if switch_trace_enabled {
-                crate::switch_host::report_switch_diagnostic(&format!(
-                    "siglus_switch: host-trace frame={} phase=pump-vm-complete\n",
-                    switch_trace_frame
-                ));
-            }
         }
-        if self.pending_exit {
-            return Ok(());
-        }
-        // eng_frame.cpp applies SCRIPT.SET_VSYNC_WAIT_OFF_FLAG after script
-        // processing and before the frame is presented. Keep the VM flag as the
-        // script state and let Renderer perform the display-side transition.
-        self.renderer
-            .borrow_mut()
-            .set_wait_display_vsync(!self.vm.ctx.globals.script.wait_display_vsync_off_flag);
         let wait_poll_needed = self.vm.ctx.wait.needs_runtime_poll();
-        #[cfg(target_os = "horizon")]
-        if switch_trace_enabled {
-            crate::switch_host::report_switch_diagnostic(&format!(
-                "siglus_switch: host-trace frame={} phase=tick-frame-begin\n",
-                switch_trace_frame
-            ));
-        }
-        #[cfg(target_os = "vita")]
-        let start = Instant::now();
-        self.vm.tick_frame()?;
-        #[cfg(target_os = "vita")]
-        crate::render::vita_stats::phase(crate::render::vita_stats::TICK, start);
-        #[cfg(target_os = "horizon")]
-        if switch_trace_enabled {
-            crate::switch_host::report_switch_diagnostic(&format!(
-                "siglus_switch: host-trace frame={} phase=tick-frame-complete\n",
-                switch_trace_frame
-            ));
+        let waiting_for_key = self.vm.ctx.wait.waiting_for_key();
+        {
+            let _perf = crate::perf_trace::Span::new("vm.tick_frame");
+            self.vm.tick_frame()?;
         }
         if self.vm.take_runtime_load_completed() {
-            self.finish_runtime_load();
+            self.finish_runtime_load()?;
             return Ok(());
         }
-        if env_is_set!("SG_PROC_FLOW_TRACE") {
+        if std::env::var_os("SG_PROC_FLOW_TRACE").is_some() {
             eprintln!(
                 "[SG_PROC_FLOW] host redraw after_tick scene={:?} line={} flow={:?} pending_proc={:?}",
                 self.vm.current_scene_name(),
@@ -1832,13 +1612,27 @@ impl SiglusHost {
             self.ensure_requested_script_proc();
             self.script_needs_pump = true;
         }
-        if wait_poll_needed && !self.vm.is_blocked() {
+        if self.vm.call_selection_start_scene()? {
+            self.ensure_requested_script_proc();
+            self.pump_vm()?;
+        }
+        // A selection's closing animation or read-skip can release a key
+        // wait from tick_frame(), outside the input handler.
+        let key_wait_finished = waiting_for_key && !self.vm.ctx.wait.waiting_for_key();
+        if (wait_poll_needed
+            || key_wait_finished
+            || self.vm.ctx.runtime_is_skipping()
+            || self.vm.ctx.runtime_is_auto_mode())
+            && !self.vm.is_blocked()
+        {
             self.script_needs_pump = true;
         }
         self.ensure_requested_script_proc();
-        let render_suppressed = self.suppress_render_once;
-        self.suppress_render_once = false;
-        if env_is_set!("SG_PROC_FLOW_TRACE") {
+        let game_wipe = self.vm.ctx.globals.wipe.as_ref().and_then(|wipe| wipe.game_wipe);
+        // A load can ask to suppress its first redraw while the fade-in is
+        // already active. Render the fade so the host has a fresh black frame.
+        let render_suppressed = std::mem::take(&mut self.suppress_render_once) && game_wipe.is_none();
+        if std::env::var_os("SG_PROC_FLOW_TRACE").is_some() {
             eprintln!(
                 "[SG_PROC_FLOW] host redraw render_decision render_suppressed={} scene={:?} line={} flow={:?}",
                 render_suppressed,
@@ -1848,64 +1642,101 @@ impl SiglusHost {
             );
         }
         if !render_suppressed {
-            #[cfg(target_os = "horizon")]
-            if switch_trace_enabled {
-                crate::switch_host::report_switch_diagnostic(&format!(
-                    "siglus_switch: host-trace frame={} phase=frame-build-begin\n",
-                    switch_trace_frame
-                ));
+            let frame = {
+                let _perf = crate::perf_trace::Span::new("frame.assemble");
+                self.vm.ctx.render_frame_with_effects()
+            };
+            {
+                let _perf = crate::perf_trace::Span::new("renderer.render_frame");
+                let mut renderer = self.renderer.borrow_mut();
+                renderer.render_frame(&self.vm.ctx.images, &frame)?;
+                #[cfg(target_vendor = "apple")]
+                if game_wipe == Some(GameWipe::Out) && self.vm.ctx.globals.wipe_done() {
+                    renderer.finish_shared_presentation();
+                }
             }
-            #[cfg(target_os = "vita")]
-            let start = Instant::now();
-            let frame = self.vm.ctx.render_frame_with_effects();
-            #[cfg(target_os = "vita")]
-            crate::render::vita_stats::phase(crate::render::vita_stats::BUILD, start);
-            #[cfg(target_os = "horizon")]
-            if switch_trace_enabled {
-                let (wipe_type, wipe_progress, emote_count) = if let Some(wipe) = &frame.wipe {
-                    let emotes = wipe
-                        .under
-                        .iter()
-                        .chain(&wipe.current)
-                        .chain(&wipe.next)
-                        .chain(&wipe.over)
-                        .filter(|item| item.sprite.emote_render.is_some())
-                        .count();
-                    (wipe.wipe_type, wipe.progress, emotes)
-                } else {
-                    let emotes = frame
-                        .sprites
-                        .iter()
-                        .filter(|item| item.sprite.emote_render.is_some())
-                        .count();
-                    (-1, -1.0, emotes)
-                };
-                let movie = self.vm.ctx.movie.debug_memory_stats();
-                crate::switch_host::report_switch_diagnostic(&format!(
-                    "siglus_switch: host-trace frame={} phase=frame-build-complete sprites={} wipe-type={} wipe-progress={:.4} emotes={} movie-streams={} movie-frames={} movie-bytes={}\n",
-                    switch_trace_frame,
-                    frame.submitted_sprite_count(),
-                    wipe_type,
-                    wipe_progress,
-                    emote_count,
-                    movie.active_streams,
-                    movie.video_frames,
-                    movie.video_bytes,
-                ));
-                crate::switch_host::report_switch_diagnostic(&format!(
-                    "siglus_switch: host-trace frame={} phase=cpu-render-begin\n",
-                    switch_trace_frame
-                ));
-            }
-            self.renderer
-                .borrow_mut()
-                .render_frame(&self.vm.ctx.images, &frame)?;
-            #[cfg(target_os = "horizon")]
-            if switch_trace_enabled {
-                crate::switch_host::report_switch_diagnostic(&format!(
-                    "siglus_switch: host-trace frame={} phase=cpu-render-complete\n",
-                    switch_trace_frame
-                ));
+            if std::env::var_os("SG_FRAME_DUMP_DIR").is_some() {
+                let dir = std::env::var("SG_FRAME_DUMP_DIR").unwrap_or_default();
+                let n = self.redraw_count;
+                if n % 180 == 0 {
+                    let (w, h) = {
+                        let r = self.renderer.borrow();
+                        r.offscreen_size()
+                    };
+                    let needed = w as usize * h as usize * 4;
+                    let mut rgba = vec![0u8; needed];
+                    let read_ok = {
+                        let mut r = self.renderer.borrow_mut();
+                        r.read_offscreen_rgba(&mut rgba).is_ok()
+                    };
+                    if read_ok {
+                        // Texture sanity: locate the largest sprite image in
+                        // the frame and compare left/right strip brightness.
+                        // White right strip = partial texture upload/decode.
+                        {
+                            let frame_sprites = &frame.sprites;
+                            let mut best: Option<(usize, usize, usize, usize)> = None;
+                            for sp in frame_sprites {
+                                if let Some(img_id) = sp.sprite.image_id {
+                                    if let Some((img, _ver)) = self.vm.ctx.images.get_entry(img_id)
+                                    {
+                                        let area = (img.width as usize) * (img.height as usize);
+                                        if best.map(|(a, _, _, _)| area > a).unwrap_or(true) {
+                                            best = Some((
+                                                area,
+                                                img.width as usize,
+                                                img.height as usize,
+                                                img_id.index(),
+                                            ));
+                                            let _ = best;
+                                            // analyze right vs left strip
+                                            let w = img.width as usize;
+                                            let h = img.height as usize;
+                                            let strip = (w / 8).max(1);
+                                            let mut left_sum = 0u64;
+                                            let mut right_sum = 0u64;
+                                            for y in 0..h {
+                                                for x in 0..strip {
+                                                    let o = (y * w + x) * 4;
+                                                    left_sum += (img.rgba[o] as u64)
+                                                        + (img.rgba[o + 1] as u64)
+                                                        + (img.rgba[o + 2] as u64);
+                                                }
+                                                for x in (w - strip)..w {
+                                                    let o = (y * w + x) * 4;
+                                                    right_sum += (img.rgba[o] as u64)
+                                                        + (img.rgba[o + 1] as u64)
+                                                        + (img.rgba[o + 2] as u64);
+                                                }
+                                            }
+                                            let lavg = left_sum / (strip * h * 3) as u64;
+                                            let ravg = right_sum / (strip * h * 3) as u64;
+                                            if lavg.abs_diff(ravg) > 40 {
+                                                eprintln!(
+                                                    "[SG_TEX_TRACE] img{} {}x{} left_avg={} right_avg={} RIGHT_STRIP_DIFFERS",
+                                                    img_id.index(),
+                                                    w,
+                                                    h,
+                                                    lavg,
+                                                    ravg
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut ppm = Vec::with_capacity(w as usize * h as usize * 3 + 64);
+                        ppm.extend_from_slice(format!("P6\n{} {}\n255\n", w, h).as_bytes());
+                        for p in rgba.chunks_exact(4).take((w as usize) * (h as usize)) {
+                            ppm.push(p[0]);
+                            ppm.push(p[1]);
+                            ppm.push(p[2]);
+                        }
+                        let _ = std::fs::write(format!("{}/frame_{:06}.ppm", dir, n), &ppm);
+                        eprintln!("[SG_FRAME_DUMP] frame_{:06}.ppm {}x{}", n, w, h);
+                    }
+                }
             }
         }
         if self.script_resume_after_redraw {
@@ -1937,40 +1768,49 @@ fn vm_key_from_platform_code(code: i32) -> Option<VmKey> {
         0x28 => Some(VmKey::ArrowDown),
         0x30..=0x39 => Some(VmKey::Digit((code - 0x30) as u8)),
         0x41..=0x5A => Some(VmKey::Letter((code as u8 as char).to_ascii_uppercase())),
-        0x61..=0x7A => Some(VmKey::Letter((code as u8 as char).to_ascii_uppercase())),
-        // Codes 0x70..=0x7A use the lowercase ASCII mapping above.
-        0x7B => Some(VmKey::F(12)),
+        // This API accepts VK, not lowercase ASCII. 0x60..0x69 are the
+        // numpad and 0x70..0x87 are function keys, never letters.
+        0x70..=0x87 => Some(VmKey::F((code - 0x6F) as u8)),
+        1..=255 => Some(VmKey::VirtualKey(code as u8)),
         _ => None,
     }
 }
 
-/// Copy an optional C string, treating null or an empty string as absent.
-///
-/// # Safety
-///
-/// If non-null, `ptr` must point to a NUL-terminated string in a single
-/// readable allocation of at most `isize::MAX` bytes, including the terminator.
-/// The bytes must remain valid and unchanged for this call.
-pub unsafe fn cstr_opt(ptr: *const c_char) -> Option<String> {
-    if ptr.is_null() {
-        return None;
+#[cfg(test)]
+mod platform_key_tests {
+    use super::*;
+    #[test]
+    fn vk_contract_keeps_function_numpad_and_navigation_keys_distinct() {
+        for vk in [
+            0x21, 0x22, 0x60, 0x61, 0x69, 0x6b, 0x70, 0x7a, 0x7b, 0x87, 0xba,
+        ] {
+            let key = vm_key_from_platform_code(vk).unwrap();
+            assert_eq!(crate::runtime::input::vmkey_to_vk_code(key), Some(vk as u8));
+        }
+        assert_eq!(vm_key_from_platform_code(0x70), Some(VmKey::F(1)));
+        assert_eq!(vm_key_from_platform_code(0x50), Some(VmKey::Letter('P')));
+        assert!(vm_key_from_platform_code(-1).is_none());
+        assert!(vm_key_from_platform_code(256).is_none());
     }
-    let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().to_string();
-    if s.is_empty() { None } else { Some(s) }
 }
 
-/// Copy a UTF-8 C string, returning an error for null or invalid UTF-8.
-///
-/// # Safety
-///
-/// If non-null, `ptr` must point to a NUL-terminated string in a single
-/// readable allocation of at most `isize::MAX` bytes, including the terminator.
-/// The bytes must remain valid and unchanged for this call.
-pub unsafe fn cstr_required(ptr: *const c_char, what: &str) -> Result<String> {
-    if ptr.is_null() {
-        anyhow::bail!("{what} is null");
+pub unsafe fn cstr_opt(ptr: *const c_char) -> Option<String> {
+    unsafe {
+        if ptr.is_null() {
+            return None;
+        }
+        let s = CStr::from_ptr(ptr).to_string_lossy().to_string();
+        if s.is_empty() { None } else { Some(s) }
     }
-    Ok(unsafe { CStr::from_ptr(ptr) }.to_str()?.to_string())
+}
+
+pub unsafe fn cstr_required(ptr: *const c_char, what: &str) -> Result<String> {
+    unsafe {
+        if ptr.is_null() {
+            anyhow::bail!("{what} is null");
+        }
+        Ok(CStr::from_ptr(ptr).to_str()?.to_string())
+    }
 }
 
 pub fn parse_bool_exit(result: Result<bool>, context: &str) -> i32 {
@@ -1986,59 +1826,4 @@ pub fn parse_bool_exit(result: Result<bool>, context: &str) -> i32 {
 
 pub fn default_frame_interval_ms(dt_ms: u32) -> u32 {
     if dt_ms == 0 { FRAME_INTERVAL_MS } else { dt_ms }
-}
-
-#[cfg(test)]
-mod proc_poll_tests {
-    use super::*;
-
-    #[test]
-    fn host_proc_stack_polls_game_end_wipe_and_time_wait_without_input() {
-        assert!(SiglusHost::proc_top_needs_poll(
-            Some(ProcType::GameEndWipe),
-            false,
-            false
-        ));
-        assert!(SiglusHost::proc_top_needs_poll(
-            Some(ProcType::TimeWait),
-            false,
-            false
-        ));
-        assert!(SiglusHost::proc_top_needs_poll(
-            Some(ProcType::ReturnToMenu),
-            false,
-            false
-        ));
-        assert!(SiglusHost::proc_top_needs_poll(
-            Some(ProcType::EndGame),
-            false,
-            false
-        ));
-        assert!(!SiglusHost::proc_top_needs_poll(
-            Some(ProcType::SyscomWarning),
-            true,
-            false
-        ));
-        assert!(SiglusHost::proc_top_needs_poll(
-            Some(ProcType::SyscomWarning),
-            false,
-            false
-        ));
-        assert!(!SiglusHost::proc_top_needs_poll(
-            Some(ProcType::MsgBack),
-            false,
-            true
-        ));
-        assert!(SiglusHost::proc_top_needs_poll(
-            Some(ProcType::MsgBack),
-            false,
-            false
-        ));
-        assert!(!SiglusHost::proc_top_needs_poll(
-            Some(ProcType::Script),
-            false,
-            false
-        ));
-        assert!(!SiglusHost::proc_top_needs_poll(None, false, false));
-    }
 }

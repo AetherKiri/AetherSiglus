@@ -3,15 +3,10 @@ use std::collections::HashMap;
 use game_network::fs;
 #[cfg(not(any(feature="nfs", feature="smb")))]
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
-
-#[cfg(target_os = "vita")]
-unsafe extern "C" {
-    fn siglus_vita_log_marker(message: *const u8);
-}
 
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::Compression;
@@ -181,7 +176,7 @@ impl Default for ScenePckDecodeOptions {
         Self {
             exe_angou_element: None,
             easy_angou_code: None,
-            string_encryption_override: StringEncryptionOverride::Xor,
+            string_encryption_override: StringEncryptionOverride::Mdl,
         }
     }
 }
@@ -195,7 +190,7 @@ impl ScenePckDecodeOptions {
             .map(|v| v.to_vec());
         let string_encryption_override = cfg
             .map(|cfg| cfg.override_string_encryption)
-            .unwrap_or(StringEncryptionOverride::Xor);
+            .unwrap_or(StringEncryptionOverride::Mdl);
         Ok(Self {
             exe_angou_element: exe,
             easy_angou_code: Some(crate::keys::SCENE_KEY.to_vec()),
@@ -206,67 +201,15 @@ impl ScenePckDecodeOptions {
 
 #[derive(Debug, Clone)]
 pub struct ScenePck {
-    pub buf: Arc<Vec<u8>>,
+    pub buf: Arc<[u8]>,
     pub header: PackScnHeader,
     pub scn_name_map: HashMap<String, usize>,
     pub inc_prop_name_map: HashMap<u32, String>,
+    /// Immutable include-command names shared by scene execution cursors.
     pub inc_cmd_name_map: Arc<HashMap<u32, String>>,
     pub inc_props: Vec<PackIncProp>,
     pub inc_cmds: Vec<PackIncCmd>,
     pub string_codec: SceneStringCodec,
-    /// Set by `load_lazy`: `buf` is then the decrypted but still compressed
-    /// pack, and scenes are decompressed when asked for.
-    lazy: Option<Arc<LazyScenes>>,
-}
-
-/// Scenes of a lazily loaded pack: where each compressed chunk lies in
-/// `ScenePck::buf`, and the scenes decompressed so far (kept while any
-/// stream still holds them).
-#[derive(Debug)]
-struct LazyScenes {
-    compressed: bool,
-    ranges: Vec<Range<usize>>,
-    decoded: std::sync::Mutex<HashMap<usize, std::sync::Weak<Vec<u8>>>>,
-}
-
-/// Scene names to numbers, from the pack's name tables (before the scene
-/// data, so the same in a rebuilt and a lazily loaded pack).
-fn read_scene_name_map(buf: &[u8], header: &PackScnHeader) -> Result<HashMap<String, usize>> {
-    let mut scn_name_map = HashMap::new();
-    let name_idx_ofs = header.scn_name_index_list_ofs as usize;
-    let name_cnt = header.scn_name_cnt.max(0) as usize;
-    let name_list_ofs = header.scn_name_list_ofs as usize;
-    if name_idx_ofs + name_cnt * 8 <= buf.len() && name_list_ofs <= buf.len() {
-        for i in 0..name_cnt {
-            let idx = CIndex::read(buf, name_idx_ofs + i * 8)?;
-            let o = idx.offset.max(0) as usize;
-            let n = idx.size.max(0) as usize;
-            let byte_off = name_list_ofs
-                .checked_add(o * 2)
-                .ok_or_else(|| anyhow!("scene_pck: name offset overflow"))?;
-            let byte_end = byte_off
-                .checked_add(n * 2)
-                .ok_or_else(|| anyhow!("scene_pck: name size overflow"))?;
-            if byte_end > buf.len() {
-                continue;
-            }
-            let mut u16s = Vec::with_capacity(n);
-            for j in 0..n {
-                let p = byte_off + j * 2;
-                let w = u16::from_le_bytes([buf[p], buf[p + 1]]);
-                if w == 0 {
-                    break;
-                }
-                u16s.push(w);
-            }
-            let s = String::from_utf16_lossy(&u16s);
-            if !s.is_empty() {
-                scn_name_map.insert(s, i);
-            }
-        }
-    }
-
-    Ok(scn_name_map)
 }
 
 fn read_pack_inc_props(buf: &[u8], list_ofs: usize, count: usize) -> Result<Vec<PackIncProp>> {
@@ -369,13 +312,13 @@ fn read_scene_string_header(chunk: &[u8]) -> Result<(usize, usize, usize)> {
     ))
 }
 
-fn write_mdl_string_candidate<W: Write>(
-    out: &mut W,
+fn append_mdl_string_candidates<P: Write, X: Write>(
+    plain: &mut P,
+    xor: &mut X,
     chunk: &[u8],
     index_list_ofs: usize,
     str_list_ofs: usize,
     str_id: usize,
-    codec: SceneStringCodec,
 ) -> Result<usize> {
     let idx = CIndex::read(chunk, index_list_ofs + str_id * 8)?;
     if idx.offset < 0 || idx.size < 0 {
@@ -400,25 +343,37 @@ fn write_mdl_string_candidate<W: Write>(
         bail!("scene_pck: scene string data out of bounds");
     }
 
-    out.write_all(&(units as u32).to_le_bytes())?;
+    plain.write_all(&(units as u32).to_le_bytes())?;
+    plain.write_all(&chunk[byte_off..byte_end])?;
+    xor.write_all(&(units as u32).to_le_bytes())?;
     let key = (28807u32).wrapping_mul(str_id as u32) as u16;
+    let mut decoded = Vec::with_capacity(byte_end - byte_off);
     for unit_no in 0..units {
         let pos = byte_off + unit_no * 2;
         let raw = u16::from_le_bytes([chunk[pos], chunk[pos + 1]]);
-        let decoded = match codec {
-            SceneStringCodec::Plain => raw,
-            SceneStringCodec::Xor => raw ^ key,
-        };
-        out.write_all(&decoded.to_le_bytes())?;
+        decoded.extend_from_slice(&(raw ^ key).to_le_bytes());
     }
+    xor.write_all(&decoded)?;
     Ok(units)
 }
 
 fn detect_scene_string_codec_mdl(buf: &[u8], header: &PackScnHeader) -> Result<SceneStringCodec> {
+    // Preserve the complete MDL corpus and compression level. Feeding the
+    // compressor two bytes at a time made codec detection dominate startup;
+    // buffer identical candidate bytes into normal compression-sized blocks.
+    let mut plain = BufWriter::with_capacity(
+        64 * 1024,
+        DeflateEncoder::new(Vec::new(), Compression::best()),
+    );
+    let mut xor = BufWriter::with_capacity(
+        64 * 1024,
+        DeflateEncoder::new(Vec::new(), Compression::best()),
+    );
     let scn_cnt = header.scn_data_cnt.max(header.scn_data_index_cnt).max(0) as usize;
     let idx_ofs = header.scn_data_index_list_ofs.max(0) as usize;
     let data_base = header.scn_data_list_ofs.max(0) as usize;
-    let mut detector = MdlDetector::new();
+    let mut total_units = 0usize;
+
     for scn_no in 0..scn_cnt {
         let idx = CIndex::read(buf, idx_ofs + scn_no * 8)?;
         if idx.size <= 0 {
@@ -433,98 +388,60 @@ fn detect_scene_string_codec_mdl(buf: &[u8], header: &PackScnHeader) -> Result<S
         let chunk = buf
             .get(chunk_start..chunk_end)
             .ok_or_else(|| anyhow!("scene_pck: scene out of bounds during MDL detection"))?;
-        detector.feed(scn_no, chunk)?;
-    }
-    detector.finish()
-}
+        let (string_index_ofs, string_count, string_list_ofs) =
+            match read_scene_string_header(chunk) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+        let index_end = string_index_ofs
+            .checked_add(
+                string_count
+                    .checked_mul(8)
+                    .ok_or_else(|| anyhow!("scene_pck: string index size overflow"))?,
+            )
+            .ok_or_else(|| anyhow!("scene_pck: string index offset overflow"))?;
+        if index_end > chunk.len() || string_list_ofs > chunk.len() {
+            continue;
+        }
 
-/// Compares how well the scene strings compress decoded as plain UTF-16 and
-/// as XORed UTF-16; fed one decoded scene at a time.
-struct MdlDetector {
-    plain: DeflateEncoder<Vec<u8>>,
-    xor: DeflateEncoder<Vec<u8>>,
-    total_units: usize,
-}
-
-impl MdlDetector {
-    fn new() -> Self {
-        Self {
-            plain: DeflateEncoder::new(Vec::new(), Compression::best()),
-            xor: DeflateEncoder::new(Vec::new(), Compression::best()),
-            total_units: 0,
+        // Identical scene/string framing is written to both candidates. The
+        // only difference is the candidate decoding of each UTF-16 code unit.
+        plain.write_all(&(scn_no as u32).to_le_bytes())?;
+        xor.write_all(&(scn_no as u32).to_le_bytes())?;
+        for str_id in 0..string_count {
+            plain.write_all(&(str_id as u32).to_le_bytes())?;
+            xor.write_all(&(str_id as u32).to_le_bytes())?;
+            total_units = total_units.saturating_add(append_mdl_string_candidates(
+                &mut plain,
+                &mut xor,
+                chunk,
+                string_index_ofs,
+                string_list_ofs,
+                str_id,
+            )?);
         }
     }
 
-    fn feed(&mut self, scn_no: usize, chunk: &[u8]) -> Result<()> {
-        let Self {
-            plain,
-            xor,
-            total_units,
-        } = self;
-        {
-            let (string_index_ofs, string_count, string_list_ofs) =
-                match read_scene_string_header(chunk) {
-                    Ok(v) => v,
-                    Err(_) => return Ok(()),
-                };
-            let index_end = string_index_ofs
-                .checked_add(
-                    string_count
-                        .checked_mul(8)
-                        .ok_or_else(|| anyhow!("scene_pck: string index size overflow"))?,
-                )
-                .ok_or_else(|| anyhow!("scene_pck: string index offset overflow"))?;
-            if index_end > chunk.len() || string_list_ofs > chunk.len() {
-                return Ok(());
-            }
-
-            // Identical scene/string framing is written to both candidates. The
-            // only difference is the candidate decoding of each UTF-16 code unit.
-            plain.write_all(&(scn_no as u32).to_le_bytes())?;
-            xor.write_all(&(scn_no as u32).to_le_bytes())?;
-            for str_id in 0..string_count {
-                plain.write_all(&(str_id as u32).to_le_bytes())?;
-                xor.write_all(&(str_id as u32).to_le_bytes())?;
-                *total_units = total_units.saturating_add(write_mdl_string_candidate(
-                    plain,
-                    chunk,
-                    string_index_ofs,
-                    string_list_ofs,
-                    str_id,
-                    SceneStringCodec::Plain,
-                )?);
-                let _ = write_mdl_string_candidate(
-                    xor,
-                    chunk,
-                    string_index_ofs,
-                    string_list_ofs,
-                    str_id,
-                    SceneStringCodec::Xor,
-                )?;
-            }
-        }
-        Ok(())
+    if total_units == 0 {
+        return Ok(SceneStringCodec::Xor);
     }
-
-    fn finish(self) -> Result<SceneStringCodec> {
-        let Self {
-            plain,
-            xor,
-            total_units,
-        } = self;
-        if total_units == 0 {
-            return Ok(SceneStringCodec::Xor);
-        }
-        let plain_len = plain.finish()?.len();
-        let xor_len = xor.finish()?.len();
-        Ok(if plain_len < xor_len {
-            SceneStringCodec::Plain
-        } else {
-            // Preserve the historical runtime behavior on ties or weak/noisy
-            // corpora; MDL must strictly prefer Plain before we disable XOR.
-            SceneStringCodec::Xor
-        })
-    }
+    let plain_len = plain
+        .into_inner()
+        .map_err(|e| e.into_error())?
+        .finish()?
+        .len();
+    let xor_len = xor
+        .into_inner()
+        .map_err(|e| e.into_error())?
+        .finish()?
+        .len();
+    Ok(if plain_len < xor_len {
+        SceneStringCodec::Plain
+    } else {
+        // Preserve the historical runtime behavior on ties or weak/noisy
+        // corpora; MDL must strictly prefer Plain before we disable XOR.
+        SceneStringCodec::Xor
+    })
 }
 
 fn resolve_scene_string_codec(
@@ -539,44 +456,9 @@ fn resolve_scene_string_codec(
     }
 }
 
-fn read_scene_pck_bytes(path: &Path) -> Result<Vec<u8>> {
-    #[cfg(target_os = "horizon")]
-    {
-        // `std::fs::read` reserves metadata().len() up front. fsdev metadata
-        // is not reliable on this custom target, so read the pack in bounded
-        // chunks and grow the Vec from actual bytes received.
-        let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            let count = file
-                .read(&mut chunk)
-                .with_context(|| format!("read {}", path.display()))?;
-            if count == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&chunk[..count]);
-        }
-        return Ok(bytes);
-    }
-
-    #[cfg(not(target_os = "horizon"))]
-    {
-        fs::read(path).with_context(|| format!("read {}", path.display()))
-    }
-}
-
 impl ScenePck {
     pub fn load_and_rebuild(path: &Path, opt: &ScenePckDecodeOptions) -> Result<Self> {
-        #[cfg(target_os = "vita")]
-        unsafe {
-            siglus_vita_log_marker(c"scene-pck: read begin".as_ptr().cast())
-        };
-        let tmp = read_scene_pck_bytes(path)?;
-        #[cfg(target_os = "vita")]
-        unsafe {
-            siglus_vita_log_marker(c"scene-pck: read complete".as_ptr().cast())
-        };
+        let tmp = fs::read(path).with_context(|| format!("read {}", path.display()))?;
         Self::load_and_rebuild_from_bytes(tmp, opt)
     }
 
@@ -597,10 +479,6 @@ impl ScenePck {
         // Rebuild m_scn_data exactly like the original implementation: keep everything before scn_data_list_ofs,
         // then append decrypted/decompressed scene chunks contiguously.
         let mut out = tmp[..scn_data_list_ofs].to_vec();
-        #[cfg(target_os = "vita")]
-        unsafe {
-            siglus_vita_log_marker(c"scene-pck: rebuild begin".as_ptr().cast())
-        };
 
         // Load original index list from the input.
         let idx_ofs = header.scn_data_index_list_ofs as usize;
@@ -617,49 +495,6 @@ impl ScenePck {
             idx_list.push(CIndex::read(&tmp, idx_ofs + i * 8)?);
         }
 
-        // The rebuilt scene pack is much larger than the compressed input.
-        // Read each chunk's LZSS output size before rebuilding so Vec needs
-        // one allocation instead of growing and copying tens of MiB at a time.
-        let estimated_scene_bytes = idx_list.iter().try_fold(0usize, |total, entry| {
-            if entry.size <= 0 {
-                return Some(total);
-            }
-            let size = if header.original_source_header_size <= 0 {
-                entry.size as usize
-            } else {
-                let start = scn_data_list_ofs.checked_add(entry.offset.max(0) as usize)?;
-                let encrypted = tmp.get(start..start.checked_add(8)?)?;
-                let mut lzss_header = [0u8; 8];
-                for (index, byte) in encrypted.iter().enumerate() {
-                    let exe_byte = if header.scn_data_exe_angou_mod != 0 {
-                        opt.exe_angou_element
-                            .as_deref()
-                            .filter(|key| !key.is_empty())
-                            .map_or(0, |key| key[index % key.len()])
-                    } else {
-                        0
-                    };
-                    let easy_byte = opt
-                        .easy_angou_code
-                        .as_deref()
-                        .filter(|key| !key.is_empty())
-                        .map_or(0, |key| key[index % key.len()]);
-                    lzss_header[index] = byte ^ exe_byte ^ easy_byte;
-                }
-                u32::from_le_bytes(lzss_header[4..8].try_into().ok()?) as usize
-            };
-            total.checked_add(size)
-        });
-        if let Some(estimated_scene_bytes) = estimated_scene_bytes {
-            let prefix = scn_data_list_ofs
-                .checked_add(idx_list.first().map_or(0, |x| x.offset.max(0) as usize));
-            if let Some(total_len) = prefix.and_then(|n| n.checked_add(estimated_scene_bytes)) {
-                if total_len > out.len() {
-                    out.try_reserve_exact(total_len - out.len())?;
-                }
-            }
-        }
-
         let mut offset = idx_list
             .first()
             .map(|x| x.offset.max(0) as usize)
@@ -669,10 +504,6 @@ impl ScenePck {
         }
 
         for scn_no in 0..scn_cnt {
-            #[cfg(target_os = "vita")]
-            if scn_no % 500 == 0 {
-                unsafe { siglus_vita_log_marker(c"scene-pck: rebuilding scenes".as_ptr().cast()) };
-            }
             let entry = idx_list[scn_no];
             let mut new_size = 0usize;
 
@@ -760,7 +591,41 @@ impl ScenePck {
                 .ok_or_else(|| anyhow!("scene_pck: offset overflow"))?;
         }
 
-        let scn_name_map = read_scene_name_map(&out, &header)?;
+        // Build name map.
+        let mut scn_name_map = HashMap::new();
+        let name_idx_ofs = header.scn_name_index_list_ofs as usize;
+        let name_cnt = header.scn_name_cnt.max(0) as usize;
+        let name_list_ofs = header.scn_name_list_ofs as usize;
+        if name_idx_ofs + name_cnt * 8 <= out.len() && name_list_ofs <= out.len() {
+            for i in 0..name_cnt {
+                let idx = CIndex::read(&out, name_idx_ofs + i * 8)?;
+                let o = idx.offset.max(0) as usize;
+                let n = idx.size.max(0) as usize;
+                let byte_off = name_list_ofs
+                    .checked_add(o * 2)
+                    .ok_or_else(|| anyhow!("scene_pck: name offset overflow"))?;
+                let byte_end = byte_off
+                    .checked_add(n * 2)
+                    .ok_or_else(|| anyhow!("scene_pck: name size overflow"))?;
+                if byte_end > out.len() {
+                    continue;
+                }
+                let mut u16s = Vec::with_capacity(n);
+                for j in 0..n {
+                    let p = byte_off + j * 2;
+                    let w = u16::from_le_bytes([out[p], out[p + 1]]);
+                    if w == 0 {
+                        break;
+                    }
+                    u16s.push(w);
+                }
+                let s = String::from_utf16_lossy(&u16s);
+                if !s.is_empty() {
+                    scn_name_map.insert(s, i);
+                }
+            }
+        }
+
         let inc_prop_name_map = read_indexed_utf16_name_map(
             &out,
             header.inc_prop_name_index_list_ofs.max(0) as usize,
@@ -785,17 +650,9 @@ impl ScenePck {
         )?;
         let string_codec =
             resolve_scene_string_codec(&out, &header, opt.string_encryption_override)?;
-        #[cfg(target_os = "vita")]
-        unsafe {
-            siglus_vita_log_marker(c"scene-pck: rebuild complete".as_ptr().cast())
-        };
 
-        drop(tmp);
         Ok(Self {
-            // Arc<Vec<u8>> shares the rebuilt allocation directly. Converting
-            // to Arc<[u8]> copies the entire pack, which is tens of MiB for
-            // RewriteHF and can exceed the Vita startup memory budget.
-            buf: Arc::new(out),
+            buf: Arc::from(out.into_boxed_slice()),
             header,
             scn_name_map,
             inc_prop_name_map,
@@ -803,162 +660,7 @@ impl ScenePck {
             inc_props,
             inc_cmds,
             string_codec,
-            lazy: None,
         })
-    }
-
-    /// Opens a pack without rebuilding it: scenes stay compressed (a
-    /// quarter of the rebuilt size for RewriteHF, 11 MiB instead of 43)
-    /// and are decompressed when a scene is first used.
-    pub fn load_lazy(path: &Path, opt: &ScenePckDecodeOptions) -> Result<Self> {
-        Self::load_lazy_from_bytes(read_scene_pck_bytes(path)?, opt)
-    }
-
-    pub fn load_lazy_from_bytes(mut tmp: Vec<u8>, opt: &ScenePckDecodeOptions) -> Result<Self> {
-        if tmp.len() < 4 {
-            bail!("scene_pck: file too short");
-        }
-        let has_signature = tmp.len() >= 8 && &tmp[0..8] == b"pack_scn";
-        let header = PackScnHeader::read(&tmp, 0, has_signature)?;
-        let scn_data_list_ofs = header.scn_data_list_ofs as usize;
-        if scn_data_list_ofs > tmp.len() {
-            bail!("scene_pck: scn_data_list_ofs out of bounds");
-        }
-        let idx_ofs = header.scn_data_index_list_ofs as usize;
-        let scn_cnt = if header.scn_data_cnt > 0 {
-            header.scn_data_cnt as usize
-        } else {
-            header.scn_data_index_cnt.max(0) as usize
-        };
-        if idx_ofs + scn_cnt * 8 > tmp.len() {
-            bail!("scene_pck: scn_data_index_list out of bounds");
-        }
-        let compressed = header.original_source_header_size > 0;
-        let mut ranges = Vec::with_capacity(scn_cnt);
-        for scn_no in 0..scn_cnt {
-            let entry = CIndex::read(&tmp, idx_ofs + scn_no * 8)?;
-            if entry.size <= 0 {
-                ranges.push(0..0);
-                continue;
-            }
-            let start = scn_data_list_ofs
-                .checked_add(entry.offset.max(0) as usize)
-                .ok_or_else(|| anyhow!("scene_pck: offset overflow"))?;
-            let end = start
-                .checked_add(entry.size as usize)
-                .ok_or_else(|| anyhow!("scene_pck: size overflow"))?;
-            if end > tmp.len() {
-                bail!("scene_pck: scn chunk out of bounds (scn_no={scn_no})");
-            }
-            // Decrypt in place now; only the LZSS stage is left for later.
-            if compressed {
-                let chunk = &mut tmp[start..end];
-                if header.scn_data_exe_angou_mod != 0
-                    && let Some(exe) = opt.exe_angou_element.as_deref().filter(|k| !k.is_empty())
-                {
-                    for (i, b) in chunk.iter_mut().enumerate() {
-                        *b ^= exe[i % exe.len()];
-                    }
-                }
-                if let Some(easy) = opt.easy_angou_code.as_deref().filter(|k| !k.is_empty()) {
-                    for (i, b) in chunk.iter_mut().enumerate() {
-                        *b ^= easy[i % easy.len()];
-                    }
-                }
-            }
-            ranges.push(start..end);
-        }
-        let lazy = Arc::new(LazyScenes {
-            compressed,
-            ranges,
-            decoded: std::sync::Mutex::new(HashMap::new()),
-        });
-
-        let scn_name_map = read_scene_name_map(&tmp, &header)?;
-        let inc_prop_name_map = read_indexed_utf16_name_map(
-            &tmp,
-            header.inc_prop_name_index_list_ofs.max(0) as usize,
-            header.inc_prop_name_cnt.max(0) as usize,
-            header.inc_prop_name_list_ofs.max(0) as usize,
-        )?;
-        let inc_cmd_name_map = read_indexed_utf16_name_map(
-            &tmp,
-            header.inc_cmd_name_index_list_ofs.max(0) as usize,
-            header.inc_cmd_name_cnt.max(0) as usize,
-            header.inc_cmd_name_list_ofs.max(0) as usize,
-        )?;
-        let inc_props = read_pack_inc_props(
-            &tmp,
-            header.inc_prop_list_ofs.max(0) as usize,
-            header.inc_prop_cnt.max(0) as usize,
-        )?;
-        let inc_cmds = read_pack_inc_cmds(
-            &tmp,
-            header.inc_cmd_list_ofs.max(0) as usize,
-            header.inc_cmd_cnt.max(0) as usize,
-        )?;
-        let mut pack = Self {
-            buf: Arc::new(tmp),
-            header,
-            scn_name_map,
-            inc_prop_name_map,
-            inc_cmd_name_map: Arc::new(inc_cmd_name_map),
-            inc_props,
-            inc_cmds,
-            string_codec: SceneStringCodec::Xor,
-            lazy: Some(lazy),
-        };
-        pack.string_codec = match opt.string_encryption_override {
-            StringEncryptionOverride::Xor => SceneStringCodec::Xor,
-            StringEncryptionOverride::None => SceneStringCodec::Plain,
-            StringEncryptionOverride::Mdl => {
-                // One decoded scene at a time.
-                let mut detector = MdlDetector::new();
-                for scn_no in 0..scn_cnt {
-                    let chunk = pack.scn_data_slice(scn_no)?;
-                    if !chunk.is_empty() {
-                        detector.feed(scn_no, &chunk)?;
-                    }
-                }
-                detector.finish()?
-            }
-        };
-        Ok(pack)
-    }
-
-    /// Whether scenes are decompressed on demand (`load_lazy`).
-    pub fn is_lazy(&self) -> bool {
-        self.lazy.is_some()
-    }
-
-    /// A lazily loaded scene, decompressed now or shared with whoever still
-    /// holds it.
-    fn lazy_scene(
-        lazy: &LazyScenes,
-        buf: &Arc<Vec<u8>>,
-        scn_no: usize,
-    ) -> Result<(Arc<Vec<u8>>, Range<usize>)> {
-        let range = lazy
-            .ranges
-            .get(scn_no)
-            .cloned()
-            .ok_or_else(|| anyhow!("scene_pck: scn_no out of range"))?;
-        if range.is_empty() || !lazy.compressed {
-            return Ok((buf.clone(), range));
-        }
-        let mut decoded = lazy.decoded.lock().expect("scene cache lock poisoned");
-        if let Some(scene) = decoded.get(&scn_no).and_then(std::sync::Weak::upgrade) {
-            let len = scene.len();
-            return Ok((scene, 0..len));
-        }
-        let scene = Arc::new(
-            lzss_unpack_lenient(&buf[range])
-                .with_context(|| format!("scene_pck: lzss unpack scn_no={scn_no}"))?,
-        );
-        decoded.retain(|_, weak| weak.strong_count() > 0);
-        decoded.insert(scn_no, Arc::downgrade(&scene));
-        let len = scene.len();
-        Ok((scene, 0..len))
     }
 
     fn scn_data_range(&self, scn_no: usize) -> Result<Range<usize>> {
@@ -984,24 +686,15 @@ impl ScenePck {
         Ok(off..end)
     }
 
-    /// A scene's bytecode (decompressed first for a lazily loaded pack).
-    pub fn scn_data_slice(&self, scn_no: usize) -> Result<std::borrow::Cow<'_, [u8]>> {
-        if let Some(lazy) = &self.lazy {
-            let (owner, range) = Self::lazy_scene(lazy, &self.buf, scn_no)?;
-            return Ok(std::borrow::Cow::Owned(owner[range].to_vec()));
-        }
+    pub fn scn_data_slice(&self, scn_no: usize) -> Result<&[u8]> {
         let range = self.scn_data_range(scn_no)?;
-        Ok(std::borrow::Cow::Borrowed(&self.buf[range]))
+        Ok(&self.buf[range])
     }
 
     /// Return shared backing storage plus the scene-local byte range.
     /// SceneStream uses this to borrow directly from the rebuilt Scene.pck
-    /// (or, lazily loaded, from the scene's own decompressed buffer) without
-    /// copying or leaking each visited scene chunk.
-    pub fn scn_data_shared(&self, scn_no: usize) -> Result<(Arc<Vec<u8>>, Range<usize>)> {
-        if let Some(lazy) = &self.lazy {
-            return Self::lazy_scene(lazy, &self.buf, scn_no);
-        }
+    /// without copying or leaking each visited scene chunk.
+    pub fn scn_data_shared(&self, scn_no: usize) -> Result<(Arc<[u8]>, Range<usize>)> {
         let range = self.scn_data_range(scn_no)?;
         Ok((self.buf.clone(), range))
     }
@@ -1010,19 +703,15 @@ impl ScenePck {
         if let Ok(i) = name_or_index.parse::<usize>() {
             return Some(i);
         }
-
-        // Original SiglusCompiler lower-cases every scene name written into
-        // Scene.pck (`main_proc_link.cpp`), and the runtime lexer lower-cases
-        // the requested name before looking it up (`tnm_lexer.cpp::get_scn_no`).
-        // Script source is therefore allowed to spell a scene with arbitrary
-        // ASCII case, e.g. `_RB_titlemenu` while the pack contains
-        // `_rb_titlemenu`.  Keep the fast exact lookup first, then mirror the
-        // original case-insensitive lookup semantics.
         self.scn_name_map.get(name_or_index).copied().or_else(|| {
-            self.scn_name_map.iter().find_map(|(name, scene_no)| {
-                name.eq_ignore_ascii_case(name_or_index)
-                    .then_some(*scene_no)
-            })
+            // Script scene names are case-insensitive, just like named user
+            // commands. Compiled packs can store a lowercased name while a
+            // jump/farcall operand retains the source spelling.
+            self.scn_name_map
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(name_or_index))
+                .map(|(_, no)| *no)
+                .min()
         })
     }
 
@@ -1094,16 +783,20 @@ fn find_child_case_insensitive(
     }
 }
 
+pub const SCENE_PACK_NAMES: [&str; 2] = ["Scene.pck", "SceneZH.pck"];
+
 /// Helper for typical game directory layout using the Windows-style
 /// case-insensitive path semantics expected by Siglus.
 pub fn find_scene_pck_in_project(project_dir: &Path) -> Result<std::path::PathBuf> {
-    if let Some(path) = find_child_case_insensitive(project_dir, "Scene.pck", false)? {
-        return Ok(path);
-    }
-    if let Some(data_dir) = find_child_case_insensitive(project_dir, "Data", true)?
-        && let Some(path) = find_child_case_insensitive(&data_dir, "Scene.pck", false)?
-    {
-        return Ok(path);
+    for name in SCENE_PACK_NAMES {
+        if let Some(path) = find_child_case_insensitive(project_dir, name, false)? {
+            return Ok(path);
+        }
+        if let Some(data_dir) = find_child_case_insensitive(project_dir, "Data", true)?
+            && let Some(path) = find_child_case_insensitive(&data_dir, name, false)?
+        {
+            return Ok(path);
+        }
     }
     bail!(
         "scene_pck: Scene.pck not found under {}",
@@ -1112,7 +805,7 @@ pub fn find_scene_pck_in_project(project_dir: &Path) -> Result<std::path::PathBu
 }
 
 #[cfg(test)]
-mod scene_name_lookup_tests {
+mod scene_name_tests {
     use super::*;
 
     fn header_for_lookup_test() -> PackScnHeader {
@@ -1143,23 +836,60 @@ mod scene_name_lookup_tests {
         }
     }
 
-    #[test]
-    fn scene_name_lookup_matches_original_case_insensitive_lexer() {
-        let mut scn_name_map = HashMap::new();
-        scn_name_map.insert("_rb_titlemenu".to_string(), 37);
-        let pck = ScenePck {
-            buf: Arc::new(Vec::new()),
+    fn pack_with_names(names: &[(&str, usize)]) -> ScenePck {
+        ScenePck {
+            buf: Arc::from(Vec::<u8>::new().into_boxed_slice()),
             header: header_for_lookup_test(),
-            scn_name_map,
+            scn_name_map: names
+                .iter()
+                .map(|(name, no)| (name.to_string(), *no))
+                .collect(),
             inc_prop_name_map: HashMap::new(),
             inc_cmd_name_map: Arc::default(),
             inc_props: Vec::new(),
             inc_cmds: Vec::new(),
             string_codec: SceneStringCodec::Xor,
-            lazy: None,
-        };
+        }
+    }
 
-        assert_eq!(pck.find_scene_no("_RB_titlemenu"), Some(37));
-        assert_eq!(pck.find_scene_no("_rb_titlemenu"), Some(37));
+    #[test]
+    fn scene_lookup_matches_script_names_without_ascii_case() {
+        let pack = pack_with_names(&[("_title_menu", 2), ("背景_test", 3)]);
+        assert_eq!(pack.find_scene_no("_TITLE_Menu"), Some(2));
+        assert_eq!(pack.find_scene_no("背景_TEST"), Some(3));
+        assert_eq!(pack.find_scene_no("missing"), None);
+        assert_eq!(pack.find_scene_no("12"), Some(12));
+        assert_eq!(pack.find_scene_name(2), Some("_title_menu"));
+    }
+
+    #[test]
+    fn scene_lookup_preserves_exact_match_and_stable_fallback() {
+        let pack = pack_with_names(&[("Title", 7), ("TITLE", 4)]);
+        assert_eq!(pack.find_scene_no("Title"), Some(7));
+        assert_eq!(pack.find_scene_no("TITLE"), Some(4));
+        assert_eq!(pack.find_scene_no("title"), Some(4));
+    }
+
+    #[test]
+    fn mdl_candidates_preserve_plain_and_xor_byte_streams() {
+        let mut chunk = vec![0u8; 30];
+        chunk[20..24].copy_from_slice(&3i32.to_le_bytes());
+        chunk[24..30].copy_from_slice(&[0x41, 0, 0x42, 0, 0x43, 0]);
+        let mut plain = Vec::new();
+        let mut xor = Vec::new();
+        assert_eq!(
+            append_mdl_string_candidates(&mut plain, &mut xor, &chunk, 0, 24, 2).unwrap(),
+            3
+        );
+        let key = (28807u32.wrapping_mul(2)) as u16;
+        let mut expected_xor = 3u32.to_le_bytes().to_vec();
+        for raw in [0x41u16, 0x42, 0x43] {
+            expected_xor.extend_from_slice(&(raw ^ key).to_le_bytes());
+        }
+        assert_eq!(
+            plain,
+            [3u32.to_le_bytes().as_slice(), &[0x41, 0, 0x42, 0, 0x43, 0]].concat()
+        );
+        assert_eq!(xor, expected_xor);
     }
 }

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 fn make_vm(scene_name: &str, z: i32) -> Result<SceneVm<'static>> {
     let project = std::env::var_os("TITLE_PROBE_PROJECT")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/Users/xmoe/Documents/siglus_rs-main/testcase"));
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testcase"));
     let pck_path = siglus_scene_vm::resource::find_scene_pck_path(&project)?;
     let opt = siglus_scene_vm::resource::load_scene_pck_decode_options(&project)?;
     let pack = ScenePck::load_and_rebuild(&pck_path, &opt)?;

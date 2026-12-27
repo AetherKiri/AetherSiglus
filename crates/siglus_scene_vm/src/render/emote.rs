@@ -7,14 +7,92 @@ use eluna::{EmoteDrawFrameInfo, EmoteDrawPass, EmoteStaticScene, EmoteStaticSpri
 use wgpu::util::DeviceExt;
 
 use crate::emote::EmoteRenderPacket;
-use crate::render_plan::emote::{EmoteTexture, EmoteVertex, native_blend_index, plan_emote_draws};
 
 use super::GpuTexture;
 
 const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 
-const SHADER: &str = include_str!("shaders/emote.wgsl");
+const SHADER: &str = r#"
+@group(0) @binding(0) var sprite_tex: texture_2d<f32>;
+@group(0) @binding(1) var sprite_sampler: sampler;
+
+struct VertexIn {
+    @location(0) clip_position: vec2<f32>,
+    @location(1) model_position: vec2<f32>,
+    @location(2) texcoord: vec2<f32>,
+    @location(3) color: vec4<f32>,
+    @location(4) blend_mode: f32,
+    @location(5) clip_rect: vec4<f32>,
+    @location(6) wipe: vec3<f32>,
+};
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) model_position: vec2<f32>,
+    @location(1) texcoord: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) blend_mode: f32,
+    @location(4) clip_rect: vec4<f32>,
+    @location(5) wipe: vec3<f32>,
+};
+
+@vertex
+fn vs_main(input: VertexIn) -> VertexOut {
+    var out: VertexOut;
+    out.position = vec4<f32>(input.clip_position, 0.0, 1.0);
+    out.model_position = input.model_position;
+    out.texcoord = input.texcoord;
+    out.color = input.color;
+    out.blend_mode = input.blend_mode;
+    out.clip_rect = input.clip_rect;
+    out.wipe = input.wipe;
+    return out;
+}
+
+fn native_texture_stage(input_c: vec4<f32>, blend_mode: u32) -> vec4<f32> {
+    var rgb = input_c.rgb;
+    let alpha = input_c.a;
+    if ((blend_mode & 0xF0u) == 0x10u) {
+        rgb = clamp(rgb * 2.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let low = blend_mode & 0xFF0Fu;
+    if (low == 3u || low == 4u) {
+        rgb = rgb * alpha;
+    } else if (low == 5u) {
+        rgb = vec3<f32>(1.0) - rgb;
+    }
+    return vec4<f32>(rgb, alpha);
+}
+
+@fragment
+fn fs_main(input: VertexOut) -> @location(0) vec4<f32> {
+    if (input.model_position.x < input.clip_rect.x || input.model_position.y < input.clip_rect.y ||
+        input.model_position.x > input.clip_rect.z || input.model_position.y > input.clip_rect.w) {
+        discard;
+    }
+    var c = textureSample(sprite_tex, sprite_sampler, input.texcoord) * input.color;
+    if (input.wipe.z > 0.5) {
+        c = vec4<f32>(c.rgb, clamp(c.a * input.wipe.x + input.wipe.y, 0.0, 1.0));
+    }
+    c = native_texture_stage(c, u32(input.blend_mode + 0.5));
+    if (c.a <= 0.003) {
+        discard;
+    }
+    return c;
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EmoteVertex {
+    clip_position: [f32; 2],
+    model_position: [f32; 2],
+    texcoord: [f32; 2],
+    color: [f32; 4],
+    blend_mode: f32,
+    clip_rect: [f32; 4],
+    wipe: [f32; 3],
+}
 
 impl EmoteVertex {
     const ATTRS: [wgpu::VertexAttribute; 7] = [
@@ -67,6 +145,7 @@ impl EmoteVertex {
 #[derive(Debug)]
 struct Target {
     output: GpuTexture,
+    output_attachment: wgpu::TextureView,
     feedback: GpuTexture,
     feedback_valid: bool,
     alpha_readback_version: Option<u64>,
@@ -80,7 +159,7 @@ struct Target {
 
 #[derive(Debug)]
 struct Draw {
-    texture: EmoteTexture,
+    texture: DrawTexture,
     vertex_buffer: wgpu::Buffer,
     vertex_count: u32,
     blend_index: usize,
@@ -89,9 +168,15 @@ struct Draw {
     stencil_final_reference: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum DrawTexture {
+    Resource(u32),
+    Feedback,
+}
+
 #[derive(Debug)]
 struct StencilSource {
-    texture: EmoteTexture,
+    texture: DrawTexture,
     vertex_buffer: wgpu::Buffer,
     vertex_count: u32,
 }
@@ -143,8 +228,8 @@ impl EmoteCompositor {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("siglus-emote-pipeline-layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
+            bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
         });
         let color_pipelines = (0..6)
             .map(|mode| create_color_pipeline(device, &pipeline_layout, &shader, mode, false))
@@ -182,6 +267,7 @@ impl EmoteCompositor {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        mipmap_generator: &super::mipmap::MipmapGenerator,
         packet: &EmoteRenderPacket,
     ) -> Result<()> {
         let recreate = self.targets.get(&packet.render_id).is_none_or(|target| {
@@ -193,7 +279,7 @@ impl EmoteCompositor {
         }
         // Drive map_async callbacks without blocking. This is also valid on
         // wasm32, where Maintain::Wait is not available as a synchronous path.
-        device.poll(wgpu::PollType::Poll);
+        device.poll(wgpu::Maintain::Poll);
         if self
             .targets
             .get(&packet.render_id)
@@ -212,6 +298,35 @@ impl EmoteCompositor {
             return Ok(());
         }
 
+        if let Some(rgba) = &packet.raster {
+            anyhow::ensure!(
+                rgba.len() == packet.width as usize * packet.height as usize * 4,
+                "invalid host E-mote raster size"
+            );
+            let target = self.targets.get_mut(&packet.render_id).unwrap();
+            queue.write_texture(
+                wgpu::ImageCopyTexture {
+                    texture: &target.output._tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                rgba,
+                wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * packet.width),
+                    rows_per_image: Some(packet.height),
+                },
+                wgpu::Extent3d {
+                    width: packet.width,
+                    height: packet.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            mipmap_generator.generate(device, &target.output._tex);
+            target.version = packet.version;
+            return Ok(());
+        }
         let draws = build_draws(device, packet)?;
         let target = self
             .targets
@@ -222,11 +337,9 @@ impl EmoteCompositor {
         });
         {
             let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                multiview_mask: None,
                 label: Some("siglus-emote-object-clear"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    depth_slice: None,
-                    view: &target.output.view,
+                    view: &target.output_attachment,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -250,11 +363,9 @@ impl EmoteCompositor {
             };
             if draw.stencil_groups.is_empty() {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    multiview_mask: None,
                     label: Some("siglus-emote-color"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        depth_slice: None,
-                        view: &target.output.view,
+                        view: &target.output_attachment,
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Load,
@@ -273,11 +384,9 @@ impl EmoteCompositor {
             }
 
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                multiview_mask: None,
                 label: Some("siglus-emote-stencil-color"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    depth_slice: None,
-                    view: &target.output.view,
+                    view: &target.output_attachment,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -332,13 +441,13 @@ impl EmoteCompositor {
         }
 
         encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
+            wgpu::ImageCopyTexture {
                 texture: &target.output._tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::TexelCopyTextureInfo {
+            wgpu::ImageCopyTexture {
                 texture: &target.feedback._tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
@@ -351,6 +460,7 @@ impl EmoteCompositor {
             },
         );
         queue.submit(Some(encoder.finish()));
+        mipmap_generator.generate(device, &target.output._tex);
 
         let target = self.targets.get_mut(&packet.render_id).unwrap();
         target.feedback_valid = true;
@@ -392,15 +502,15 @@ fn schedule_alpha_readback(
         label: Some("siglus-emote-alpha-readback-encoder"),
     });
     encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
+        wgpu::ImageCopyTexture {
             texture: &target.output._tex,
             mip_level: 0,
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        wgpu::TexelCopyBufferInfo {
+        wgpu::ImageCopyBuffer {
             buffer: buffer.as_ref(),
-            layout: wgpu::TexelCopyBufferLayout {
+            layout: wgpu::ImageDataLayout {
                 offset: 0,
                 bytes_per_row: Some(padded_bytes_per_row),
                 rows_per_image: Some(height),
@@ -426,14 +536,7 @@ fn schedule_alpha_readback(
             let width = callback_packet.width as usize;
             let height = callback_packet.height as usize;
             let row_bytes = width.saturating_mul(4);
-            let data = match callback_buffer.slice(..).get_mapped_range() {
-                Ok(data) => data,
-                Err(error) => {
-                    log::error!("Emote alpha mapped range failed: {error}");
-                    callback_buffer.unmap();
-                    return;
-                }
-            };
+            let data = callback_buffer.slice(..).get_mapped_range();
             let mut alpha = vec![0u8; width.saturating_mul(height)];
             for y in 0..height {
                 let src_offset = y.saturating_mul(padded_bytes_per_row as usize);
@@ -465,7 +568,8 @@ fn create_target(
         TARGET_FORMAT,
         wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_SRC,
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         0,
     );
     let feedback = create_gpu_texture(
@@ -478,22 +582,23 @@ fn create_target(
         0,
     );
 
-    // Filter the moving mesh's RGBA texels before compositing. Point sampling
-    // makes thin hair and alpha edges jump between texels as the mesh deforms;
-    // filtering the completed object texture later cannot remove that shimmer.
-    // This deliberately improves on eng_emote.cpp's POINT initialization.
-    let internal_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("siglus-emote-internal-linear-sampler"),
+    // eng_emote.cpp sets both D3DSAMP_MAGFILTER and D3DSAMP_MINFILTER to
+    // D3DTEXF_POINT while the Emote player renders into its object RT. Keep
+    // that internal sampler separate from `GpuTexture::sampler`: the latter is
+    // consumed later by the ordinary Siglus OBJECT renderer, where the Emote
+    // RT behaves like any other object texture.
+    let internal_point_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("siglus-emote-internal-point-sampler"),
         address_mode_u: wgpu::AddressMode::ClampToEdge,
         address_mode_v: wgpu::AddressMode::ClampToEdge,
         address_mode_w: wgpu::AddressMode::ClampToEdge,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        mag_filter: wgpu::FilterMode::Nearest,
+        min_filter: wgpu::FilterMode::Nearest,
+        mipmap_filter: wgpu::FilterMode::Nearest,
         ..Default::default()
     });
     let feedback_bind_group =
-        create_texture_bind_group(device, layout, &feedback, &internal_sampler);
+        create_texture_bind_group(device, layout, &feedback, &internal_point_sampler);
 
     let stencil_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("siglus-emote-stencil"),
@@ -524,14 +629,14 @@ fn create_target(
             0,
         );
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
+            wgpu::ImageCopyTexture {
                 texture: &tex._tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
             source.rgba.as_slice(),
-            wgpu::TexelCopyBufferLayout {
+            wgpu::ImageDataLayout {
                 offset: 0,
                 bytes_per_row: Some(4 * source.width),
                 rows_per_image: Some(source.height),
@@ -542,13 +647,18 @@ fn create_target(
                 depth_or_array_layers: 1,
             },
         );
-        let bind_group = create_texture_bind_group(device, layout, &tex, &internal_sampler);
+        let bind_group = create_texture_bind_group(device, layout, &tex, &internal_point_sampler);
         textures.insert(resource_index, tex);
         texture_bind_groups.insert(resource_index, bind_group);
     }
 
+    let output_attachment = output._tex.create_view(&wgpu::TextureViewDescriptor {
+        mip_level_count: Some(1),
+        ..Default::default()
+    });
     Ok(Target {
         output,
+        output_attachment,
         feedback,
         feedback_valid: false,
         alpha_readback_version: None,
@@ -577,7 +687,12 @@ fn create_gpu_texture(
             height: height.max(1),
             depth_or_array_layers: 1,
         },
-        mip_level_count: 1,
+        // Object output uses native AUTOGENMIPMAP; feedback/resources are not RTs.
+        mip_level_count: if usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+            u32::BITS - width.max(height).max(1).leading_zeros()
+        } else {
+            1
+        },
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
@@ -592,7 +707,7 @@ fn create_gpu_texture(
         address_mode_w: wgpu::AddressMode::ClampToEdge,
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
-        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        mipmap_filter: wgpu::FilterMode::Nearest,
         ..Default::default()
     });
     GpuTexture {
@@ -602,6 +717,7 @@ fn create_gpu_texture(
         width: width.max(1),
         height: height.max(1),
         version,
+        last_used: 0,
     }
 }
 
@@ -627,10 +743,10 @@ fn create_texture_bind_group(
     })
 }
 
-fn resolve_bind_group(target: &Target, texture: EmoteTexture) -> Option<&wgpu::BindGroup> {
+fn resolve_bind_group(target: &Target, texture: DrawTexture) -> Option<&wgpu::BindGroup> {
     match texture {
-        EmoteTexture::Resource(index) => target.texture_bind_groups.get(&index),
-        EmoteTexture::Feedback => target.feedback_valid.then_some(&target.feedback_bind_group),
+        DrawTexture::Resource(index) => target.texture_bind_groups.get(&index),
+        DrawTexture::Feedback => target.feedback_valid.then_some(&target.feedback_bind_group),
     }
 }
 
@@ -683,6 +799,13 @@ fn native_blend_state(mode: u32) -> wgpu::BlendState {
     wgpu::BlendState { color, alpha }
 }
 
+fn native_blend_index(blend_mode: u32) -> usize {
+    match blend_mode & 0xFF0F {
+        0..=5 => (blend_mode & 0xFF0F) as usize,
+        _ => 0,
+    }
+}
+
 fn create_color_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -692,8 +815,8 @@ fn create_color_pipeline(
 ) -> wgpu::RenderPipeline {
     let depth_stencil = stencil.then_some(wgpu::DepthStencilState {
         format: STENCIL_FORMAT,
-        depth_write_enabled: Some(false),
-        depth_compare: Some(wgpu::CompareFunction::Always),
+        depth_write_enabled: false,
+        depth_compare: wgpu::CompareFunction::Always,
         stencil: wgpu::StencilState {
             front: wgpu::StencilFaceState {
                 compare: wgpu::CompareFunction::Equal,
@@ -713,18 +836,17 @@ fn create_color_pipeline(
         bias: wgpu::DepthBiasState::default(),
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        cache: None,
         label: Some("siglus-emote-color-pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
-            buffers: &[Some(EmoteVertex::layout())],
+            entry_point: "vs_main",
+            buffers: &[EmoteVertex::layout()],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_main"),
+            entry_point: "fs_main",
             targets: &[Some(wgpu::ColorTargetState {
                 format: TARGET_FORMAT,
                 blend: Some(native_blend_state(mode)),
@@ -743,7 +865,7 @@ fn create_color_pipeline(
         },
         depth_stencil,
         multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
+        multiview: None,
     })
 }
 
@@ -761,18 +883,17 @@ fn create_mask_pipeline(
         pass_op,
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        cache: None,
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
-            buffers: &[Some(EmoteVertex::layout())],
+            entry_point: "vs_main",
+            buffers: &[EmoteVertex::layout()],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_main"),
+            entry_point: "fs_main",
             targets: &[Some(wgpu::ColorTargetState {
                 format: TARGET_FORMAT,
                 blend: None,
@@ -791,8 +912,8 @@ fn create_mask_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: STENCIL_FORMAT,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(wgpu::CompareFunction::Always),
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::Always,
             stencil: wgpu::StencilState {
                 front: face,
                 back: face,
@@ -802,180 +923,385 @@ fn create_mask_pipeline(
             bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
+        multiview: None,
     })
 }
 
 fn build_draws(device: &wgpu::Device, packet: &EmoteRenderPacket) -> Result<Vec<Draw>> {
-    let buffer = |vertices: &[EmoteVertex], label: &str| {
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: bytemuck::cast_slice(vertices),
+    let scene = packet
+        .scene
+        .as_ref()
+        .ok_or_else(|| anyhow!("missing Eluna draw scene"))?;
+    let visible: Vec<&EmoteStaticSprite> = scene
+        .sprites
+        .iter()
+        .filter(|sprite| sprite.visible && sprite.opacity > 0.0)
+        .collect();
+    let mut key_to_sprite = HashMap::<Vec<u64>, &EmoteStaticSprite>::new();
+    for sprite in &visible {
+        key_to_sprite.insert(sprite.draw_frame_info.native_draw_key.clone(), *sprite);
+    }
+    let layer_infos: HashMap<Vec<u64>, &EmoteDrawFrameInfo> = scene
+        .layer_states
+        .iter()
+        .map(|state| {
+            (
+                state.draw_frame_info.native_draw_key.clone(),
+                &state.draw_frame_info,
+            )
+        })
+        .collect();
+
+    let mut draws = Vec::new();
+    for sprite in visible {
+        if matches!(
+            sprite.draw_frame_info.pass,
+            EmoteDrawPass::MaskGeneration | EmoteDrawPass::StencilCompositeMask
+        ) {
+            continue;
+        }
+        if !sprite.feedback_history && !packet.textures.contains_key(&sprite.texture_resource_index)
+        {
+            continue;
+        }
+        let (stencil_groups, initial_reference, final_reference) =
+            stencil_groups_for_sprite(device, packet, scene, &key_to_sprite, &layer_infos, sprite)?;
+        let vertices = sprite_vertices(packet, sprite);
+        if vertices.is_empty() {
+            continue;
+        }
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("siglus-emote-draw-vertices"),
+            contents: bytemuck::cast_slice(&vertices),
             usage: wgpu::BufferUsages::VERTEX,
-        })
+        });
+        draws.push(Draw {
+            texture: if sprite.feedback_history {
+                DrawTexture::Feedback
+            } else {
+                DrawTexture::Resource(sprite.texture_resource_index)
+            },
+            vertex_buffer,
+            vertex_count: vertices.len() as u32,
+            blend_index: native_blend_index(sprite.blend_mode),
+            stencil_groups,
+            stencil_initial_reference: initial_reference,
+            stencil_final_reference: final_reference,
+        });
+    }
+    Ok(draws)
+}
+
+fn stencil_groups_for_sprite(
+    device: &wgpu::Device,
+    packet: &EmoteRenderPacket,
+    scene: &EmoteStaticScene,
+    key_to_sprite: &HashMap<Vec<u64>, &EmoteStaticSprite>,
+    layer_infos: &HashMap<Vec<u64>, &EmoteDrawFrameInfo>,
+    sprite: &EmoteStaticSprite,
+) -> Result<(Vec<StencilGroup>, u32, u32)> {
+    let mut chain = Vec::<&EmoteDrawFrameInfo>::new();
+    let mut cursor = sprite.draw_frame_info.stencil_parent_native_key.as_ref();
+    let mut visited = HashSet::<Vec<u64>>::new();
+    while let Some(key) = cursor {
+        if !visited.insert(key.clone()) {
+            break;
+        }
+        let Some(info) = layer_infos.get(key).copied() else {
+            break;
+        };
+        if matches!(info.stencil_phase, 1 | 2) {
+            chain.push(info);
+        }
+        cursor = info.stencil_parent_native_key.as_ref();
+    }
+    if chain.is_empty() {
+        return Ok((Vec::new(), 0, 0));
+    }
+    let initial_reference: u32 = if chain.iter().any(|info| info.stencil_phase == 2) {
+        1
+    } else {
+        0
     };
-    Ok(plan_emote_draws(packet)
-        .into_iter()
-        .map(|draw| Draw {
-            texture: draw.texture,
-            vertex_buffer: buffer(&draw.vertices, "siglus-emote-draw-vertices"),
-            vertex_count: draw.vertices.len() as u32,
-            blend_index: draw.blend_index,
-            stencil_groups: draw
-                .stencil_groups
-                .into_iter()
-                .map(|group| StencilGroup {
-                    phase: group.phase,
-                    sources: group
-                        .sources
-                        .into_iter()
-                        .map(|source| StencilSource {
-                            texture: source.texture,
-                            vertex_buffer: buffer(
-                                &source.vertices,
-                                "siglus-emote-stencil-vertices",
-                            ),
-                            vertex_count: source.vertices.len() as u32,
-                        })
-                        .collect(),
-                })
-                .collect(),
-            stencil_initial_reference: draw.stencil_initial_reference,
-            stencil_final_reference: draw.stencil_final_reference,
-        })
-        .collect())
+    let mut final_reference = initial_reference;
+    let mut groups = Vec::new();
+    for phase in [1i64, 2i64] {
+        for info in chain
+            .iter()
+            .copied()
+            .filter(|info| info.stencil_phase == phase)
+        {
+            let source_keys = if (info.stencil_type & 4) != 0 {
+                scene
+                    .composite_mask_sources_by_key
+                    .get(&info.native_draw_key)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                vec![info.native_draw_key.clone()]
+            };
+            let mut sources = Vec::new();
+            for key in source_keys {
+                let Some(source) = key_to_sprite.get(&key).copied() else {
+                    continue;
+                };
+                if !source.feedback_history
+                    && !packet.textures.contains_key(&source.texture_resource_index)
+                {
+                    continue;
+                }
+                let vertices = sprite_vertices(packet, source);
+                if vertices.is_empty() {
+                    continue;
+                }
+                let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("siglus-emote-stencil-vertices"),
+                    contents: bytemuck::cast_slice(&vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                sources.push(StencilSource {
+                    texture: if source.feedback_history {
+                        DrawTexture::Feedback
+                    } else {
+                        DrawTexture::Resource(source.texture_resource_index)
+                    },
+                    vertex_buffer,
+                    vertex_count: vertices.len() as u32,
+                });
+            }
+            groups.push(StencilGroup {
+                phase: phase as u32,
+                sources,
+            });
+            if phase == 1 {
+                final_reference = final_reference.saturating_add(1).min(255);
+            }
+        }
+    }
+    Ok((groups, initial_reference, final_reference))
+}
+
+fn sprite_vertices(packet: &EmoteRenderPacket, sprite: &EmoteStaticSprite) -> Vec<EmoteVertex> {
+    if let Some(mesh) = &sprite.mesh {
+        return mesh_sprite_vertices(packet, sprite, mesh);
+    }
+    let left = sprite.left();
+    let right = sprite.right();
+    let top = sprite.top();
+    let bottom = sprite.bottom();
+    let tl = native_corner_color(sprite, sprite.corner_colors[0]);
+    let tr = native_corner_color(sprite, sprite.corner_colors[1]);
+    let bl = native_corner_color(sprite, sprite.corner_colors[2]);
+    let br = native_corner_color(sprite, sprite.corner_colors[3]);
+    let make = |position: [f32; 2], texcoord: [f32; 2], color: [f32; 4]| {
+        make_vertex(
+            packet,
+            sprite,
+            transform_sprite_point(sprite, position),
+            texcoord,
+            color,
+        )
+    };
+    vec![
+        make([left, top], [sprite.uv_left, sprite.uv_top], tl),
+        make([left, bottom], [sprite.uv_left, sprite.uv_bottom], bl),
+        make([right, top], [sprite.uv_right, sprite.uv_top], tr),
+        make([right, top], [sprite.uv_right, sprite.uv_top], tr),
+        make([left, bottom], [sprite.uv_left, sprite.uv_bottom], bl),
+        make([right, bottom], [sprite.uv_right, sprite.uv_bottom], br),
+    ]
+}
+
+fn mesh_sprite_vertices(
+    packet: &EmoteRenderPacket,
+    sprite: &EmoteStaticSprite,
+    mesh: &eluna::EmoteMeshPatch,
+) -> Vec<EmoteVertex> {
+    let division_x = mesh.division_x.max(1) as usize;
+    let division_y = mesh.division_y.max(1) as usize;
+    let left = sprite.left();
+    let top = sprite.top();
+    let corner_colors = [
+        native_corner_color(sprite, sprite.corner_colors[0]),
+        native_corner_color(sprite, sprite.corner_colors[1]),
+        native_corner_color(sprite, sprite.corner_colors[2]),
+        native_corner_color(sprite, sprite.corner_colors[3]),
+    ];
+    let vertex_at = |ix: usize, iy: usize| {
+        let u = ix as f32 / division_x as f32;
+        let v = iy as f32 / division_y as f32;
+        let p = mesh.sample(u, v);
+        let position = [left + p[0] * sprite.width, top + p[1] * sprite.height];
+        make_vertex(
+            packet,
+            sprite,
+            transform_sprite_point(sprite, position),
+            [
+                sprite.uv_left + (sprite.uv_right - sprite.uv_left) * u,
+                sprite.uv_top + (sprite.uv_bottom - sprite.uv_top) * v,
+            ],
+            bilerp_color(corner_colors, u, v),
+        )
+    };
+    let mut vertices = Vec::with_capacity(division_x * division_y * 6);
+    for y in 0..division_y {
+        for x in 0..division_x {
+            let tl = vertex_at(x, y);
+            let bl = vertex_at(x, y + 1);
+            let tr = vertex_at(x + 1, y);
+            let br = vertex_at(x + 1, y + 1);
+            vertices.extend_from_slice(&[tl, bl, tr, tr, bl, br]);
+        }
+    }
+    vertices
+}
+
+fn make_vertex(
+    packet: &EmoteRenderPacket,
+    sprite: &EmoteStaticSprite,
+    model_position: [f32; 2],
+    texcoord: [f32; 2],
+    color: [f32; 4],
+) -> EmoteVertex {
+    // Original Siglus D3D9 Emote render target transform:
+    // world translation (-rep_x,+rep_y), half-pixel-adjusted orthographic projection.
+    let clip_x = 2.0 * (model_position[0] - packet.rep_x - 0.5) / packet.width.max(1) as f32;
+    let clip_y = 2.0 * (0.5 - (model_position[1] + packet.rep_y)) / packet.height.max(1) as f32;
+    EmoteVertex {
+        clip_position: [clip_x, clip_y],
+        model_position,
+        texcoord,
+        color,
+        blend_mode: sprite.blend_mode as f32,
+        clip_rect: sprite
+            .draw_frame_info
+            .clip_rect
+            .unwrap_or([-1.0e30, -1.0e30, 1.0e30, 1.0e30]),
+        wipe: [
+            sprite.draw_frame_info.stencil_wipe_scale,
+            sprite.draw_frame_info.stencil_wipe_bias,
+            if sprite.draw_frame_info.stencil_wipe_enabled {
+                1.0
+            } else {
+                0.0
+            },
+        ],
+    }
+}
+
+fn native_corner_color(sprite: &EmoteStaticSprite, packed: u32) -> [f32; 4] {
+    let r = ((packed >> 24) & 0xff) as f32 / 255.0;
+    let g = ((packed >> 16) & 0xff) as f32 / 255.0;
+    let b = ((packed >> 8) & 0xff) as f32 / 255.0;
+    let a = (packed & 0xff) as f32 / 255.0;
+    [r, g, b, (a * sprite.opacity).clamp(0.0, 1.0)]
+}
+
+fn bilerp_color(corners: [[f32; 4]; 4], u: f32, v: f32) -> [f32; 4] {
+    let mut out = [0.0; 4];
+    for i in 0..4 {
+        let top = corners[0][i] + (corners[1][i] - corners[0][i]) * u;
+        let bottom = corners[2][i] + (corners[3][i] - corners[2][i]) * u;
+        out[i] = top + (bottom - top) * v;
+    }
+    out
+}
+
+fn transform_sprite_point(sprite: &EmoteStaticSprite, point: [f32; 2]) -> [f32; 2] {
+    let sx = if sprite.scale_x.is_finite() {
+        sprite.scale_x
+    } else {
+        1.0
+    };
+    let sy = if sprite.scale_y.is_finite() {
+        sprite.scale_y
+    } else {
+        1.0
+    };
+    let angle = if sprite.rotation_degrees.is_finite() {
+        sprite.rotation_degrees.to_radians()
+    } else {
+        0.0
+    };
+    let (sin, cos) = angle.sin_cos();
+    let dx = (point[0] - sprite.center_x) * sx;
+    let dy = (point[1] - sprite.center_y) * sy;
+    let local = [
+        sprite.center_x + dx * cos - dy * sin,
+        sprite.center_y + dx * sin + dy * cos,
+    ];
+    let m = sprite.world_transform;
+    [
+        m[0] * local[0] + m[1] * local[1] + m[4],
+        m[2] * local[0] + m[3] * local[1] + m[5],
+    ]
 }
 
 #[cfg(test)]
-mod snapshot_tests {
+mod tests {
     use super::*;
+    use std::sync::Arc;
 
-    /// Renders a game's Emote model through the compositor into a PNG.
-    ///
-    /// ```text
-    /// EMOTE_SNAPSHOT_PROJECT=<game> EMOTE_SNAPSHOT_OUT=out.png \
-    ///   EMOTE_SNAPSHOT_SOURCES='a.psb|b.psb' EMOTE_SNAPSHOT_TIMELINES=$'0,name\n1,other' \
-    ///   cargo test -p siglus_scene_vm --lib emote_snapshot -- --ignored
-    /// ```
-    /// Optional: EMOTE_SNAPSHOT_SIZE (square side, default 2048),
-    /// EMOTE_SNAPSHOT_REP ("x,y", default "0,0"), EMOTE_SNAPSHOT_FRAMES (60).
     #[test]
-    #[ignore = "requires EMOTE_SNAPSHOT_PROJECT and a GPU"]
-    fn emote_snapshot() {
-        let var = |name: &str| std::env::var(name).ok();
-        let project = std::path::PathBuf::from(var("EMOTE_SNAPSHOT_PROJECT").unwrap());
-        let out = var("EMOTE_SNAPSHOT_OUT").unwrap_or_else(|| "emote_snapshot.png".into());
-        let sources = var("EMOTE_SNAPSHOT_SOURCES").unwrap();
-        let sources: Vec<Vec<u8>> = sources
-            .split('|')
-            .map(|name| std::fs::read(project.join("dat").join(name)).unwrap())
-            .collect();
-        let key = siglus_assets::key_toml::load_emote_key_from_project_dir(&project).unwrap();
-        let mut runtime = crate::emote::SiglusEmoteRuntime::from_psb_sources(
-            &sources.iter().map(Vec::as_slice).collect::<Vec<_>>(),
-            key,
-        )
-        .unwrap();
-        for entry in var("EMOTE_SNAPSHOT_TIMELINES").unwrap_or_default().lines() {
-            if let Some((flags, name)) = entry.split_once(',') {
-                runtime
-                    .play_timeline(name, flags.trim().parse().unwrap())
-                    .unwrap();
-            }
-        }
-        let frames: usize = var("EMOTE_SNAPSHOT_FRAMES").map_or(60, |v| v.parse().unwrap());
-        for _ in 0..frames {
-            runtime.progress_ms(16).unwrap();
-        }
-        let side: i64 = var("EMOTE_SNAPSHOT_SIZE").map_or(2048, |v| v.parse().unwrap());
-        let (rep_x, rep_y) = var("EMOTE_SNAPSHOT_REP")
-            .and_then(|v| {
-                let (x, y) = v.split_once(',')?;
-                Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
-            })
-            .unwrap_or((0, 0));
-        let packet = runtime.packet(side, side, rep_x, rep_y, false);
-
+    fn host_raster_keeps_rgba_and_regenerates_object_mips_after_updates() {
         let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
+        else {
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("emote-host-raster-test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults(),
+            },
+            None,
+        ))
+        .unwrap();
+        let generator = super::super::mipmap::MipmapGenerator::new(&device);
         let mut compositor = EmoteCompositor::new(&device);
-        compositor.prepare(&device, &queue, &packet).unwrap();
-        let texture = compositor.texture(packet.render_id).unwrap();
-
-        let (width, height) = (packet.width, packet.height);
-        let padded = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
-            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: padded as u64 * height as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture._tex.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(Some(encoder.finish()));
-        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely());
-        let data = buffer.slice(..).get_mapped_range().unwrap();
-        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-        for row in data.chunks(padded as usize).take(height as usize) {
-            rgba.extend_from_slice(&row[..(width * 4) as usize]);
-        }
-        image::save_buffer(&out, &rgba, width, height, image::ColorType::Rgba8).unwrap();
-        if var("EMOTE_SNAPSHOT_DUMP").is_some() {
-            for sprite in &packet.scene.sprites {
-                eprintln!(
-                    "{:?} motion={} tex={} ({}x{} res={} present={}) icon={} vis={} op={:.2} bm={:#x} c=({:.0},{:.0}) wh=({:.0},{:.0}) sc=({:.2},{:.2}) rot={:.1} wt={:?} mesh={} pass={:?}",
-                    sprite.draw_frame_info.layer_label,
-                    sprite.motion_name,
-                    sprite.texture_name,
-                    sprite.texture_width,
-                    sprite.texture_height,
-                    sprite.texture_resource_index,
-                    packet.textures.contains_key(&sprite.texture_resource_index),
-                    sprite.icon_name,
-                    sprite.visible,
-                    sprite.opacity,
-                    sprite.blend_mode,
-                    sprite.center_x,
-                    sprite.center_y,
-                    sprite.width,
-                    sprite.height,
-                    sprite.scale_x,
-                    sprite.scale_y,
-                    sprite.rotation_degrees,
-                    sprite.world_transform,
-                    sprite.mesh.is_some(),
-                    sprite.draw_frame_info.pass,
-                );
+        for (version, color) in [(1, [20u8, 40, 60, 80]), (2, [90, 70, 50, 30])] {
+            let packet = EmoteRenderPacket {
+                render_id: 10,
+                version,
+                width: 4,
+                height: 4,
+                rep_x: 0.0,
+                rep_y: 0.0,
+                alpha_readback: false,
+                scene: None,
+                textures: Arc::default(),
+                raster: Some(Arc::new(color.repeat(16))),
+                hit_surface: Arc::new(std::sync::RwLock::new(None)),
+            };
+            compositor
+                .prepare(&device, &queue, &generator, &packet)
+                .unwrap();
+            queue.submit(generator.finish());
+            let target = compositor.texture(10).unwrap();
+            assert_eq!(target._tex.mip_level_count(), 3);
+            for level in 0..3 {
+                let pixels =
+                    super::super::mipmap::tests::read_level(&device, &queue, &target._tex, level);
+                assert!(pixels.chunks_exact(4).all(|pixel| pixel == color));
             }
+            // RT attachment views must select only level 0 even though the
+            // sampling view exposes the complete automatically generated chain.
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &compositor.targets[&10].output_attachment,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            queue.submit(Some(encoder.finish()));
         }
-        eprintln!(
-            "sprites={} visible={} -> {out}",
-            packet.scene.sprites.len(),
-            packet
-                .scene
-                .sprites
-                .iter()
-                .filter(|s| s.visible && s.opacity > 0.0)
-                .count()
-        );
     }
 }

@@ -1,10 +1,10 @@
-//! Generate image mip levels on the renderer GPU, matching the original
-//! D3DUSAGE_AUTOGENMIPMAP lifetime instead of rebuilding every level on CPU.
+//! Generate texture mip levels on the renderer's GPU, not in the script tick.
 
 #[derive(Debug)]
 pub(super) struct MipmapGenerator {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
+    pending: std::cell::RefCell<Option<wgpu::CommandEncoder>>,
 }
 
 impl MipmapGenerator {
@@ -28,22 +28,21 @@ impl MipmapGenerator {
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("siglus-mipmap-pipeline-layout"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            cache: None,
             label: Some("siglus-mipmap-pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some("vs_main"),
+                entry_point: "vs_main",
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_main"),
+                entry_point: "fs_main",
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
@@ -54,24 +53,23 @@ impl MipmapGenerator {
             primitive: Default::default(),
             depth_stencil: None,
             multisample: Default::default(),
-            multiview_mask: None,
+            multiview: None,
         });
-        Self { layout, pipeline }
+        Self {
+            layout,
+            pipeline,
+            pending: Default::default(),
+        }
     }
 
-    pub fn generate(
-        &self,
-        device: &wgpu::Device,
-        texture: &wgpu::Texture,
-    ) -> Option<wgpu::CommandBuffer> {
+    pub fn generate(&self, device: &wgpu::Device, texture: &wgpu::Texture) {
         let count = texture.mip_level_count();
         if count <= 1 {
-            return None;
+            return;
         }
         let views: Vec<_> = (0..count)
             .map(|level| {
                 texture.create_view(&wgpu::TextureViewDescriptor {
-                    usage: None,
                     label: Some("siglus-mipmap-level"),
                     base_mip_level: level,
                     mip_level_count: Some(1),
@@ -79,14 +77,11 @@ impl MipmapGenerator {
                 })
             })
             .collect();
-        // Keep a mip chain within one command encoder, but do not retain that
-        // encoder across unrelated textures. On Metal, wgpu may allocate a
-        // native command buffer while ending each render pass. Holding an
-        // unbounded number of such passes until the whole frame is prepared can
-        // exhaust the command queue's in-flight slots before any of them have
-        // been submitted, which blocks the main thread permanently.
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("siglus-mipmap-encoder"),
+        let mut pending = self.pending.borrow_mut();
+        let encoder = pending.get_or_insert_with(|| {
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("siglus-mipmap-encoder"),
+            })
         });
         for level in 1..count as usize {
             let source = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -98,10 +93,8 @@ impl MipmapGenerator {
                 }],
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                multiview_mask: None,
                 label: Some("siglus-mipmap-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    depth_slice: None,
                     view: &views[level],
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -117,15 +110,23 @@ impl MipmapGenerator {
             pass.set_bind_group(0, &source, &[]);
             pass.draw(0..3, 0..1);
         }
-        Some(encoder.finish())
+    }
+
+    /// Submit one batch before the consuming render/capture commands. Submitting
+    /// each glyph texture separately costs more than filtering its few pixels.
+    pub fn finish(&self) -> Option<wgpu::CommandBuffer> {
+        self.pending
+            .borrow_mut()
+            .take()
+            .map(wgpu::CommandEncoder::finish)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn read_level(
+    pub(crate) fn read_level(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         texture: &wgpu::Texture,
@@ -142,15 +143,15 @@ mod tests {
         });
         let mut encoder = device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
+            wgpu::ImageCopyTexture {
                 texture,
                 mip_level: level,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            wgpu::TexelCopyBufferInfo {
+            wgpu::ImageCopyBuffer {
                 buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
+                layout: wgpu::ImageDataLayout {
                     offset: 0,
                     bytes_per_row: Some(stride),
                     rows_per_image: Some(height),
@@ -167,9 +168,9 @@ mod tests {
         buffer
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        device.poll(wgpu::Maintain::Wait);
         rx.recv().unwrap().unwrap();
-        let mapped = buffer.slice(..).get_mapped_range().unwrap();
+        let mapped = buffer.slice(..).get_mapped_range();
         let result = mapped
             .chunks_exact(stride as usize)
             .flat_map(|row| row[..width as usize * 4].iter().copied())
@@ -182,16 +183,20 @@ mod tests {
     #[test]
     fn gpu_mips_match_integer_reference_including_odd_sizes_alpha_and_updates() {
         let instance = wgpu::Instance::default();
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
+        else {
             eprintln!("GPU mipmap comparison skipped: no graphics adapter");
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults(),
-            label: Some("mipmap-test-device"),
-            ..Default::default()
-        }))
+        eprintln!("GPU mipmap comparison adapter: {}", adapter.get_info().name);
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults(),
+                label: Some("mipmap-test-device"),
+            },
+            None,
+        ))
         .unwrap();
         let generator = MipmapGenerator::new(&device);
         let mut textures = Vec::new();
@@ -223,18 +228,26 @@ mod tests {
                         *value = 255 - *value;
                     }
                     super::super::upload_texture_pixels(&queue, &texture._tex, img);
-                    if let Some(mipmaps) = generator.generate(&device, &texture._tex) {
-                        queue.submit(Some(mipmaps));
-                    }
+                    generator.generate(&device, &texture._tex);
                 }
             }
+            // Multiple textures are prepared and updated before one consuming
+            // submission, just like prepare_draws. Finishing drains the batch.
+            queue.submit(Some(generator.finish().expect("batched mipmaps")));
+            assert!(generator.finish().is_none());
             for (img, texture) in &textures {
                 let (width, height) = (img.width, img.height);
+                // `create_gpu_texture` keeps a single level for textures below
+                // MIN_AUTOGEN_MIPMAP_SIZE, so compare the levels it created.
+                let levels = texture._tex.mip_level_count() as usize;
                 for (level, expected) in
                     super::super::build_rgba8_mip_chain(width, height, &img.rgba)
                         .iter()
                         .enumerate()
                 {
+                    if level >= levels {
+                        break;
+                    }
                     assert_eq!(
                         read_level(&device, &queue, &texture._tex, level as u32),
                         expected.rgba,

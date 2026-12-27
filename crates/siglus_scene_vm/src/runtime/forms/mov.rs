@@ -96,7 +96,8 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
                 ctx.movie.stop_audio(id);
             }
             ctx.movie.stop();
-            let info = ctx.movie.play(name, wait, key_skip)?;
+            let gain = ctx.audio.track_amplitude(crate::audio::TrackKind::Mov);
+            let info = ctx.movie.play_global(name, wait, key_skip, gain)?;
             // C++ C_elm_mov::play starts native playback immediately and MOV_WAIT observes
             // is_playing().  Do not synchronously decode the whole movie here: doing so makes
             // the next frame delta include decode/setup time and can finish MOV_WAIT before the
@@ -105,7 +106,8 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
             ctx.globals
                 .mov
                 .start(name.to_string(), x, y, w, h, None, key_skip);
-            if env_is_set!("SG_DEBUG") || env_is_set!("SG_MOVIE_TRACE") {
+            if crate::perf_flags::is_set("SG_DEBUG") || crate::perf_flags::is_set("SG_MOVIE_TRACE")
+            {
                 eprintln!(
                     "[SG_DEBUG][MOV] PLAY file={} pos=({}, {}) size={}x{} wait={} key_skip={} total_ms={:?} path={}",
                     name,

@@ -3,7 +3,6 @@ resolver = "3"
 members = [
   "crates/*",
 ]
-exclude = ["vendor/eluna_rs"]
 
 [workspace.package]
 edition = "2024"
@@ -28,16 +27,51 @@ identity_op = "allow"
 explicit_counter_loop = "allow"
 precedence = "allow"
 misrefactored_assign_op = "allow"
+eq_op = "allow"
+manual_memcpy = "allow"
+double_parens = "allow"
+unnecessary_cast = "allow"
+manual_range_contains = "allow"
+manual_div_ceil = "allow"
+while_let_loop = "allow"
+collapsible_if = "allow"
+ptr_arg = "allow"
 
 [workspace.dependencies]
-anyhow = { version = "1", default-features = false }
+anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 bytemuck = { version = "1", features = ["derive"] }
-wgpu = { version = "=30.0.1", features = ["wgsl"] }
-winit = "=0.31.0-beta.3"
+wgpu = { version = "0.20", features = ["wgsl"] }
+winit = "0.30"
 pollster = "0.3"
 image = { version = "0.24", default-features = false, features = ["png", "jpeg", "bmp", "dds"] }
 log = "0.4"
 env_logger = "0.11"
 kira = "0.9"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+# Resource rebuilding, MDL detection, and EXE key recovery process the full
+# game pack during startup. Keep those crates optimized in Debug app builds so
+# a first launch without key.toml does not stall the host startup thread.
+[profile.dev.package.siglus_key_recovery]
+opt-level = 3
+
+[profile.dev.package.siglus_assets]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+# Embedded Debug builds run the same real-time scene and movie playback paths.
+# Keep debug assertions and symbols while optimizing the VM and OMV decoding.
+[profile.dev.package.siglus_scene_vm]
+opt-level = 2
+
+[profile.dev.package.siglus_omv_decoder]
+opt-level = 3
+
+[profile.dev.package.theora-rs]
+opt-level = 3
+
+[patch.crates-io]
+block = { path = "vendor/block-0.1.6" }

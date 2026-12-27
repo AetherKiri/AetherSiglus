@@ -333,7 +333,7 @@ pub unsafe extern "C" fn game_fb_close(game: *mut FbHandle) {
 ///
 /// String arguments must be null or NUL-terminated.  Call on the main
 /// thread.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(all(feature = "desktop-player", any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn game_run_entry(root: *const c_char, nls: *const c_char) -> i32 {
     let Some(root_text) = (unsafe { str_arg(root) }) else {

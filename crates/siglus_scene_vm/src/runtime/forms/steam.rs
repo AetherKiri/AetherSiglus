@@ -4,31 +4,28 @@ use crate::runtime::forms::prop_access;
 use crate::runtime::{CommandContext, Value};
 
 pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Result<bool> {
-    if let Some((pos, [_, op])) = prop_access::parse_element_chain_ctx(ctx, form_id, args) {
-        let op = *op;
-        if op == ctx.ids.steam_set_achievement {
-            if let Some(name) = prop_access::script_args(args, pos)
-                .first()
-                .and_then(Value::as_str)
-                .filter(|id| !id.trim().is_empty())
-            {
-                ctx.globals
-                    .str_props
-                    .entry(form_id)
-                    .or_default()
-                    .insert(op, name.to_owned());
-                ctx.globals
-                    .int_props
-                    .entry(form_id)
-                    .or_default()
-                    .insert(op, 1);
-                crate::runtime::achievement::announce(ctx, name);
-            }
-        } else if op == ctx.ids.steam_reset_all_status {
-            ctx.globals.int_props.remove(&form_id);
-            ctx.globals.str_props.remove(&form_id);
+    let parsed = prop_access::parse_element_chain_ctx(ctx, form_id, args);
+    let (chain_pos, chain) = match parsed {
+        Some((pos, ch)) if ch.len() >= 2 => (Some(pos), Some(ch)),
+        _ => (None, None),
+    };
+
+    if let Some(chain) = chain {
+        let op = chain[1];
+        let params = if let Some(pos) = chain_pos {
+            prop_access::script_args(args, pos)
         } else {
-            prop_access::store_or_push_prop(ctx, form_id, op, pos, args);
+            &[]
+        };
+        // Aether is an offline emulator, not the game's Steamworks client.
+        // Accept the native void commands without claiming account sync or
+        // loading a game's SDK. In particular RESET must never affect Steam.
+        if op == ctx.ids.steam_set_achievement {
+            let _name = params.first().and_then(Value::as_str);
+        } else if op == ctx.ids.steam_reset_all_status {
+            // Keep Steam reset as a no-op in offline Aether builds.
+        } else {
+            prop_access::store_or_push_prop(ctx, form_id, op, chain_pos.unwrap(), args);
             return Ok(true);
         }
         // Both native commands are void. Only a caller expecting a value
@@ -67,13 +64,9 @@ mod tests {
         call(0, &[Value::Str("chapter_1 🏆".into())]);
         call(1, &[]);
         EVENTS.with(|events| {
-            assert_eq!(
-                events.take(),
-                [(
-                    "Test Game".to_string(),
-                    "Achievement unlocked · chapter_1 🏆".to_string()
-                )]
-            );
+            // Aether intentionally runs Steam commands offline without emitting
+            // achievement notifications or mutating Steam state.
+            assert!(events.take().is_empty());
         });
         assert!(!ctx.globals.int_props.contains_key(&form));
         assert!(!ctx.globals.str_props.contains_key(&form));

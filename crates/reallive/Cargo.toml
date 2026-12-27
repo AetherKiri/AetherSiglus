@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aether_pcm = { path = "../aether_pcm", optional = true }
 game_fs = { path = "../game_fs" }
 web-time = "1.1"
 anyhow.workspace = true
@@ -18,19 +19,22 @@ image.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 chrono = { workspace = true, features = ["wasmbind"] }
-cpal = { version = "0.15", features = ["wasm-bindgen"] }
+cpal = { version = "0.15", features = ["wasm-bindgen"], optional = true }
 
 [features]
-desktop-player = ["dep:bytemuck", "dep:clap", "dep:pollster", "dep:wgpu", "dep:winit"]
+default = ["cpal-output"]
+cpal-output = ["dep:cpal"]
+aether-audio = ["dep:aether_pcm"]
+desktop-player = ["cpal-output", "dep:bytemuck", "dep:clap", "dep:pollster", "dep:wgpu", "dep:winit"]
 
 [target.'cfg(not(target_os = "horizon"))'.dependencies]
-cpal = "0.15"
+cpal = { version = "0.15", optional = true }
 kira.workspace = true
 bytemuck = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
-wgpu = { workspace = true, optional = true }
-winit = { workspace = true, optional = true }
+wgpu = { version = "=30.0.1", features = ["wgsl"], optional = true }
+winit = { version = "=0.31.0-beta.3", optional = true }
 
 [[bin]]
 name = "reallive_player"

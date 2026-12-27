@@ -175,7 +175,7 @@ pub(super) fn dispatch_one(
             let target = arg(0);
             let cur = counter.get_count();
             result = i64::from(cur >= target);
-            if env_is_set!("SG_COUNTER_TRACE") {
+            if crate::perf_flags::is_set("SG_COUNTER_TRACE") {
                 eprintln!(
                     "[SG_DEBUG][COUNTER] CHECK_VALUE owner={owner:?} cur={cur} target={target} ok={result}"
                 );

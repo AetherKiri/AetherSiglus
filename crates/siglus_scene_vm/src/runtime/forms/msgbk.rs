@@ -77,7 +77,7 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
     };
 
     match call.op {
-        crate::runtime::constants::MSGBK_INSERT_IMG => {
+        op if op == crate::runtime::constants::MSGBK_INSERT_IMG => {
             let file = arg_str(call.params, 0).unwrap_or("");
             let x = arg_i64(call.params, 1).unwrap_or(0) as i32;
             let y = arg_i64(call.params, 2).unwrap_or(0) as i32;
@@ -87,7 +87,7 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
             ctx.push(Value::Int(0));
             Ok(true)
         }
-        crate::runtime::constants::MSGBK_INSERT_MSG => {
+        op if op == crate::runtime::constants::MSGBK_INSERT_MSG => {
             let msg = arg_str(call.params, 0).unwrap_or("");
             let (scene_no, line_no) = resolve_debug_open_scene(ctx, call.params)?;
             if scene_no >= 0 {
@@ -99,7 +99,7 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
             ctx.push(Value::Int(0));
             Ok(true)
         }
-        crate::runtime::constants::MSGBK_ADD_KOE => {
+        op if op == crate::runtime::constants::MSGBK_ADD_KOE => {
             let koe_no = arg_i64(call.params, 0).unwrap_or(0);
             let chara_no = arg_i64(call.params, 1).unwrap_or(-1);
             let (scene_no, line_no) = resolve_debug_open_scene(ctx, call.params)?;
@@ -109,7 +109,7 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
             ctx.push(Value::Int(0));
             Ok(true)
         }
-        crate::runtime::constants::MSGBK_ADD_NAMAE => {
+        op if op == crate::runtime::constants::MSGBK_ADD_NAMAE => {
             let name = arg_str(call.params, 0).unwrap_or("");
             let (scene_no, line_no) = resolve_debug_open_scene(ctx, call.params)?;
             if scene_no >= 0 {
@@ -118,7 +118,7 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
             ctx.push(Value::Int(0));
             Ok(true)
         }
-        crate::runtime::constants::MSGBK_ADD_MSG => {
+        op if op == crate::runtime::constants::MSGBK_ADD_MSG => {
             let msg = arg_str(call.params, 0).unwrap_or("");
             let (scene_no, line_no) = resolve_debug_open_scene(ctx, call.params)?;
             if scene_no >= 0 {
@@ -128,7 +128,7 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
             ctx.push(Value::Int(0));
             Ok(true)
         }
-        crate::runtime::constants::MSGBK_GO_NEXT_MSG => {
+        op if op == crate::runtime::constants::MSGBK_GO_NEXT_MSG => {
             msgbk_state_mut(ctx, form_id).next();
             ctx.push(Value::Int(0));
             Ok(true)

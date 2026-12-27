@@ -1,7 +1,7 @@
 use super::{
     CommandContext, ImageManager, LayerManager, ParentRenderState, Sprite, SpriteFit,
-    SpriteSizeMode, button_event_enabled, button_parent_render_state, constants, globals, graphics,
-    has_standalone_button_registration, hit_test_render_sprite, input::VmKey, input::VmMouseButton,
+    SpriteSizeMode, button_effective_disabled, button_parent_render_state, constants, globals, graphics,
+    has_standalone_button_action, hit_test_render_sprite, mwnd_button_touch_disabled, input::VmKey, input::VmMouseButton,
     object_button_bound_hit_sprites, object_button_fallback_sprite,
     object_button_renderable_by_syscom, object_runtime_slot,
 };
@@ -23,22 +23,13 @@ struct Target {
 
 impl CommandContext {
     pub(super) fn has_active_mwnd_selection(&self) -> bool {
-        self.globals
-            .focused_stage_mwnd
-            .is_some_and(|(form, stage, index)| {
-                // An EXCALL parks the caller's selection while its own buttons remain live.
-                if self.excall_state.ex_call_flag
-                    && self.wait.mwnd_selection.is_none()
-                    && !super::is_excall_stage_form(self, form)
-                {
-                    return false;
-                }
-                self.globals
-                    .stage_forms
-                    .get(&form)
-                    .and_then(|s| s.mwnd_lists.get(&stage))
-                    .and_then(|list| list.get(index))
-                    .is_some_and(|m| m.open && m.selection.is_some())
+        self.globals.focused_stage_mwnd.is_some()
+            || self.globals.stage_forms.values().any(|stage| {
+                stage
+                    .mwnd_lists
+                    .values()
+                    .flatten()
+                    .any(|m| m.open && m.selection.is_some())
             })
     }
 
@@ -121,14 +112,12 @@ impl CommandContext {
         let mut targets = Vec::new();
         let mut stages: Vec<_> = stage_form.object_lists.keys().copied().collect();
         stages.sort_unstable();
-        let conditions = self.menu_conditions();
         let mut collector = TargetCollector {
             images: &mut self.images,
             layers: &self.layers,
             gfx: &self.gfx,
             ids: &self.ids,
             syscom: &self.globals.syscom,
-            conditions,
             screen: (self.screen_w, self.screen_h),
             form: form_id,
             targets: &mut targets,
@@ -192,7 +181,6 @@ struct TargetCollector<'a> {
     gfx: &'a graphics::GfxRuntime,
     ids: &'a constants::RuntimeConstants,
     syscom: &'a globals::SyscomRuntimeState,
-    conditions: super::MenuConditions,
     screen: (u32, u32),
     form: u32,
     targets: &'a mut Vec<Target>,
@@ -218,18 +206,18 @@ impl TargetCollector<'_> {
                     focused.is_none_or(|focus| focus == group)
                         && groups.get(group).is_some_and(globals::GroupState::is_doing)
                 }
-                None => focused.is_none() && has_standalone_button_registration(object),
+                None => focused.is_none() && has_standalone_button_action(object),
             };
         let button = if owns_button {
-            button_event_enabled(self.syscom, object, None, self.conditions).then_some(
-                StageButton {
-                    form: self.form,
-                    stage,
-                    group,
-                    slot,
-                    number: object.button.button_no,
-                },
-            )
+            (!object.button.is_selected()
+                && !button_effective_disabled(self.syscom, object, None)
+                && !mwnd_button_touch_disabled(self.syscom, object)).then_some(StageButton {
+                form: self.form,
+                stage,
+                group,
+                slot,
+                number: object.button.button_no,
+            })
         } else {
             inherited
         };
@@ -296,19 +284,22 @@ impl TargetCollector<'_> {
         if !sprite.visible || sprite.tr == 0 || sprite.scale_x == 0.0 || sprite.scale_y == 0.0 {
             return None;
         }
-        let (w, h) = match sprite.size_mode {
-            SpriteSizeMode::Explicit { width, height } => (width, height),
-            SpriteSizeMode::Intrinsic => sprite
+        let [left, top, right, bottom] = match sprite.size_mode {
+            SpriteSizeMode::Explicit { width, height } => [0.0, 0.0, width as f32, height as f32],
+            SpriteSizeMode::Intrinsic => {
+                let (width, height) = sprite
                 .image_id
                 .as_ref()
-                .and_then(|id| self.images.get(id))
+                .and_then(|id| self.images.get(*id))
                 .map(|img| (img.width, img.height))
                 .or_else(|| {
                     sprite
                         .emote_render
                         .as_ref()
                         .map(|img| (img.width, img.height))
-                })?,
+                })?;
+                crate::render_math::sprite_source_rect(sprite, width, height)?
+            }
         };
         let (anchor_x, anchor_y) = match sprite.fit {
             SpriteFit::PixelRect => (sprite.x as f32, sprite.y as f32),
@@ -338,8 +329,8 @@ impl TargetCollector<'_> {
             (0.75, 0.75),
         ];
         let mut try_uv = |u: f32, v: f32| {
-            let x = (w as f32 * u - sprite.pivot_x - center_x) * sprite.scale_x;
-            let y = (h as f32 * v - sprite.pivot_y - center_y) * sprite.scale_y;
+            let x = (left + (right - left) * u - sprite.pivot_x - center_x) * sprite.scale_x;
+            let y = (top + (bottom - top) * v - sprite.pivot_y - center_y) * sprite.scale_y;
             let x_pos = (origin_x + x * cos - y * sin).round() as i32;
             let y_pos = (origin_y + x * sin + y * cos).round() as i32;
             (x_pos >= 0
@@ -421,7 +412,6 @@ mod tests {
             gfx: &ctx.gfx,
             ids: &ctx.ids,
             syscom: &ctx.globals.syscom,
-            conditions: Default::default(),
             screen: (ctx.screen_w, ctx.screen_h),
             form: 0,
             targets: &mut targets,
@@ -475,7 +465,6 @@ mod tests {
             gfx: &ctx.gfx,
             ids: &ctx.ids,
             syscom: &ctx.globals.syscom,
-            conditions: Default::default(),
             screen: (ctx.screen_w, ctx.screen_h),
             form: 0,
             targets: &mut targets,

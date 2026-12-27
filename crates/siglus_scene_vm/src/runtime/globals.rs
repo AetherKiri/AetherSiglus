@@ -1,8 +1,5 @@
-/// The runtime's tables (objects, stage lists, properties) are keyed by
-/// small integers and looked up many times per object operation; SipHash
-/// was about a tenth of the VM's frame time on consoles.
-pub type HashMap<K, V> = std::collections::HashMap<K, V, rustc_hash::FxBuildHasher>;
-pub type HashSet<K> = std::collections::HashSet<K, rustc_hash::FxBuildHasher>;
+use crate::perf_flags;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -11,8 +8,14 @@ use crate::platform_time::{Duration, Instant};
 use crate::runtime::gan::GanState;
 use crate::runtime::int_event::IntEvent;
 
-use crate::image_manager::ImageHandle;
+use crate::image_manager::ImageId;
 use crate::layer::{LayerId, SpriteId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GameWipe {
+    In,
+    Out,
+}
 
 /// Screen wipe transition state.
 ///
@@ -29,8 +32,10 @@ pub struct WipeState {
     /// belongs to the active wipe range, so the Rust runtime must retain this
     /// target until the wipe is ended.
     pub stage_form_id: u32,
+    /// Game wipes transition between the full rendered scene and black.
+    pub(crate) game_wipe: Option<GameWipe>,
     pub mask_file: Option<String>,
-    pub mask_image_id: Option<ImageHandle>,
+    pub mask_image_id: Option<ImageId>,
     pub wipe_type: i32,
     pub wipe_time_ms: i32,
     pub speed_mode: i32,
@@ -62,7 +67,7 @@ impl WipeState {
     pub fn new(
         stage_form_id: u32,
         mask_file: Option<String>,
-        mask_image_id: Option<ImageHandle>,
+        mask_image_id: Option<ImageId>,
         wipe_type: i32,
         wipe_time_ms: i32,
         start_time_ms: i32,
@@ -85,6 +90,7 @@ impl WipeState {
 
         Self {
             stage_form_id,
+            game_wipe: None,
             mask_file,
             mask_image_id,
             wipe_type,
@@ -215,6 +221,7 @@ pub struct ScriptRuntimeState {
     pub emote_mouth_stop_flag: bool,
     pub bgmfade_flag: bool,
     pub wait_display_vsync_off_flag: bool,
+    /// Saved SCRIPT.SET_SKIP_TRIGGER latch. Only a subsequent decide can fire it.
     pub skip_trigger: bool,
     pub ignore_r_flag: bool,
     pub cursor_no: i64,
@@ -265,7 +272,7 @@ impl Default for ScriptRuntimeState {
             cursor_disp_off: false,
             cursor_move_by_key_disable: false,
             cursor_runtime_visible: true,
-            key_disable: HashSet::default(),
+            key_disable: HashSet::new(),
             mwnd_anime_off_flag: false,
             mwnd_anime_on_flag: false,
             mwnd_disp_off_flag: false,
@@ -345,6 +352,8 @@ pub struct SystemRuntimeState {
     pub messagebox_modal: Option<SystemMessageBoxModalState>,
     pub messagebox_modal_result: Option<i64>,
     pub chihaya_display_adapter_name: String,
+    /// Host/runtime description shown by the system information dialog.
+    pub spec_info: String,
 }
 
 impl Default for SystemRuntimeState {
@@ -352,14 +361,23 @@ impl Default for SystemRuntimeState {
         Self {
             active_flag: true,
             debug_flag: false,
-            language_code: std::env::var("SIGLUS_LANGUAGE").unwrap_or_else(|_| "JP".to_string()),
+            language_code: "JP".to_owned(),
             debug_logs: Vec::new(),
-            dummy_checks: HashSet::default(),
+            dummy_checks: HashSet::new(),
             bench_dialogs: Vec::new(),
             messagebox_history: Vec::new(),
             messagebox_response_queue: Vec::new(),
             messagebox_modal: None,
             messagebox_modal_result: None,
+            spec_info: format!(
+                "OS: {}\nArchitecture: {}\nLogical CPUs: {}\nRuntime: siglus_scene_vm {}",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                std::thread::available_parallelism()
+                    .map(|v| v.get())
+                    .unwrap_or(1),
+                env!("CARGO_PKG_VERSION")
+            ),
             chihaya_display_adapter_name: String::new(),
         }
     }
@@ -424,21 +442,18 @@ pub enum SyscomPendingProcKind {
     EndGame,
     ReturnToSel,
     ReturnToMenu,
-    RestartScene,
     Save,
     Load,
     QuickSave,
     QuickLoad,
-    /// Enter the game's configured `MSGBK.LOAD_CALL` user command so the
-    /// script can draw its own confirmation dialog.
-    BacklogLoadCall,
     BacklogLoad,
+    InnerLoad,
+    EndSave,
     MsgBack,
     OpenSyscomMenu,
     OpenSave,
     OpenLoad,
     OpenConfig,
-    /// A built-in settings dialog; never re-enter the game's CONFIG_SCENE.
     OpenConfigDialog,
 }
 
@@ -450,10 +465,11 @@ pub struct SyscomPendingProc {
     pub fade_out: bool,
     pub leave_msgbk: bool,
     pub save_id: i64,
-    /// Exact seven-WORD `S_tid` used by `BacklogLoad`. Numeric save slots keep
-    /// using `save_id`; the timestamp-shaped backlog identifier cannot fit in
-    /// a 64-bit slot number without losing its original value.
+    /// Exact seven-WORD S_tid used by native BACKLOG_LOAD. Numeric save slots
+    /// continue to use `save_id`; keeping the backlog target separate avoids
+    /// truncating the original timestamp-shaped identifier to 64 bits.
     pub save_tid: Option<[u16; 7]>,
+    pub script_result: bool,
 }
 
 /// Cross-platform replacement for the native Syscom dialogs used by the
@@ -504,7 +520,7 @@ impl Default for ConfigChrKoeState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OriginalConfigRuntimeState {
     pub screen_size_mode: i64,
     pub screen_size_mode_window: i64,
@@ -561,6 +577,8 @@ pub struct OriginalConfigRuntimeState {
     pub editor_path: String,
     pub koe_path: String,
     pub koe_tool_path: String,
+    /// Keeps an existing 1.4 config in the format the original game wrote.
+    pub(crate) config_save_minor_version: i32,
     // config.sav v1.4 additions from SiglusEngine 1.1.141.x.
     pub joypad_swap_ab: bool,
     pub joypad_swap_xy: bool,
@@ -641,6 +659,7 @@ impl Default for OriginalConfigRuntimeState {
             editor_path: String::new(),
             koe_path: String::new(),
             koe_tool_path: String::new(),
+            config_save_minor_version: 3,
             joypad_swap_ab: false,
             joypad_swap_xy: false,
         }
@@ -669,6 +688,7 @@ pub struct SyscomRuntimeState {
     pub local_extra_modes: [ValueFeatureState; 4],
     pub msg_back: ToggleFeatureState,
     pub msg_back_open: bool,
+    pub msg_back_input_suspended: bool,
     pub msg_back_view_pos: usize,
     pub msg_back_scroll_pos: i32,
     pub msg_back_slider_pos: i32,
@@ -699,30 +719,33 @@ pub struct SyscomRuntimeState {
     pub total_play_time: i64,
     pub save_slots: Vec<SaveSlotState>,
     pub quick_save_slots: Vec<SaveSlotState>,
+    pub quick_save_slots_synced: bool,
+    pub runtime_msg_back_available: bool,
+    pub runtime_hide_available: bool,
+    pub runtime_quick_slot_count: usize,
+    pub runtime_save_available: bool,
+    pub runtime_return_sel_available: bool,
+    pub runtime_read_skip_available: bool,
+    pub runtime_koe_replay_available: bool,
     /// Header cache for absolute numbers after the normal and quick ranges.
     pub end_save_slots: Vec<SaveSlotState>,
     pub inner_save_exists: bool,
     pub inner_save_streams: Vec<Vec<u8>>,
-    pub sel_save_stock_stream: Vec<u8>,
     pub sel_save_ids: Vec<[u16; 7]>,
     pub end_save_exists: bool,
     pub last_menu_call: i32,
-    pub last_selection_message: String,
     pub config_int: HashMap<i32, i64>,
     /// Host window requests; transient and separate from original config bytes.
     pub window_config_dirty: u8,
     pub config_str: HashMap<i32, String>,
     pub original_config: OriginalConfigRuntimeState,
-    pub chrkoe_look_flags: HashMap<String, bool>,
     pub capture_buffer: Option<RgbaImage>,
     pub capture_size: Option<(u32, u32)>,
     pub return_scene_once: Option<(String, i64)>,
     pub pending_proc: Option<SyscomPendingProc>,
-    /// Original seven-WORD `S_tid` selected by a message-back load button.
-    /// The actual snapshot lives in `CommandContext::backlog_saves`.
+    /// Exact S_tid selected by the message-back UI. This is process-local,
+    /// matching the original engine's unsaved backlog map.
     pub msg_back_load_tid: [u16; 7],
-    /// The original MSGBK proc stays below the game's LOAD_CALL dialog.
-    pub(crate) msg_back_resume_depth: Option<usize>,
     pub fallback_dialog: Option<SyscomFallbackDialogState>,
     pub fallback_origin: Option<SyscomFallbackDialogKind>,
 }
@@ -746,6 +769,7 @@ impl SyscomRuntimeState {
 impl Default for SyscomRuntimeState {
     fn default() -> Self {
         Self {
+            window_config_dirty: 0,
             syscom_menu_disable: false,
             menu_open: false,
             menu_kind: None,
@@ -754,7 +778,7 @@ impl Default for SyscomRuntimeState {
             font_list: Vec::new(),
             mwnd_btn_disable_all: false,
             mwnd_btn_touch_disable: false,
-            mwnd_btn_disable: HashMap::default(),
+            mwnd_btn_disable: HashMap::new(),
             read_skip: ToggleFeatureState {
                 onoff: false,
                 enable: true,
@@ -806,6 +830,7 @@ impl Default for SyscomRuntimeState {
                 exist: true,
             },
             msg_back_open: false,
+            msg_back_input_suspended: false,
             msg_back_view_pos: 0,
             msg_back_scroll_pos: 0,
             msg_back_slider_pos: 0,
@@ -872,25 +897,28 @@ impl Default for SyscomRuntimeState {
             total_play_time: 0,
             save_slots: Vec::new(),
             quick_save_slots: Vec::new(),
+            quick_save_slots_synced: false,
+            runtime_msg_back_available: false,
+            runtime_hide_available: true,
+            runtime_quick_slot_count: 3,
+            runtime_save_available: false,
+            runtime_return_sel_available: false,
+            runtime_read_skip_available: false,
+            runtime_koe_replay_available: false,
             end_save_slots: Vec::new(),
             inner_save_exists: false,
             inner_save_streams: Vec::new(),
-            sel_save_stock_stream: Vec::new(),
             sel_save_ids: Vec::new(),
             end_save_exists: false,
             last_menu_call: 0,
-            last_selection_message: String::new(),
-            config_int: HashMap::default(),
-            window_config_dirty: 0,
-            config_str: HashMap::default(),
+            config_int: HashMap::new(),
+            config_str: HashMap::new(),
             original_config: OriginalConfigRuntimeState::default(),
-            chrkoe_look_flags: HashMap::default(),
             capture_buffer: None,
             capture_size: None,
             return_scene_once: None,
             pending_proc: None,
             msg_back_load_tid: [0; 7],
-            msg_back_resume_depth: None,
             fallback_dialog: None,
             fallback_origin: None,
         }
@@ -968,7 +996,7 @@ pub struct FogGlobalState {
     pub color: [f32; 4],
     pub scroll_x: f32,
     pub x_event: IntEvent,
-    pub texture_image_id: Option<ImageHandle>,
+    pub texture_image_id: Option<ImageId>,
 }
 
 impl Default for FogGlobalState {
@@ -1104,6 +1132,7 @@ pub struct GlobalState {
     pub pcmch_persistent: Vec<PcmChPersistentState>,
     /// Dynamic category/chara/BGM-fade routing state from ifc_sound.cpp.
     pub sound_routing: SoundRoutingState,
+    pub last_selection_message: String,
     /// Original `Gp_read_flag[scene][flag]` backing store.  Rows are keyed by
     /// current Scene.pck scene number and contain one byte per lexer read flag.
     pub read_flags: HashMap<i64, Vec<u8>>,
@@ -1124,8 +1153,8 @@ pub struct GlobalState {
     /// DATABASE global disable flag.
     pub database_off: bool,
 
-    /// G00BUF slots. Each slot stores an ImageHandle loaded from the `g00/` directory.
-    pub g00buf: Vec<Option<ImageHandle>>,
+    /// G00BUF slots. Each slot stores an ImageId loaded from the `g00/` directory.
+    pub g00buf: Vec<Option<ImageId>>,
     /// Original C_elm_g00_buf persists file names, not texture handles.
     pub g00buf_names: Vec<Option<String>>,
 
@@ -1153,19 +1182,13 @@ pub struct GlobalState {
     pub pending_button_actions: Vec<PendingButtonAction>,
 
     /// Stage UI subsystem state keyed by the stage form ID.
-    /// Boxed: `with_stage_state` takes a state out of the map around each
-    /// stage operation, which moved the whole struct twice per op.
-    pub stage_forms: HashMap<u32, Box<StageFormState>>,
+    pub stage_forms: HashMap<u32, StageFormState>,
     /// Currently focused stage group selection (form_id, stage_idx, group_idx).
     pub focused_stage_group: Option<(u32, i64, usize)>,
     /// Currently focused message-window selection (form_id, stage_idx, mwnd_idx).
     pub focused_stage_mwnd: Option<(u32, i64, usize)>,
-    /// Complete S_element handles used by GLOBAL.SET_MWND/SET_SEL_MWND and local save.
-    /// The stage/no fields below are derived caches for the Rust stage backend; the
-    /// element itself is authoritative, matching C_tnm_local_data.
-    pub current_mwnd_element: Vec<i32>,
-    pub current_sel_mwnd_element: Vec<i32>,
-    pub last_mwnd_element: Vec<i32>,
+    /// Current message-window handles used by GLOBAL.GET_MWND/SET_MWND.
+    /// Original engine initializes these to FRONT.MWND[default_*].
     pub current_mwnd_no: Option<usize>,
     pub current_mwnd_stage_idx: i64,
     pub current_sel_mwnd_no: Option<usize>,
@@ -1197,6 +1220,9 @@ pub struct GlobalState {
 
     /// Script/global runtime state translated from the original the original implementation command handlers.
     pub script: ScriptRuntimeState,
+    /// Transient acceleration of the current message, never part of a save.
+    pub skip_because_skip_trigger: bool,
+    pub cant_auto_skip_before_click: bool,
 
     /// System helper runtime state.
     pub system: SystemRuntimeState,
@@ -1235,6 +1261,8 @@ pub struct GlobalState {
     pub bgm_table_flags: Vec<bool>,
     /// Default flag applied to names not seen yet via BGMTABLE.SET_ALL_FLAG.
     pub bgm_table_all_flag: bool,
+    /// Named native character-voice unlock records, in save-file order.
+    pub chrkoe_look_flags: Vec<(String, bool)>,
 
     /// Active wipe transition (WIPE / MASK_WIPE).
     pub wipe: Option<WipeState>,
@@ -1251,53 +1279,41 @@ pub struct GlobalState {
 impl Default for GlobalState {
     fn default() -> Self {
         Self {
-            int_lists: HashMap::default(),
-            str_lists: HashMap::default(),
-            counter_lists: HashMap::default(),
-            pcm_event_lists: HashMap::default(),
+            int_lists: HashMap::new(),
+            str_lists: HashMap::new(),
+            counter_lists: HashMap::new(),
+            pcm_event_lists: HashMap::new(),
             pcmch_persistent: Vec::new(),
             sound_routing: SoundRoutingState::default(),
-            read_flags: HashMap::default(),
-            int_event_roots: HashMap::default(),
-            int_event_lists: HashMap::default(),
-            int_props: HashMap::default(),
-            str_props: HashMap::default(),
+            last_selection_message: String::new(),
+            read_flags: HashMap::new(),
+            int_event_roots: HashMap::new(),
+            int_event_lists: HashMap::new(),
+            int_props: HashMap::new(),
+            str_props: HashMap::new(),
             cg_table_off: false,
             database_off: false,
             g00buf: Vec::new(),
             g00buf_names: Vec::new(),
             rng_state: 0,
-            mask_lists: HashMap::default(),
-            editbox_lists: HashMap::default(),
+            mask_lists: HashMap::new(),
+            editbox_lists: HashMap::new(),
             focused_editbox: None,
             editbox_clipboard: String::new(),
             change_display_mode_proc_cnt: 0,
 
-            frame_actions: HashMap::default(),
-            frame_action_lists: HashMap::default(),
+            frame_actions: HashMap::new(),
+            frame_action_lists: HashMap::new(),
             pending_frame_action_finishes: Vec::new(),
             pending_button_actions: Vec::new(),
-            stage_forms: HashMap::default(),
+            stage_forms: HashMap::new(),
             focused_stage_group: None,
             focused_stage_mwnd: None,
-            current_mwnd_element: vec![
-                crate::runtime::forms::codes::ELM_GLOBAL_FRONT,
-                crate::runtime::forms::codes::ELM_STAGE_MWND,
-                crate::runtime::forms::codes::ELM_ARRAY,
-                0,
-            ],
-            current_sel_mwnd_element: vec![
-                crate::runtime::forms::codes::ELM_GLOBAL_FRONT,
-                crate::runtime::forms::codes::ELM_STAGE_MWND,
-                crate::runtime::forms::codes::ELM_ARRAY,
-                1,
-            ],
-            last_mwnd_element: Vec::new(),
             current_mwnd_no: Some(0),
             current_mwnd_stage_idx: 1,
             current_sel_mwnd_no: Some(1),
             current_sel_mwnd_stage_idx: 1,
-            last_mwnd_no: None,
+            last_mwnd_no: Some(0),
             last_mwnd_stage_idx: 1,
             local_real_time: 0,
             local_game_time: 0,
@@ -1309,10 +1325,12 @@ impl Default for GlobalState {
             current_stage_object: None,
             current_object_chain: None,
 
-            screen_forms: HashMap::default(),
-            msgbk_forms: HashMap::default(),
+            screen_forms: HashMap::new(),
+            msgbk_forms: HashMap::new(),
 
             script: ScriptRuntimeState::default(),
+            skip_because_skip_trigger: false,
+            cant_auto_skip_before_click: false,
             system: SystemRuntimeState::default(),
             syscom: SyscomRuntimeState::default(),
             mov: GlobalMovieState::default(),
@@ -1328,12 +1346,13 @@ impl Default for GlobalState {
             append_dir: String::new(),
             append_name: String::new(),
 
-            bgm_table_listened: HashMap::default(),
+            bgm_table_listened: HashMap::new(),
             bgm_table_flags: Vec::new(),
             bgm_table_all_flag: false,
+            chrkoe_look_flags: Vec::new(),
 
             wipe: None,
-            lights: HashMap::default(),
+            lights: HashMap::new(),
             fog_global: FogGlobalState::default(),
             render_frame: 0,
         }
@@ -1522,7 +1541,7 @@ pub struct GlobalMovieState {
     pub height: u32,
     pub layer_id: Option<LayerId>,
     pub sprite_id: Option<SpriteId>,
-    pub image_id: Option<ImageHandle>,
+    pub image_id: Option<ImageId>,
     pub last_frame_idx: Option<usize>,
     pub audio_id: Option<u64>,
     pub audio_start_attempted: bool,
@@ -1908,8 +1927,8 @@ impl MaskState {
             name: None,
             x_event: IntEvent::new(0),
             y_event: IntEvent::new(0),
-            extra_int: HashMap::default(),
-            script_events: HashMap::default(),
+            extra_int: HashMap::new(),
+            script_events: HashMap::new(),
         }
     }
 
@@ -2919,9 +2938,9 @@ impl WorldState {
             wipe_copy: 0,
             wipe_erase: 0,
             camera_eye_xz_eve: WorldRotateEvent::new(),
-            script_events: HashMap::default(),
-            extra_int: HashMap::default(),
-            extra_str: HashMap::default(),
+            script_events: HashMap::new(),
+            extra_int: HashMap::new(),
+            extra_str: HashMap::new(),
         };
         out.reinit();
         out
@@ -3126,9 +3145,9 @@ pub struct StringGlyphBackend {
     pub shadow_sprite_id: SpriteId,
     pub fuchi_sprite_id: SpriteId,
     pub body_sprite_id: SpriteId,
-    pub shadow_image_id: Option<ImageHandle>,
-    pub fuchi_image_id: Option<ImageHandle>,
-    pub body_image_id: Option<ImageHandle>,
+    pub shadow_image_id: Option<ImageId>,
+    pub fuchi_image_id: Option<ImageId>,
+    pub body_image_id: Option<ImageId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -3150,9 +3169,9 @@ pub enum ObjectBackend {
         shadow_sprite_id: SpriteId,
         fuchi_sprite_id: SpriteId,
         sprite_id: SpriteId,
-        shadow_image_id: Option<ImageHandle>,
-        fuchi_image_id: Option<ImageHandle>,
-        image_id: Option<ImageHandle>,
+        shadow_image_id: Option<ImageId>,
+        fuchi_image_id: Option<ImageId>,
+        image_id: Option<ImageId>,
         /// Per-glyph shadow/fuchi/body sprites.  The three scalar sprite fields
         /// above alias the first entry for compatibility with older helper paths;
         /// when this list is non-empty it is authoritative.
@@ -3177,390 +3196,13 @@ pub enum ObjectBackend {
     Movie {
         layer_id: LayerId,
         sprite_id: SpriteId,
-        image_id: Option<ImageHandle>,
+        image_id: Option<ImageId>,
         width: u32,
         height: u32,
     },
 }
 
 pub const OBJECT_NESTED_SLOT_KEY: i32 = i32::MIN + 1;
-
-/// An `ObjectBaseState` integer field, named for the op tables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BaseIntField {
-    Alpha,
-    AlphaBlend,
-    AlphaTest,
-    Blend,
-    ClickDisable,
-    ClipUse,
-    Culling,
-    Disp,
-    FogUse,
-    Layer,
-    LightNo,
-    MaskNo,
-    Order,
-    SrcClipUse,
-    TonecurveNo,
-    WipeCopy,
-    WipeErase,
-    World,
-}
-
-impl ObjectBaseState {
-    fn int_field(&self, field: BaseIntField) -> i64 {
-        match field {
-            BaseIntField::Alpha => self.alpha,
-            BaseIntField::AlphaBlend => self.alpha_blend,
-            BaseIntField::AlphaTest => self.alpha_test,
-            BaseIntField::Blend => self.blend,
-            BaseIntField::ClickDisable => self.click_disable,
-            BaseIntField::ClipUse => self.clip_use,
-            BaseIntField::Culling => self.culling,
-            BaseIntField::Disp => self.disp,
-            BaseIntField::FogUse => self.fog_use,
-            BaseIntField::Layer => self.layer,
-            BaseIntField::LightNo => self.light_no,
-            BaseIntField::MaskNo => self.mask_no,
-            BaseIntField::Order => self.order,
-            BaseIntField::SrcClipUse => self.src_clip_use,
-            BaseIntField::TonecurveNo => self.tonecurve_no,
-            BaseIntField::WipeCopy => self.wipe_copy,
-            BaseIntField::WipeErase => self.wipe_erase,
-            BaseIntField::World => self.world,
-        }
-    }
-}
-
-/// Where an OBJECT integer property's value lives (`ObjectState::fixed_int_prop`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FixedIntProp {
-    Base(BaseIntField),
-    /// The total value of the property's event.
-    EventTotal(ObjectEventTarget),
-}
-
-/// `ObjectOpTables::fixed_int_props`' entries, in the order of the
-/// comparison chain they replace (first match wins).
-fn fixed_int_prop_pairs(
-    ids: &crate::runtime::constants::RuntimeConstants,
-) -> Vec<(i32, FixedIntProp)> {
-    vec![
-        (ids.obj_disp, FixedIntProp::Base(BaseIntField::Disp)),
-        (
-            ids.obj_wipe_copy,
-            FixedIntProp::Base(BaseIntField::WipeCopy),
-        ),
-        (
-            ids.obj_wipe_erase,
-            FixedIntProp::Base(BaseIntField::WipeErase),
-        ),
-        (
-            ids.obj_click_disable,
-            FixedIntProp::Base(BaseIntField::ClickDisable),
-        ),
-        (
-            ids.obj_patno,
-            FixedIntProp::EventTotal(ObjectEventTarget::Patno),
-        ),
-        (ids.obj_world, FixedIntProp::Base(BaseIntField::World)),
-        (ids.obj_order, FixedIntProp::Base(BaseIntField::Order)),
-        (ids.obj_layer, FixedIntProp::Base(BaseIntField::Layer)),
-        (ids.obj_x, FixedIntProp::EventTotal(ObjectEventTarget::X)),
-        (ids.obj_y, FixedIntProp::EventTotal(ObjectEventTarget::Y)),
-        (ids.obj_z, FixedIntProp::EventTotal(ObjectEventTarget::Z)),
-        (
-            ids.obj_center_x,
-            FixedIntProp::EventTotal(ObjectEventTarget::CenterX),
-        ),
-        (
-            ids.obj_center_y,
-            FixedIntProp::EventTotal(ObjectEventTarget::CenterY),
-        ),
-        (
-            ids.obj_center_z,
-            FixedIntProp::EventTotal(ObjectEventTarget::CenterZ),
-        ),
-        (
-            ids.obj_center_rep_x,
-            FixedIntProp::EventTotal(ObjectEventTarget::CenterRepX),
-        ),
-        (
-            ids.obj_center_rep_y,
-            FixedIntProp::EventTotal(ObjectEventTarget::CenterRepY),
-        ),
-        (
-            ids.obj_center_rep_z,
-            FixedIntProp::EventTotal(ObjectEventTarget::CenterRepZ),
-        ),
-        (
-            ids.obj_scale_x,
-            FixedIntProp::EventTotal(ObjectEventTarget::ScaleX),
-        ),
-        (
-            ids.obj_scale_y,
-            FixedIntProp::EventTotal(ObjectEventTarget::ScaleY),
-        ),
-        (
-            ids.obj_scale_z,
-            FixedIntProp::EventTotal(ObjectEventTarget::ScaleZ),
-        ),
-        (
-            ids.obj_rotate_x,
-            FixedIntProp::EventTotal(ObjectEventTarget::RotateX),
-        ),
-        (
-            ids.obj_rotate_y,
-            FixedIntProp::EventTotal(ObjectEventTarget::RotateY),
-        ),
-        (
-            ids.obj_rotate_z,
-            FixedIntProp::EventTotal(ObjectEventTarget::RotateZ),
-        ),
-        (ids.obj_clip_use, FixedIntProp::Base(BaseIntField::ClipUse)),
-        (
-            ids.obj_clip_left,
-            FixedIntProp::EventTotal(ObjectEventTarget::ClipLeft),
-        ),
-        (
-            ids.obj_clip_top,
-            FixedIntProp::EventTotal(ObjectEventTarget::ClipTop),
-        ),
-        (
-            ids.obj_clip_right,
-            FixedIntProp::EventTotal(ObjectEventTarget::ClipRight),
-        ),
-        (
-            ids.obj_clip_bottom,
-            FixedIntProp::EventTotal(ObjectEventTarget::ClipBottom),
-        ),
-        (
-            ids.obj_src_clip_use,
-            FixedIntProp::Base(BaseIntField::SrcClipUse),
-        ),
-        (
-            ids.obj_src_clip_left,
-            FixedIntProp::EventTotal(ObjectEventTarget::SrcClipLeft),
-        ),
-        (
-            ids.obj_src_clip_top,
-            FixedIntProp::EventTotal(ObjectEventTarget::SrcClipTop),
-        ),
-        (
-            ids.obj_src_clip_right,
-            FixedIntProp::EventTotal(ObjectEventTarget::SrcClipRight),
-        ),
-        (
-            ids.obj_src_clip_bottom,
-            FixedIntProp::EventTotal(ObjectEventTarget::SrcClipBottom),
-        ),
-        (ids.obj_alpha, FixedIntProp::Base(BaseIntField::Alpha)),
-        (ids.obj_tr, FixedIntProp::EventTotal(ObjectEventTarget::Tr)),
-        (
-            ids.obj_mono,
-            FixedIntProp::EventTotal(ObjectEventTarget::Mono),
-        ),
-        (
-            ids.obj_reverse,
-            FixedIntProp::EventTotal(ObjectEventTarget::Reverse),
-        ),
-        (
-            ids.obj_bright,
-            FixedIntProp::EventTotal(ObjectEventTarget::Bright),
-        ),
-        (
-            ids.obj_dark,
-            FixedIntProp::EventTotal(ObjectEventTarget::Dark),
-        ),
-        (
-            ids.obj_color_r,
-            FixedIntProp::EventTotal(ObjectEventTarget::ColorR),
-        ),
-        (
-            ids.obj_color_g,
-            FixedIntProp::EventTotal(ObjectEventTarget::ColorG),
-        ),
-        (
-            ids.obj_color_b,
-            FixedIntProp::EventTotal(ObjectEventTarget::ColorB),
-        ),
-        (
-            ids.obj_color_rate,
-            FixedIntProp::EventTotal(ObjectEventTarget::ColorRate),
-        ),
-        (
-            ids.obj_color_add_r,
-            FixedIntProp::EventTotal(ObjectEventTarget::ColorAddR),
-        ),
-        (
-            ids.obj_color_add_g,
-            FixedIntProp::EventTotal(ObjectEventTarget::ColorAddG),
-        ),
-        (
-            ids.obj_color_add_b,
-            FixedIntProp::EventTotal(ObjectEventTarget::ColorAddB),
-        ),
-        (ids.obj_mask_no, FixedIntProp::Base(BaseIntField::MaskNo)),
-        (
-            ids.obj_tonecurve_no,
-            FixedIntProp::Base(BaseIntField::TonecurveNo),
-        ),
-        (ids.obj_light_no, FixedIntProp::Base(BaseIntField::LightNo)),
-        (ids.obj_fog_use, FixedIntProp::Base(BaseIntField::FogUse)),
-        (ids.obj_culling, FixedIntProp::Base(BaseIntField::Culling)),
-        (
-            ids.obj_alpha_test,
-            FixedIntProp::Base(BaseIntField::AlphaTest),
-        ),
-        (
-            ids.obj_alpha_blend,
-            FixedIntProp::Base(BaseIntField::AlphaBlend),
-        ),
-        (ids.obj_blend, FixedIntProp::Base(BaseIntField::Blend)),
-    ]
-}
-
-/// Which object event an OBJECT property op drives, looked up by op code.
-/// These ran as chains of about fifty comparisons on every object property
-/// read and write (a tenth of the VM's frame time in particle scripts).
-#[derive(Debug, Default)]
-pub struct ObjectOpTables {
-    /// `*_EVE` ops: the event itself.
-    events: HashMap<i32, ObjectEventTarget>,
-    /// Plain property ops whose value an event also holds.
-    props: HashMap<i32, ObjectEventTarget>,
-    /// Integer properties read directly (`ObjectState::fixed_int_prop`).
-    fixed_int_props: HashMap<i32, FixedIntProp>,
-}
-
-impl ObjectOpTables {
-    pub fn new(ids: &crate::runtime::constants::RuntimeConstants) -> Self {
-        // First match wins, as in the comparison chains these replace; a
-        // zero id is unused.
-        fn table(pairs: &[(i32, ObjectEventTarget)]) -> HashMap<i32, ObjectEventTarget> {
-            let mut map = HashMap::default();
-            for &(id, target) in pairs {
-                if id != 0 {
-                    map.entry(id).or_insert(target);
-                }
-            }
-            map
-        }
-        let mut fixed_int_props = HashMap::default();
-        for (index, (id, prop)) in fixed_int_prop_pairs(ids).into_iter().enumerate() {
-            // The chain compared DISP without a zero check.
-            if id != 0 || index == 0 {
-                fixed_int_props.entry(id).or_insert(prop);
-            }
-        }
-        Self {
-            fixed_int_props,
-            events: table(&[
-                (ids.obj_x_eve, ObjectEventTarget::X),
-                (ids.obj_y_eve, ObjectEventTarget::Y),
-                (ids.obj_x_rep_eve, ObjectEventTarget::XRep),
-                (ids.obj_y_rep_eve, ObjectEventTarget::YRep),
-                (ids.obj_z_rep_eve, ObjectEventTarget::ZRep),
-                (ids.obj_tr_eve, ObjectEventTarget::Tr),
-                (ids.obj_tr_rep_eve, ObjectEventTarget::TrRep),
-                (ids.obj_patno_eve, ObjectEventTarget::Patno),
-                (ids.obj_z_eve, ObjectEventTarget::Z),
-                (ids.obj_center_x_eve, ObjectEventTarget::CenterX),
-                (ids.obj_center_y_eve, ObjectEventTarget::CenterY),
-                (ids.obj_center_z_eve, ObjectEventTarget::CenterZ),
-                (ids.obj_center_rep_x_eve, ObjectEventTarget::CenterRepX),
-                (ids.obj_center_rep_y_eve, ObjectEventTarget::CenterRepY),
-                (ids.obj_center_rep_z_eve, ObjectEventTarget::CenterRepZ),
-                (ids.obj_scale_x_eve, ObjectEventTarget::ScaleX),
-                (ids.obj_scale_y_eve, ObjectEventTarget::ScaleY),
-                (ids.obj_scale_z_eve, ObjectEventTarget::ScaleZ),
-                (ids.obj_rotate_x_eve, ObjectEventTarget::RotateX),
-                (ids.obj_rotate_y_eve, ObjectEventTarget::RotateY),
-                (ids.obj_rotate_z_eve, ObjectEventTarget::RotateZ),
-                (ids.obj_clip_left_eve, ObjectEventTarget::ClipLeft),
-                (ids.obj_clip_top_eve, ObjectEventTarget::ClipTop),
-                (ids.obj_clip_right_eve, ObjectEventTarget::ClipRight),
-                (ids.obj_clip_bottom_eve, ObjectEventTarget::ClipBottom),
-                (ids.obj_src_clip_left_eve, ObjectEventTarget::SrcClipLeft),
-                (ids.obj_src_clip_top_eve, ObjectEventTarget::SrcClipTop),
-                (ids.obj_src_clip_right_eve, ObjectEventTarget::SrcClipRight),
-                (
-                    ids.obj_src_clip_bottom_eve,
-                    ObjectEventTarget::SrcClipBottom,
-                ),
-                (ids.obj_mono_eve, ObjectEventTarget::Mono),
-                (ids.obj_reverse_eve, ObjectEventTarget::Reverse),
-                (ids.obj_bright_eve, ObjectEventTarget::Bright),
-                (ids.obj_dark_eve, ObjectEventTarget::Dark),
-                (ids.obj_color_rate_eve, ObjectEventTarget::ColorRate),
-                (ids.obj_color_add_r_eve, ObjectEventTarget::ColorAddR),
-                (ids.obj_color_add_g_eve, ObjectEventTarget::ColorAddG),
-                (ids.obj_color_add_b_eve, ObjectEventTarget::ColorAddB),
-                (ids.obj_color_r_eve, ObjectEventTarget::ColorR),
-                (ids.obj_color_g_eve, ObjectEventTarget::ColorG),
-                (ids.obj_color_b_eve, ObjectEventTarget::ColorB),
-            ]),
-            props: table(&[
-                (ids.obj_patno, ObjectEventTarget::Patno),
-                (ids.obj_x, ObjectEventTarget::X),
-                (ids.obj_y, ObjectEventTarget::Y),
-                (ids.obj_z, ObjectEventTarget::Z),
-                (ids.obj_center_x, ObjectEventTarget::CenterX),
-                (ids.obj_center_y, ObjectEventTarget::CenterY),
-                (ids.obj_center_z, ObjectEventTarget::CenterZ),
-                (ids.obj_center_rep_x, ObjectEventTarget::CenterRepX),
-                (ids.obj_center_rep_y, ObjectEventTarget::CenterRepY),
-                (ids.obj_center_rep_z, ObjectEventTarget::CenterRepZ),
-                (ids.obj_scale_x, ObjectEventTarget::ScaleX),
-                (ids.obj_scale_y, ObjectEventTarget::ScaleY),
-                (ids.obj_scale_z, ObjectEventTarget::ScaleZ),
-                (ids.obj_rotate_x, ObjectEventTarget::RotateX),
-                (ids.obj_rotate_y, ObjectEventTarget::RotateY),
-                (ids.obj_rotate_z, ObjectEventTarget::RotateZ),
-                (ids.obj_clip_left, ObjectEventTarget::ClipLeft),
-                (ids.obj_clip_top, ObjectEventTarget::ClipTop),
-                (ids.obj_clip_right, ObjectEventTarget::ClipRight),
-                (ids.obj_clip_bottom, ObjectEventTarget::ClipBottom),
-                (ids.obj_src_clip_left, ObjectEventTarget::SrcClipLeft),
-                (ids.obj_src_clip_top, ObjectEventTarget::SrcClipTop),
-                (ids.obj_src_clip_right, ObjectEventTarget::SrcClipRight),
-                (ids.obj_src_clip_bottom, ObjectEventTarget::SrcClipBottom),
-                (ids.obj_tr, ObjectEventTarget::Tr),
-                (ids.obj_mono, ObjectEventTarget::Mono),
-                (ids.obj_reverse, ObjectEventTarget::Reverse),
-                (ids.obj_bright, ObjectEventTarget::Bright),
-                (ids.obj_dark, ObjectEventTarget::Dark),
-                (ids.obj_color_r, ObjectEventTarget::ColorR),
-                (ids.obj_color_g, ObjectEventTarget::ColorG),
-                (ids.obj_color_b, ObjectEventTarget::ColorB),
-                (ids.obj_color_rate, ObjectEventTarget::ColorRate),
-                (ids.obj_color_add_r, ObjectEventTarget::ColorAddR),
-                (ids.obj_color_add_g, ObjectEventTarget::ColorAddG),
-                (ids.obj_color_add_b, ObjectEventTarget::ColorAddB),
-            ]),
-        }
-    }
-
-    pub fn fixed_int_prop(&self, op: i32) -> Option<FixedIntProp> {
-        self.fixed_int_props.get(&op).copied()
-    }
-
-    pub fn event_target(&self, op: i32) -> ObjectEventTarget {
-        self.events
-            .get(&op)
-            .copied()
-            .unwrap_or(ObjectEventTarget::Unknown)
-    }
-
-    /// The event backing a property op, else the event op's own target.
-    pub fn prop_target(&self, op: i32) -> ObjectEventTarget {
-        match self.props.get(&op) {
-            Some(&target) => target,
-            None => self.event_target(op),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectEventTarget {
@@ -3615,6 +3257,8 @@ pub struct ObjectButtonState {
     pub enabled: bool,
     pub button_no: i64,
     pub group_no: i64,
+    /// Original S_element, including absolute/relative group path.
+    pub group_element: Vec<i32>,
     /// Additional cut offset applied after OBJECT.PATNO for button rendering.
     ///
     /// Original C_elm_object::frame()/create_trp() submits
@@ -3623,8 +3267,6 @@ pub struct ObjectButtonState {
     pub cut_no: i64,
     /// Optional override derived from SET_BUTTON_GROUP(element).
     pub group_idx_override: Option<usize>,
-    /// The original group reference, including its relative or absolute path.
-    pub group_element: Vec<i32>,
     pub action_no: i64,
     pub se_no: i64,
     pub sys_type: i64,
@@ -3653,9 +3295,9 @@ impl Default for ObjectButtonState {
             enabled: false,
             button_no: 0,
             group_no: -1,
+            group_element: Vec::new(),
             cut_no: 0,
             group_idx_override: None,
-            group_element: Vec::new(),
             action_no: -1,
             se_no: -1,
             sys_type: 0,
@@ -3676,6 +3318,27 @@ impl Default for ObjectButtonState {
 }
 
 impl ObjectButtonState {
+    pub fn saved_group_element(&self) -> Vec<i32> {
+        if !self.group_element.is_empty() {
+            return self.group_element.clone();
+        }
+        use crate::runtime::forms::codes::{ELM_ARRAY, ELM_STAGE_OBJBTNGROUP, ELM_UP};
+        self.group_idx()
+            .map(|i| vec![ELM_UP, ELM_STAGE_OBJBTNGROUP, ELM_ARRAY, i as i32])
+            .unwrap_or_default()
+    }
+
+    pub fn restore_group_element(&mut self, element: Vec<i32>) {
+        use crate::runtime::forms::codes::ELM_ARRAY;
+        self.group_idx_override = element
+            .windows(2)
+            .rev()
+            .find(|p| p[0] == ELM_ARRAY)
+            .and_then(|p| usize::try_from(p[1]).ok());
+        self.group_no = self.group_idx_override.map(|n| n as i64).unwrap_or(-1);
+        self.group_element = element;
+    }
+
     pub fn clear(&mut self) {
         *self = Self::default();
     }
@@ -3870,10 +3533,10 @@ pub struct ObjectMovieState {
     pub audio_id: Option<u64>,
     pub audio_started_once: bool,
     // OBJECT.OMV mirrors the original single D3DUSAGE_DYNAMIC texture. Slot 0
-    // owns that stable ImageHandle for the movie lifetime; slot 1 is retained only
+    // owns that stable ImageId for the movie lifetime; slot 1 is retained only
     // for snapshot/backward state layout compatibility and is no longer used
     // for per-frame ping-pong.
-    pub frame_image_ids: [Option<ImageHandle>; 2],
+    pub frame_image_ids: [Option<ImageId>; 2],
     pub frame_image_cursor: usize,
     pub just_finished: bool,
     pub just_looped: bool,
@@ -3924,7 +3587,8 @@ impl ObjectMovieState {
         self.real_time_flag = real_time_flag;
         self.pause_flag = ready_only;
         self.timer_ms = 0;
-        self.playing = !ready_only;
+        // CHECK_MOVIE reads the decoder's end flag, independent of pause.
+        self.playing = true;
         self.last_tick = Some(Instant::now());
         self.last_frame_idx = None;
         self.audio_id = None;
@@ -3937,9 +3601,10 @@ impl ObjectMovieState {
     }
 
     pub fn tick(&mut self, past_game_time: i32, past_real_time: i32) {
-        self.just_finished = false;
+        // A seek or an audio callback can finish playback outside tick().
+        // Keep that edge until the render sync consumes it for auto-free.
         self.just_looped = false;
-        if !self.playing || self.pause_flag || self.audio_id.is_some() {
+        if !self.playing || self.pause_flag || self.seeked || self.audio_id.is_some() {
             // The audio device is the master clock while a movie soundtrack is
             // active. Advancing a second wall/game clock here causes drift and
             // lets video reach EOS before the sound handle does.
@@ -3972,6 +3637,10 @@ impl ObjectMovieState {
         // C_elm_object::seek_movie stores m_omv_timer verbatim. Loop wrapping
         // happens later from the movie update path, not in SEEK_MOVIE itself.
         self.timer_ms = time_ms;
+        // Native update_time_only changes the end flag synchronously. A
+        // script can query it or start a wait before another frame is drawn.
+        self.playing = self.total_ms.is_none_or(|total| time_ms < total);
+        self.just_finished = !self.playing;
         self.last_tick = Some(Instant::now());
         self.last_frame_idx = None;
         self.audio_started_once = false;
@@ -3989,6 +3658,34 @@ impl ObjectMovieState {
 
     pub fn check_movie(&self) -> bool {
         self.playing
+    }
+}
+
+#[cfg(test)]
+mod object_movie_tests {
+    use super::ObjectMovieState;
+
+    #[test]
+    fn paused_seek_rearms_a_finished_movie_without_advancing_the_clock() {
+        let mut movie = ObjectMovieState::default();
+        movie.start(Some(1000), false, false, true, true);
+        assert!(movie.check_movie());
+        movie.tick(80, 80);
+        assert_eq!(movie.timer_ms, 0);
+        movie.seek(1000);
+        assert!(!movie.check_movie());
+        movie.tick(80, 80);
+        assert!(movie.just_finished);
+        movie.seek(420);
+        assert!(movie.check_movie());
+        assert!(!movie.just_finished);
+        assert!(movie.pause_flag);
+        assert_eq!(movie.get_seek_time(), 420);
+        movie.seeked = false;
+        movie.pause_flag = false;
+        movie.tick(5, 580);
+        assert!(!movie.check_movie());
+        assert!(movie.just_finished);
     }
 }
 
@@ -4045,7 +3742,13 @@ impl ObjectEmoteParam {
 
     pub fn clone_player_for_object(&mut self) {
         if let Some(runtime) = self.runtime.as_ref() {
-            self.runtime = Some(runtime.clone_for_object());
+            self.runtime = match runtime.clone_for_object() {
+                Ok(runtime) => Some(runtime),
+                Err(error) => {
+                    log::error!("E-mote Clone failed: {error:#}");
+                    None
+                }
+            };
         }
     }
 }
@@ -4715,10 +4418,16 @@ pub struct ObjectRectParam {
     pub color_argb: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct NumberSpriteLayout {
+    pub offset_x: i32,
+    pub pattern_offset: i64,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ObjectRuntimeState {
-    /// NUMBER digit offsets relative to the object; None marks unused slots.
-    pub number_sprite_offsets: Vec<Option<i32>>,
+    /// Per-sprite digit layout. None marks an unused slot.
+    pub number_sprite_layout: Vec<Option<NumberSpriteLayout>>,
     pub explicit_int_props: HashSet<i32>,
     pub explicit_str_props: HashSet<i32>,
     pub prop_events: ObjectPropEvents,
@@ -4868,7 +4577,81 @@ impl ObjectState {
         op: i32,
         value: i64,
     ) {
-        let target = ids.object_op_tables().prop_target(op);
+        let target = if ids.obj_patno != 0 && op == ids.obj_patno {
+            ObjectEventTarget::Patno
+        } else if ids.obj_x != 0 && op == ids.obj_x {
+            ObjectEventTarget::X
+        } else if ids.obj_y != 0 && op == ids.obj_y {
+            ObjectEventTarget::Y
+        } else if ids.obj_z != 0 && op == ids.obj_z {
+            ObjectEventTarget::Z
+        } else if ids.obj_center_x != 0 && op == ids.obj_center_x {
+            ObjectEventTarget::CenterX
+        } else if ids.obj_center_y != 0 && op == ids.obj_center_y {
+            ObjectEventTarget::CenterY
+        } else if ids.obj_center_z != 0 && op == ids.obj_center_z {
+            ObjectEventTarget::CenterZ
+        } else if ids.obj_center_rep_x != 0 && op == ids.obj_center_rep_x {
+            ObjectEventTarget::CenterRepX
+        } else if ids.obj_center_rep_y != 0 && op == ids.obj_center_rep_y {
+            ObjectEventTarget::CenterRepY
+        } else if ids.obj_center_rep_z != 0 && op == ids.obj_center_rep_z {
+            ObjectEventTarget::CenterRepZ
+        } else if ids.obj_scale_x != 0 && op == ids.obj_scale_x {
+            ObjectEventTarget::ScaleX
+        } else if ids.obj_scale_y != 0 && op == ids.obj_scale_y {
+            ObjectEventTarget::ScaleY
+        } else if ids.obj_scale_z != 0 && op == ids.obj_scale_z {
+            ObjectEventTarget::ScaleZ
+        } else if ids.obj_rotate_x != 0 && op == ids.obj_rotate_x {
+            ObjectEventTarget::RotateX
+        } else if ids.obj_rotate_y != 0 && op == ids.obj_rotate_y {
+            ObjectEventTarget::RotateY
+        } else if ids.obj_rotate_z != 0 && op == ids.obj_rotate_z {
+            ObjectEventTarget::RotateZ
+        } else if ids.obj_clip_left != 0 && op == ids.obj_clip_left {
+            ObjectEventTarget::ClipLeft
+        } else if ids.obj_clip_top != 0 && op == ids.obj_clip_top {
+            ObjectEventTarget::ClipTop
+        } else if ids.obj_clip_right != 0 && op == ids.obj_clip_right {
+            ObjectEventTarget::ClipRight
+        } else if ids.obj_clip_bottom != 0 && op == ids.obj_clip_bottom {
+            ObjectEventTarget::ClipBottom
+        } else if ids.obj_src_clip_left != 0 && op == ids.obj_src_clip_left {
+            ObjectEventTarget::SrcClipLeft
+        } else if ids.obj_src_clip_top != 0 && op == ids.obj_src_clip_top {
+            ObjectEventTarget::SrcClipTop
+        } else if ids.obj_src_clip_right != 0 && op == ids.obj_src_clip_right {
+            ObjectEventTarget::SrcClipRight
+        } else if ids.obj_src_clip_bottom != 0 && op == ids.obj_src_clip_bottom {
+            ObjectEventTarget::SrcClipBottom
+        } else if ids.obj_tr != 0 && op == ids.obj_tr {
+            ObjectEventTarget::Tr
+        } else if ids.obj_mono != 0 && op == ids.obj_mono {
+            ObjectEventTarget::Mono
+        } else if ids.obj_reverse != 0 && op == ids.obj_reverse {
+            ObjectEventTarget::Reverse
+        } else if ids.obj_bright != 0 && op == ids.obj_bright {
+            ObjectEventTarget::Bright
+        } else if ids.obj_dark != 0 && op == ids.obj_dark {
+            ObjectEventTarget::Dark
+        } else if ids.obj_color_r != 0 && op == ids.obj_color_r {
+            ObjectEventTarget::ColorR
+        } else if ids.obj_color_g != 0 && op == ids.obj_color_g {
+            ObjectEventTarget::ColorG
+        } else if ids.obj_color_b != 0 && op == ids.obj_color_b {
+            ObjectEventTarget::ColorB
+        } else if ids.obj_color_rate != 0 && op == ids.obj_color_rate {
+            ObjectEventTarget::ColorRate
+        } else if ids.obj_color_add_r != 0 && op == ids.obj_color_add_r {
+            ObjectEventTarget::ColorAddR
+        } else if ids.obj_color_add_g != 0 && op == ids.obj_color_add_g {
+            ObjectEventTarget::ColorAddG
+        } else if ids.obj_color_add_b != 0 && op == ids.obj_color_add_b {
+            ObjectEventTarget::ColorAddB
+        } else {
+            self.event_target(ids, op)
+        };
 
         let Some(ev) = self.runtime.prop_events.get_mut(target) else {
             return;
@@ -4899,8 +4682,8 @@ impl ObjectState {
         self.movie.reset();
         self.emote = ObjectEmoteParam::default();
 
-        self.gan_file = None;
-        self.gan.reset();
+        // GAN, children, drawing parameters and events belong to init_param,
+        // not init_type/FREE (C_elm_object::free_type(false)).
         self.mesh_animation_state = crate::mesh3d::MeshAnimationState::default();
     }
 
@@ -5605,14 +5388,81 @@ impl ObjectState {
         ids: &crate::runtime::constants::RuntimeConstants,
         op: i32,
     ) -> Option<i64> {
-        match ids.object_op_tables().fixed_int_prop(op)? {
-            FixedIntProp::Base(field) => Some(self.base.int_field(field)),
-            FixedIntProp::EventTotal(target) => self
-                .runtime
-                .prop_events
-                .get(target)
-                .map(|ev| ev.get_total_value() as i64),
+        macro_rules! get_base_if {
+            ($id:expr, $field:ident) => {
+                if $id != 0 && op == $id {
+                    return Some(self.base.$field);
+                }
+            };
         }
+        macro_rules! get_event_total_if {
+            ($id:expr, $target:expr) => {
+                if $id != 0 && op == $id {
+                    return self
+                        .runtime
+                        .prop_events
+                        .get($target)
+                        .map(|ev| ev.get_total_value() as i64);
+                }
+            };
+        }
+        if op == ids.obj_disp {
+            return Some(self.base.disp);
+        }
+        get_base_if!(ids.obj_wipe_copy, wipe_copy);
+        get_base_if!(ids.obj_wipe_erase, wipe_erase);
+        get_base_if!(ids.obj_click_disable, click_disable);
+        get_event_total_if!(ids.obj_patno, ObjectEventTarget::Patno);
+        get_base_if!(ids.obj_world, world);
+        get_base_if!(ids.obj_order, order);
+        get_base_if!(ids.obj_layer, layer);
+        get_event_total_if!(ids.obj_x, ObjectEventTarget::X);
+        get_event_total_if!(ids.obj_y, ObjectEventTarget::Y);
+        get_event_total_if!(ids.obj_z, ObjectEventTarget::Z);
+        get_event_total_if!(ids.obj_center_x, ObjectEventTarget::CenterX);
+        get_event_total_if!(ids.obj_center_y, ObjectEventTarget::CenterY);
+        get_event_total_if!(ids.obj_center_z, ObjectEventTarget::CenterZ);
+        get_event_total_if!(ids.obj_center_rep_x, ObjectEventTarget::CenterRepX);
+        get_event_total_if!(ids.obj_center_rep_y, ObjectEventTarget::CenterRepY);
+        get_event_total_if!(ids.obj_center_rep_z, ObjectEventTarget::CenterRepZ);
+        get_event_total_if!(ids.obj_scale_x, ObjectEventTarget::ScaleX);
+        get_event_total_if!(ids.obj_scale_y, ObjectEventTarget::ScaleY);
+        get_event_total_if!(ids.obj_scale_z, ObjectEventTarget::ScaleZ);
+        get_event_total_if!(ids.obj_rotate_x, ObjectEventTarget::RotateX);
+        get_event_total_if!(ids.obj_rotate_y, ObjectEventTarget::RotateY);
+        get_event_total_if!(ids.obj_rotate_z, ObjectEventTarget::RotateZ);
+        get_base_if!(ids.obj_clip_use, clip_use);
+        get_event_total_if!(ids.obj_clip_left, ObjectEventTarget::ClipLeft);
+        get_event_total_if!(ids.obj_clip_top, ObjectEventTarget::ClipTop);
+        get_event_total_if!(ids.obj_clip_right, ObjectEventTarget::ClipRight);
+        get_event_total_if!(ids.obj_clip_bottom, ObjectEventTarget::ClipBottom);
+        get_base_if!(ids.obj_src_clip_use, src_clip_use);
+        get_event_total_if!(ids.obj_src_clip_left, ObjectEventTarget::SrcClipLeft);
+        get_event_total_if!(ids.obj_src_clip_top, ObjectEventTarget::SrcClipTop);
+        get_event_total_if!(ids.obj_src_clip_right, ObjectEventTarget::SrcClipRight);
+        get_event_total_if!(ids.obj_src_clip_bottom, ObjectEventTarget::SrcClipBottom);
+        get_base_if!(ids.obj_alpha, alpha);
+        get_event_total_if!(ids.obj_tr, ObjectEventTarget::Tr);
+        get_event_total_if!(ids.obj_mono, ObjectEventTarget::Mono);
+        get_event_total_if!(ids.obj_reverse, ObjectEventTarget::Reverse);
+        get_event_total_if!(ids.obj_bright, ObjectEventTarget::Bright);
+        get_event_total_if!(ids.obj_dark, ObjectEventTarget::Dark);
+        get_event_total_if!(ids.obj_color_r, ObjectEventTarget::ColorR);
+        get_event_total_if!(ids.obj_color_g, ObjectEventTarget::ColorG);
+        get_event_total_if!(ids.obj_color_b, ObjectEventTarget::ColorB);
+        get_event_total_if!(ids.obj_color_rate, ObjectEventTarget::ColorRate);
+        get_event_total_if!(ids.obj_color_add_r, ObjectEventTarget::ColorAddR);
+        get_event_total_if!(ids.obj_color_add_g, ObjectEventTarget::ColorAddG);
+        get_event_total_if!(ids.obj_color_add_b, ObjectEventTarget::ColorAddB);
+        get_base_if!(ids.obj_mask_no, mask_no);
+        get_base_if!(ids.obj_tonecurve_no, tonecurve_no);
+        get_base_if!(ids.obj_light_no, light_no);
+        get_base_if!(ids.obj_fog_use, fog_use);
+        get_base_if!(ids.obj_culling, culling);
+        get_base_if!(ids.obj_alpha_test, alpha_test);
+        get_base_if!(ids.obj_alpha_blend, alpha_blend);
+        get_base_if!(ids.obj_blend, blend);
+        None
     }
 
     pub fn set_mesh_animation_state(&mut self, next: crate::mesh3d::MeshAnimationState) {
@@ -5868,7 +5718,89 @@ impl ObjectState {
         ids: &super::constants::RuntimeConstants,
         op: i32,
     ) -> ObjectEventTarget {
-        ids.object_op_tables().event_target(op)
+        if ids.obj_x_eve != 0 && op == ids.obj_x_eve {
+            ObjectEventTarget::X
+        } else if ids.obj_y_eve != 0 && op == ids.obj_y_eve {
+            ObjectEventTarget::Y
+        } else if ids.obj_x_rep_eve != 0 && op == ids.obj_x_rep_eve {
+            ObjectEventTarget::XRep
+        } else if ids.obj_y_rep_eve != 0 && op == ids.obj_y_rep_eve {
+            ObjectEventTarget::YRep
+        } else if ids.obj_z_rep_eve != 0 && op == ids.obj_z_rep_eve {
+            ObjectEventTarget::ZRep
+        } else if ids.obj_tr_eve != 0 && op == ids.obj_tr_eve {
+            ObjectEventTarget::Tr
+        } else if ids.obj_tr_rep_eve != 0 && op == ids.obj_tr_rep_eve {
+            ObjectEventTarget::TrRep
+        } else if ids.obj_patno_eve != 0 && op == ids.obj_patno_eve {
+            ObjectEventTarget::Patno
+        } else if ids.obj_z_eve != 0 && op == ids.obj_z_eve {
+            ObjectEventTarget::Z
+        } else if ids.obj_center_x_eve != 0 && op == ids.obj_center_x_eve {
+            ObjectEventTarget::CenterX
+        } else if ids.obj_center_y_eve != 0 && op == ids.obj_center_y_eve {
+            ObjectEventTarget::CenterY
+        } else if ids.obj_center_z_eve != 0 && op == ids.obj_center_z_eve {
+            ObjectEventTarget::CenterZ
+        } else if ids.obj_center_rep_x_eve != 0 && op == ids.obj_center_rep_x_eve {
+            ObjectEventTarget::CenterRepX
+        } else if ids.obj_center_rep_y_eve != 0 && op == ids.obj_center_rep_y_eve {
+            ObjectEventTarget::CenterRepY
+        } else if ids.obj_center_rep_z_eve != 0 && op == ids.obj_center_rep_z_eve {
+            ObjectEventTarget::CenterRepZ
+        } else if ids.obj_scale_x_eve != 0 && op == ids.obj_scale_x_eve {
+            ObjectEventTarget::ScaleX
+        } else if ids.obj_scale_y_eve != 0 && op == ids.obj_scale_y_eve {
+            ObjectEventTarget::ScaleY
+        } else if ids.obj_scale_z_eve != 0 && op == ids.obj_scale_z_eve {
+            ObjectEventTarget::ScaleZ
+        } else if ids.obj_rotate_x_eve != 0 && op == ids.obj_rotate_x_eve {
+            ObjectEventTarget::RotateX
+        } else if ids.obj_rotate_y_eve != 0 && op == ids.obj_rotate_y_eve {
+            ObjectEventTarget::RotateY
+        } else if ids.obj_rotate_z_eve != 0 && op == ids.obj_rotate_z_eve {
+            ObjectEventTarget::RotateZ
+        } else if ids.obj_clip_left_eve != 0 && op == ids.obj_clip_left_eve {
+            ObjectEventTarget::ClipLeft
+        } else if ids.obj_clip_top_eve != 0 && op == ids.obj_clip_top_eve {
+            ObjectEventTarget::ClipTop
+        } else if ids.obj_clip_right_eve != 0 && op == ids.obj_clip_right_eve {
+            ObjectEventTarget::ClipRight
+        } else if ids.obj_clip_bottom_eve != 0 && op == ids.obj_clip_bottom_eve {
+            ObjectEventTarget::ClipBottom
+        } else if ids.obj_src_clip_left_eve != 0 && op == ids.obj_src_clip_left_eve {
+            ObjectEventTarget::SrcClipLeft
+        } else if ids.obj_src_clip_top_eve != 0 && op == ids.obj_src_clip_top_eve {
+            ObjectEventTarget::SrcClipTop
+        } else if ids.obj_src_clip_right_eve != 0 && op == ids.obj_src_clip_right_eve {
+            ObjectEventTarget::SrcClipRight
+        } else if ids.obj_src_clip_bottom_eve != 0 && op == ids.obj_src_clip_bottom_eve {
+            ObjectEventTarget::SrcClipBottom
+        } else if ids.obj_mono_eve != 0 && op == ids.obj_mono_eve {
+            ObjectEventTarget::Mono
+        } else if ids.obj_reverse_eve != 0 && op == ids.obj_reverse_eve {
+            ObjectEventTarget::Reverse
+        } else if ids.obj_bright_eve != 0 && op == ids.obj_bright_eve {
+            ObjectEventTarget::Bright
+        } else if ids.obj_dark_eve != 0 && op == ids.obj_dark_eve {
+            ObjectEventTarget::Dark
+        } else if ids.obj_color_rate_eve != 0 && op == ids.obj_color_rate_eve {
+            ObjectEventTarget::ColorRate
+        } else if ids.obj_color_add_r_eve != 0 && op == ids.obj_color_add_r_eve {
+            ObjectEventTarget::ColorAddR
+        } else if ids.obj_color_add_g_eve != 0 && op == ids.obj_color_add_g_eve {
+            ObjectEventTarget::ColorAddG
+        } else if ids.obj_color_add_b_eve != 0 && op == ids.obj_color_add_b_eve {
+            ObjectEventTarget::ColorAddB
+        } else if ids.obj_color_r_eve != 0 && op == ids.obj_color_r_eve {
+            ObjectEventTarget::ColorR
+        } else if ids.obj_color_g_eve != 0 && op == ids.obj_color_g_eve {
+            ObjectEventTarget::ColorG
+        } else if ids.obj_color_b_eve != 0 && op == ids.obj_color_b_eve {
+            ObjectEventTarget::ColorB
+        } else {
+            ObjectEventTarget::Unknown
+        }
     }
 }
 
@@ -5954,8 +5886,8 @@ impl Default for GroupState {
             order: 0,
             layer: 0,
             cancel_priority: 0,
-            props: HashMap::default(),
-            aux_str_props: HashMap::default(),
+            props: HashMap::new(),
+            aux_str_props: HashMap::new(),
         };
         state.reinit();
         state
@@ -6266,6 +6198,7 @@ pub struct MwndSelectionChoice {
     /// Original C_elm_mwnd_select_item placement and measured extent.
     pub pos: (i64, i64),
     pub size: (i64, i64),
+    pub hit_size: (i64, i64),
     /// Original per-character records retained for save/load round trips.
     pub glyphs: Vec<MwndGlyphState>,
 }
@@ -6278,6 +6211,7 @@ impl Default for MwndSelectionChoice {
             color: -1,
             pos: (0, 0),
             size: (0, 0),
+            hit_size: (0, 0),
             glyphs: Vec::new(),
         }
     }
@@ -6291,10 +6225,7 @@ pub struct MwndSelectionState {
     pub cursor: usize,
     pub cancel_enable: bool,
     pub close_mwnd: bool,
-    /// Pointer capture is transient and is not part of the native save stream.
-    pub pressed_index: Option<usize>,
-    /// Original list index, TNM_GROUP_NOT_DECIDED or TNM_GROUP_CANCELED.
-    pub result: i64,
+    pub pressed: Option<usize>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -6320,6 +6251,9 @@ pub struct BtnSelItemState {
 #[derive(Debug, Default, Clone)]
 pub struct MwndState {
     pub initialized_from_gameexe: bool,
+    /// The original stream omits template-owned font defaults and WAKU
+    /// buttons. Hydrate those without replacing the loaded parameters/work.
+    pub loaded_from_save: bool,
     pub open: bool,
     pub name_text: String,
     /// Original name-window per-character records retained by the save stream.
@@ -6453,6 +6387,10 @@ pub struct MwndState {
     pub koe_no_auto_mode_flag: bool,
     pub open_anime_start_time: i64,
     pub close_anime_start_time: i64,
+    /// Saved in-flight animation work, distinct from the configured OPEN/CLOSE
+    /// animation above. C++ uses -1 for an inactive work animation.
+    pub saved_open_anime: Option<(i64, i64, i64)>,
+    pub saved_close_anime: Option<(i64, i64, i64)>,
 
     pub text_dirty: bool,
     pub clear_ready: bool,
@@ -7163,7 +7101,7 @@ pub struct MsgBackEntry {
     pub debug_msg: String,
     pub scn_no: i64,
     pub line_no: i64,
-    /// Original save ID stored in the backlog record (`S_tid`).
+    /// Original S_tid, seven WORDs. It is not a numeric disk-save slot.
     pub save_id: [u16; 7],
     pub save_id_check_flag: bool,
 }
@@ -7467,7 +7405,7 @@ impl StageFormState {
                 let old_open = m.open;
                 m.open = false;
                 m.window_appear = false;
-                if env_is_set!("SG_DEBUG") {
+                if crate::perf_flags::is_set("SG_DEBUG") {
                     eprintln!(
                         "[SG_DEBUG][MWND_STATE_TRACE] scene=<runtime> scene_no=- line=- reason=STAGE_CLOSE_ALL_MWND stage={} mwnd={} old_open={} new_open={} buttons={} faces={} objects={} waku={} filter={} pos={:?} size={:?} open_anim=({}, {}) close_anim=({}, {}) selection={} msg_len={} name_len={}",
                         stage_idx,
@@ -7926,6 +7864,30 @@ mod wipe_stage_tick_tests {
     const TEST_STAGE_FORM_ID: u32 = 49;
     const NEXT_STAGE: i64 = 2;
 
+    #[test]
+    fn free_type_keeps_children_drawing_parameters_and_gan() {
+        let mut obj = super::ObjectState::default();
+        obj.used = true;
+        obj.base.x = 123;
+        obj.base.tr = 77;
+        obj.button.group_no = 3;
+        obj.gan_file = Some("test.gan".into());
+        obj.runtime
+            .child_objects
+            .push(super::ObjectState::default());
+        obj.object_type = 1;
+        obj.file_name = Some("old.g00".into());
+        obj.init_type_like();
+        assert_eq!(obj.object_type, 0);
+        assert!(obj.file_name.is_none());
+        assert!(obj.used);
+        assert_eq!((obj.base.x, obj.base.tr, obj.button.group_no), (123, 77, 3));
+        assert_eq!(obj.gan_file.as_deref(), Some("test.gan"));
+        assert_eq!(obj.runtime.child_objects.len(), 1);
+        obj.init_param_like();
+        assert!(obj.gan_file.is_none());
+    }
+
     fn next_world_event_time(globals: &GlobalState) -> i32 {
         globals.stage_forms[&TEST_STAGE_FORM_ID].world_lists[&NEXT_STAGE][0]
             .camera_eye_x
@@ -7939,9 +7901,7 @@ mod wipe_stage_tick_tests {
         let mut world = WorldState::new(0);
         world.camera_eye_x.set_event(100, 1_000, 0, 0, 0);
         stage.world_lists.insert(NEXT_STAGE, vec![world]);
-        globals
-            .stage_forms
-            .insert(TEST_STAGE_FORM_ID, Box::new(stage));
+        globals.stage_forms.insert(TEST_STAGE_FORM_ID, stage);
 
         globals.tick_frame(10, 10, &[], None);
         assert_eq!(next_world_event_time(&globals), 0);
@@ -7978,9 +7938,7 @@ mod wipe_stage_tick_tests {
         let mut world = WorldState::new(0);
         world.camera_eye_x.set_event(100, 1_000, 0, 0, 0);
         stage.world_lists.insert(NEXT_STAGE, vec![world]);
-        globals
-            .stage_forms
-            .insert(TEST_STAGE_FORM_ID, Box::new(stage));
+        globals.stage_forms.insert(TEST_STAGE_FORM_ID, stage);
         globals.start_wipe(WipeState::new(
             TEST_STAGE_FORM_ID,
             None,
@@ -8013,9 +7971,7 @@ mod wipe_stage_tick_tests {
         let mut world = WorldState::new(0);
         world.camera_eye_x.set_event(100, 1_000, 0, 0, 0);
         stage.world_lists.insert(NEXT_STAGE, vec![world]);
-        globals
-            .stage_forms
-            .insert(TEST_STAGE_FORM_ID, Box::new(stage));
+        globals.stage_forms.insert(TEST_STAGE_FORM_ID, stage);
         globals.start_wipe(WipeState::new(
             TEST_STAGE_FORM_ID,
             None,
@@ -8053,9 +8009,7 @@ mod wipe_stage_tick_tests {
         normal_stage
             .world_lists
             .insert(FRONT_STAGE, vec![normal_world]);
-        globals
-            .stage_forms
-            .insert(TEST_STAGE_FORM_ID, Box::new(normal_stage));
+        globals.stage_forms.insert(TEST_STAGE_FORM_ID, normal_stage);
 
         let mut excall_stage = StageFormState::default();
         let mut excall_world = WorldState::new(0);
@@ -8065,7 +8019,7 @@ mod wipe_stage_tick_tests {
             .insert(FRONT_STAGE, vec![excall_world]);
         globals
             .stage_forms
-            .insert(EXCALL_STAGE_FORM_ID, Box::new(excall_stage));
+            .insert(EXCALL_STAGE_FORM_ID, excall_stage);
 
         globals.script.time_stop_flag = true;
         globals.tick_frame(

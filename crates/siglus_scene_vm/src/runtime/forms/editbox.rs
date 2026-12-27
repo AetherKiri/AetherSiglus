@@ -74,7 +74,7 @@ fn apply_exact_op(
 
     let eb = &mut list.boxes[idx];
     match op {
-        constants::elm_value::EDITBOX_CREATE => {
+        x if x == constants::elm_value::EDITBOX_CREATE => {
             let x = params.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let y = params.get(1).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let w = params.get(2).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -85,11 +85,11 @@ fn apply_exact_op(
             eb.frame(0);
             (None, Some(Some((form_id, idx))))
         }
-        constants::elm_value::EDITBOX_DESTROY => {
+        x if x == constants::elm_value::EDITBOX_DESTROY => {
             eb.destroy_like();
             (None, Some(None))
         }
-        constants::elm_value::EDITBOX_SET_TEXT => {
+        x if x == constants::elm_value::EDITBOX_SET_TEXT => {
             eb.set_text_like(
                 params
                     .iter()
@@ -99,22 +99,24 @@ fn apply_exact_op(
             );
             (None, None)
         }
-        constants::elm_value::EDITBOX_GET_TEXT => (Some(Value::Str(eb.text.clone())), None),
-        constants::elm_value::EDITBOX_SET_FOCUS => {
+        x if x == constants::elm_value::EDITBOX_GET_TEXT => {
+            (Some(Value::Str(eb.text.clone())), None)
+        }
+        x if x == constants::elm_value::EDITBOX_SET_FOCUS => {
             if eb.created {
                 (None, Some(Some((form_id, idx))))
             } else {
                 (None, None)
             }
         }
-        constants::elm_value::EDITBOX_CLEAR_INPUT => {
+        x if x == constants::elm_value::EDITBOX_CLEAR_INPUT => {
             eb.clear_input();
             (None, None)
         }
-        constants::elm_value::EDITBOX_CHECK_DECIDED => {
+        x if x == constants::elm_value::EDITBOX_CHECK_DECIDED => {
             (Some(Value::Int(if eb.is_decided() { 1 } else { 0 })), None)
         }
-        constants::elm_value::EDITBOX_CHECK_CANCELED => {
+        x if x == constants::elm_value::EDITBOX_CHECK_CANCELED => {
             (Some(Value::Int(if eb.is_canceled() { 1 } else { 0 })), None)
         }
         _ => {

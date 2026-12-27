@@ -4,13 +4,12 @@
 
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use egui_wgpu::{Renderer as EguiRenderer, ScreenDescriptor};
-use winit::dpi::{LogicalPosition, LogicalSize};
-use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -22,7 +21,7 @@ fn configure_egui_default_font(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "siglus_default".to_string(),
-        egui::FontData::from_static(crate::text_render::DEFAULT_FONT_BYTES).into(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/default.ttf")).into(),
     );
     fonts
         .families
@@ -56,8 +55,7 @@ enum DialogNotice {
 
 pub struct DesktopTwitterWindow {
     request: TwitterDialogRequest,
-    // The GPU surface owns another Arc; dropping both destroys the native window.
-    window: Arc<dyn Window>,
+    window: &'static Window,
     window_id: WindowId,
     renderer: Renderer,
     egui_renderer: EguiRenderer,
@@ -77,32 +75,20 @@ pub struct DesktopTwitterWindow {
 }
 
 impl DesktopTwitterWindow {
-    pub fn new(
-        elwt: &dyn ActiveEventLoop,
-        request: TwitterDialogRequest,
-        instance: wgpu::Instance,
-    ) -> Result<Self> {
+    pub fn new(elwt: &ActiveEventLoop, request: TwitterDialogRequest) -> Result<Self> {
         let window = elwt
             .create_window(
                 WindowAttributes::default()
                     .with_title("Twitter")
-                    .with_surface_size(LogicalSize::new(620.0, 520.0))
-                    .with_min_surface_size(LogicalSize::new(520.0, 440.0)),
+                    .with_inner_size(LogicalSize::new(620.0, 520.0))
+                    .with_min_inner_size(LogicalSize::new(520.0, 440.0)),
             )
             .context("create desktop Twitter window")?;
-        let window: Arc<dyn Window> = Arc::from(window);
-        crate::ime::enable_ime(
-            window.as_ref(),
-            LogicalPosition::new(0, 0).into(),
-            LogicalSize::new(0, 0).into(),
-        );
-        let renderer = pollster::block_on(Renderer::new_with_instance(instance, window.clone()))
-            .context("Twitter renderer init")?;
-        let egui_renderer = EguiRenderer::new(
-            &renderer.device,
-            renderer.config.format,
-            egui_wgpu::RendererOptions::default(),
-        );
+        let window: &'static Window = Box::leak(Box::new(window));
+        window.set_ime_allowed(true);
+        let renderer =
+            pollster::block_on(Renderer::new(window)).context("Twitter renderer init")?;
+        let egui_renderer = EguiRenderer::new(&renderer.device, renderer.config.format, None, 1);
         let egui_ctx = egui::Context::default();
         configure_egui_default_font(&egui_ctx);
         let preview_image = egui::ColorImage::from_rgba_unmultiplied(
@@ -143,6 +129,10 @@ impl DesktopTwitterWindow {
 
     pub fn window_id(&self) -> WindowId {
         self.window_id
+    }
+
+    pub fn hide(&self) {
+        self.window.set_visible(false);
     }
 
     pub fn request_redraw(&self) {
@@ -195,43 +185,25 @@ impl DesktopTwitterWindow {
     pub fn handle_window_event(&mut self, event: WindowEvent) -> Option<DesktopTwitterAction> {
         match event {
             WindowEvent::CloseRequested => return Some(DesktopTwitterAction::Close),
-            WindowEvent::SurfaceResized(size) => {
+            WindowEvent::Resized(size) => {
                 self.renderer.resize(size.width.max(1), size.height.max(1));
                 self.window.request_redraw();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = map_modifiers(modifiers.state());
             }
-            WindowEvent::PointerMoved {
-                position,
-                primary: true,
-                ..
-            }
-            | WindowEvent::PointerEntered {
-                position,
-                primary: true,
-                ..
-            } => {
+            WindowEvent::CursorMoved { position, .. } => {
                 let logical = position.to_logical::<f64>(self.window.scale_factor());
                 self.pointer_pos = egui::pos2(logical.x as f32, logical.y as f32);
                 self.input_events
                     .push(egui::Event::PointerMoved(self.pointer_pos));
                 self.window.request_redraw();
             }
-            WindowEvent::PointerLeft { primary: true, .. } => {
+            WindowEvent::CursorLeft { .. } => {
                 self.input_events.push(egui::Event::PointerGone);
                 self.window.request_redraw();
             }
-            WindowEvent::PointerButton {
-                state,
-                button,
-                position,
-                primary: true,
-                ..
-            } => {
-                let button = button.mouse_button()?;
-                let logical = position.to_logical::<f64>(self.window.scale_factor());
-                self.pointer_pos = egui::pos2(logical.x as f32, logical.y as f32);
+            WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(button) = map_pointer_button(button) {
                     self.input_events.push(egui::Event::PointerButton {
                         pos: self.pointer_pos,
@@ -246,10 +218,8 @@ impl DesktopTwitterWindow {
                 let delta = match delta {
                     MouseScrollDelta::LineDelta(x, y) => egui::vec2(x * 24.0, y * 24.0),
                     MouseScrollDelta::PixelDelta(pos) => egui::vec2(pos.x as f32, pos.y as f32),
-                    _ => return None,
                 };
                 self.input_events.push(egui::Event::MouseWheel {
-                    phase: egui::TouchPhase::Move,
                     unit: egui::MouseWheelUnit::Point,
                     delta,
                     modifiers: self.modifiers,
@@ -259,70 +229,59 @@ impl DesktopTwitterWindow {
             WindowEvent::Ime(ime) => {
                 let event = match ime {
                     Ime::Enabled => egui::ImeEvent::Enabled,
-                    Ime::Preedit(text, _) => egui::ImeEvent::Preedit {
-                        text,
-                        active_range_chars: None,
-                    },
+                    Ime::Preedit(text, _) => egui::ImeEvent::Preedit(text),
                     Ime::Commit(text) => egui::ImeEvent::Commit(text),
                     Ime::Disabled => egui::ImeEvent::Disabled,
-                    _ => return None,
                 };
                 self.input_events.push(egui::Event::Ime(event));
                 self.window.request_redraw();
             }
-            #[cfg(target_os = "windows")]
-            WindowEvent::KeyboardInput {
-                event:
-                    KeyEvent {
-                        logical_key: winit::keyboard::Key::Named(winit::keyboard::NamedKey::Process),
-                        ..
-                    },
-                ..
-            } => return None,
             WindowEvent::KeyboardInput { event, .. } => {
-                if self.modifiers.command {
-                    match (event.state, event.physical_key) {
-                        (ElementState::Pressed, PhysicalKey::Code(KeyCode::KeyC)) => {
+                #[cfg(target_os = "windows")]
+                if matches!(
+                    event.logical_key,
+                    winit::keyboard::Key::Named(winit::keyboard::NamedKey::Process)
+                ) {
+                    return None;
+                }
+
+                if event.state == ElementState::Pressed && self.modifiers.command {
+                    match event.physical_key {
+                        PhysicalKey::Code(KeyCode::KeyC) => {
                             self.input_events.push(egui::Event::Copy);
                         }
-                        (ElementState::Pressed, PhysicalKey::Code(KeyCode::KeyX)) => {
+                        PhysicalKey::Code(KeyCode::KeyX) => {
                             self.input_events.push(egui::Event::Cut);
                         }
-                        (ElementState::Pressed, PhysicalKey::Code(KeyCode::KeyV)) => {
-                            match read_system_clipboard() {
-                                Ok(text) if !text.is_empty() => {
-                                    self.input_events.push(egui::Event::Paste(text));
-                                }
-                                Ok(_) => {}
-                                Err(err) => {
-                                    log::debug!("desktop Twitter clipboard read failed: {err:#}");
-                                }
+                        PhysicalKey::Code(KeyCode::KeyV) => match read_system_clipboard() {
+                            Ok(text) if !text.is_empty() => {
+                                self.input_events.push(egui::Event::Paste(text));
                             }
-                        }
+                            Ok(_) => {}
+                            Err(err) => {
+                                log::debug!("desktop Twitter clipboard read failed: {err:#}");
+                            }
+                        },
                         _ => {}
                     }
                 }
-                if let PhysicalKey::Code(code) = event.physical_key
-                    && let Some(key) = map_key(code)
-                {
-                    self.input_events.push(egui::Event::Key {
-                        key,
-                        physical_key: Some(key),
-                        pressed: event.state == ElementState::Pressed,
-                        repeat: event.repeat,
-                        modifiers: self.modifiers,
-                    });
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if let Some(key) = map_key(code) {
+                        self.input_events.push(egui::Event::Key {
+                            key,
+                            physical_key: Some(key),
+                            pressed: event.state == ElementState::Pressed,
+                            repeat: event.repeat,
+                            modifiers: self.modifiers,
+                        });
+                    }
                 }
-                if let KeyEvent {
-                    state: ElementState::Pressed,
-                    text: Some(text),
-                    ..
-                } = event
-                    && !self.modifiers.command
-                {
-                    let text = text.to_string();
-                    if !text.is_empty() && !text.chars().all(char::is_control) {
-                        self.input_events.push(egui::Event::Text(text));
+                if event.state == ElementState::Pressed && !self.modifiers.command {
+                    if let Some(text) = event.text {
+                        let text = text.to_string();
+                        if !text.is_empty() && !text.chars().all(char::is_control) {
+                            self.input_events.push(egui::Event::Text(text));
+                        }
                     }
                 }
                 self.window.request_redraw();
@@ -337,7 +296,7 @@ impl DesktopTwitterWindow {
     }
 
     fn render(&mut self) -> Result<Option<DesktopTwitterAction>> {
-        let size = self.window.surface_size();
+        let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return Ok(None);
         }
@@ -345,8 +304,7 @@ impl DesktopTwitterWindow {
         self.egui_ctx.set_pixels_per_point(scale);
         let logical_w = size.width as f32 / scale.max(1.0);
         let logical_h = size.height as f32 / scale.max(1.0);
-        let mut events = std::mem::take(&mut self.input_events);
-        events.insert(0, egui::Event::ModifiersChanged(self.modifiers));
+        let events = std::mem::take(&mut self.input_events);
         let modifiers = self.modifiers;
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -354,7 +312,7 @@ impl DesktopTwitterWindow {
                 egui::vec2(logical_w, logical_h),
             )),
             time: Some(self.start_time.elapsed().as_secs_f64()),
-
+            modifiers,
             events,
             ..Default::default()
         };
@@ -366,12 +324,12 @@ impl DesktopTwitterWindow {
         let authorized = self.authorized;
         let account_label = self.account_label.clone();
         let egui_ctx = self.egui_ctx.clone();
-        let mut output = egui_ctx.run_ui(raw_input, |ctx| {
+        let output = egui_ctx.run(raw_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.heading("Twitter");
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(&account_label);
+                    ui.label(account_label);
                     if ui.button("認証").clicked() {
                         action = Some(DesktopTwitterAction::Authorize);
                     }
@@ -500,11 +458,9 @@ impl DesktopTwitterWindow {
             }
         });
 
-        for command in &output.platform_output.commands {
-            if let egui::OutputCommand::CopyText(text) = command {
-                if let Err(err) = write_system_clipboard(text) {
-                    log::debug!("desktop Twitter clipboard write failed: {err:#}");
-                }
+        if !output.platform_output.copied_text.is_empty() {
+            if let Err(err) = write_system_clipboard(&output.platform_output.copied_text) {
+                log::debug!("desktop Twitter clipboard write failed: {err:#}");
             }
         }
 
@@ -514,20 +470,17 @@ impl DesktopTwitterWindow {
         };
         let paint_jobs = self.egui_ctx.tessellate(output.shapes, scale);
         for (id, delta) in &output.textures_delta.set {
-            for delta in delta {
-                self.egui_renderer.update_texture(
-                    &self.renderer.device,
-                    &self.renderer.queue,
-                    *id,
-                    delta,
-                );
-            }
+            self.egui_renderer.update_texture(
+                &self.renderer.device,
+                &self.renderer.queue,
+                *id,
+                delta,
+            );
         }
         let result = self.present(&paint_jobs, &screen_desc);
-        for &id in &output.textures_delta.free {
+        for id in output.textures_delta.free {
             self.egui_renderer.free_texture(&id);
         }
-        output.textures_delta.clear();
         result.map(|()| action)
     }
 
@@ -536,20 +489,18 @@ impl DesktopTwitterWindow {
         paint_jobs: &[egui::ClippedPrimitive],
         screen_desc: &ScreenDescriptor,
     ) -> Result<()> {
-        let frame = match self.renderer.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+        let Some(surface) = self.renderer.surface.as_ref() else {
+            return Ok(());
+        };
+        let frame = match surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 self.renderer
                     .resize(self.renderer.config.width, self.renderer.config.height);
                 return Ok(());
             }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                anyhow::bail!("Twitter surface validation failed")
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
-            }
+            Err(wgpu::SurfaceError::OutOfMemory) => anyhow::bail!("Twitter surface out of memory"),
+            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
         };
         let view = frame
             .texture
@@ -569,10 +520,8 @@ impl DesktopTwitterWindow {
         );
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                multiview_mask: None,
                 label: Some("siglus_twitter_egui_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    depth_slice: None,
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -590,10 +539,10 @@ impl DesktopTwitterWindow {
                 occlusion_query_set: None,
             });
             self.egui_renderer
-                .render(&mut pass.forget_lifetime(), paint_jobs, screen_desc);
+                .render(&mut pass, paint_jobs, screen_desc);
         }
         self.renderer.queue.submit(Some(encoder.finish()));
-        self.renderer.queue.present(frame);
+        frame.present();
         Ok(())
     }
 }
@@ -675,12 +624,12 @@ fn write_command_stdin(program: &str, args: &[&str], text: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn write_system_clipboard(text: &str) -> Result<()> {
+fn write_system_clipboard(text: &str) -> Result<()> {
     write_command_stdin("pbcopy", &[], text)
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn write_system_clipboard(text: &str) -> Result<()> {
+fn write_system_clipboard(text: &str) -> Result<()> {
     let status = Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -698,7 +647,7 @@ pub(crate) fn write_system_clipboard(text: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn write_system_clipboard(text: &str) -> Result<()> {
+fn write_system_clipboard(text: &str) -> Result<()> {
     let candidates: &[(&str, &[&str])] = &[
         ("wl-copy", &[]),
         ("xclip", &["-selection", "clipboard", "-i"]),
@@ -731,9 +680,9 @@ fn map_modifiers(state: ModifiersState) -> egui::Modifiers {
         alt: state.alt_key(),
         ctrl: state.control_key(),
         shift: state.shift_key(),
-        mac_cmd: cfg!(target_os = "macos") && state.meta_key(),
+        mac_cmd: cfg!(target_os = "macos") && state.super_key(),
         command: if cfg!(target_os = "macos") {
-            state.meta_key()
+            state.super_key()
         } else {
             state.control_key()
         },

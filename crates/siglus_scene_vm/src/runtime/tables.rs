@@ -450,7 +450,7 @@ impl Default for AssetTables {
         Self {
             gameexe: None,
             object_display: Vec::new(),
-            quick_slot_count: 0,
+            quick_slot_count: 3,
             input_scenes: Vec::new(),
             gameexe_report: None,
             button_se_templates: vec![ButtonSeTemplate::default(); INIDEF_BTN_SE_CNT],
@@ -648,6 +648,10 @@ fn parse_i64_tuple(raw: Option<&str>) -> Vec<i64> {
 }
 
 fn load_mwnd_render_template(cfg: &GameexeConfig) -> MwndRenderTemplate {
+    // Earlier engines draw an outline with the same effect sprite as a shadow.
+    // Their Gameexe files only specify the SHADOW layer and color.
+    let shared_text_effect =
+        cfg.get("MWND.FUCHI_LAYER_REP").is_none() && cfg.get("MWND.FUCHI_COLOR").is_none();
     let mut t = MwndRenderTemplate {
         vertical_writing: cfg
             .get_unquoted("TATEYOKO_MODE")
@@ -698,6 +702,9 @@ fn load_mwnd_render_template(cfg: &GameexeConfig) -> MwndRenderTemplate {
         .and_then(parse_i64_like_local)
     {
         t.shadow_layer_rep = v;
+        if shared_text_effect {
+            t.fuchi_layer_rep = v;
+        }
     }
     if let Some(v) = cfg
         .get_unquoted("MWND.FUCHI_LAYER_REP")
@@ -716,6 +723,9 @@ fn load_mwnd_render_template(cfg: &GameexeConfig) -> MwndRenderTemplate {
         .and_then(parse_i64_like_local)
     {
         t.shadow_color = v;
+        if shared_text_effect {
+            t.fuchi_color = v;
+        }
     }
     if let Some(v) = cfg
         .get_unquoted("MWND.FUCHI_COLOR")
@@ -1941,6 +1951,18 @@ fn resolve_table_path(
 #[cfg(test)]
 mod raw_gameexe_tests {
     use super::*;
+
+    #[test]
+    fn message_outline_uses_the_legacy_shadow_settings_or_explicit_fuchi_settings() {
+        let source = "#MWND.WAKU_LAYER_REP = 10\n#MWND.SHADOW_LAYER_REP = 30\n\
+                      #MWND.MOJI_LAYER_REP = 40\n#MWND.SHADOW_COLOR = 8\n";
+        let legacy = load_mwnd_render_template(&GameexeConfig::from_text(source));
+        assert_eq!((legacy.fuchi_layer_rep, legacy.fuchi_color), (30, 8));
+
+        let source = format!("{source}#MWND.FUCHI_LAYER_REP = 4\n#MWND.FUCHI_COLOR = 2\n");
+        let explicit = load_mwnd_render_template(&GameexeConfig::from_text(&source));
+        assert_eq!((explicit.fuchi_layer_rep, explicit.fuchi_color), (4, 2));
+    }
 
     #[test]
     fn raw_index_matches_original_last_definition_wins_and_keeps_quoting() {

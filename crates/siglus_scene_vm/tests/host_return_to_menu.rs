@@ -1,5 +1,5 @@
 //! Return to the menu after the script has ended, using generated public scenes only.
-#![cfg(any(target_os = "windows", target_os = "linux"))]
+#![cfg(not(target_arch = "wasm32"))]
 
 #[path = "support/scene_fixture.rs"]
 mod scene_fixture;
@@ -8,22 +8,20 @@ use scene_fixture::{Code, gameexe, scene_chunk, scene_pack};
 use siglus_scene_vm::{
     host::{SiglusHost, SiglusHostConfig},
     render::Renderer,
-    runtime::globals::{SyscomPendingProc, SyscomPendingProcKind},
+    runtime::{
+        forms::codes::{ELM_GLOBAL_OWARI, ELM_GLOBAL_SYSCOM, syscom_op},
+        globals::{SyscomPendingProc, SyscomPendingProcKind},
+    },
 };
 use std::{
     fs,
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
-};
-use winit::{
-    application::ApplicationHandler,
-    dpi::PhysicalSize,
-    event::WindowEvent,
-    event_loop::{ActiveEventLoop, EventLoop},
-    window::{Window, WindowAttributes, WindowId},
+    thread,
+    time::{Duration, Instant},
 };
 
 struct Project {
@@ -31,7 +29,7 @@ struct Project {
 }
 
 impl Project {
-    fn new() -> Self {
+    fn new(start: Vec<u8>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let base = std::env::temp_dir().join(format!(
             "siglus-public-host-return-{}-{}",
@@ -40,7 +38,6 @@ impl Project {
         ));
         let project = Self { base };
         fs::create_dir_all(project.game()).unwrap();
-        let start = Code::default().line(1).eof();
         let menu = Code::default().line(7).eof();
         fs::write(
             project.game().join("Scene.pck"),
@@ -67,29 +64,39 @@ impl Drop for Project {
 
 /// Steps until the menu scene has run to its end and the proc stack is empty.
 fn step_until_menu_ended(host: &mut SiglusHost) {
-    assert!(
-        (0..240).any(|_| {
-            assert!(!host.step(0).unwrap(), "idle menu is not an exit request");
-            host.vm_mut().current_scene_name() == Some("menu") && host.vm_mut().is_halted()
-        }),
-        "menu scene must end"
-    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        assert!(!host.step(0).unwrap(), "menu must not exit the session");
+        if host.vm_mut().current_scene_name() == Some("menu") && host.vm_mut().is_halted() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "menu scene must end");
+        thread::sleep(Duration::from_millis(5));
+    }
     let vm = host.vm_mut();
     assert_eq!(vm.current_scene_name(), Some("menu"));
     assert_eq!(vm.current_line_no(), 7);
     assert!(vm.is_halted());
 }
 
-fn run(window: Arc<dyn Window>) {
-    let project = Project::new();
-    let renderer = pollster::block_on(Renderer::new(window)).unwrap();
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn return_to_menu_queued_after_the_script_ended_restarts_the_menu() {
+    let start = Code::default()
+        .line(1)
+        .command(&[ELM_GLOBAL_SYSCOM, syscom_op::RETURN_TO_MENU], &[0, 0, 1])
+        .line(2)
+        .command(&[ELM_GLOBAL_OWARI], &[])
+        .eof();
+    let project = Project::new(start);
+    let renderer = pollster::block_on(Renderer::new_offscreen(1280, 720, 1.0)).unwrap();
     let mut config = SiglusHostConfig::new(project.game());
     config.width = Some(1280);
     config.height = Some(720);
-    let mut host = SiglusHost::new_with_renderer_sync(config, renderer).unwrap();
+    let mut host = pollster::block_on(SiglusHost::new_with_renderer(config, renderer)).unwrap();
 
-    // The start scene ends and returns to the menu; the menu scene then ends
-    // too, leaving the host idle with an empty proc stack.
+    // The return command finishes the wipe without input, preempts OWARI,
+    // and runs the menu scene to completion.
     step_until_menu_ended(&mut host);
     for _ in 0..8 {
         assert!(
@@ -107,6 +114,7 @@ fn run(window: Arc<dyn Window>) {
         leave_msgbk: false,
         save_id: 0,
         save_tid: None,
+        script_result: false,
     });
     // The host must restart the menu scene and then run it to its end again.
     let mut restarted = false;
@@ -122,40 +130,4 @@ fn run(window: Arc<dyn Window>) {
     assert!(finished, "restarted menu scene must end");
     assert_eq!(host.vm_mut().current_scene_name(), Some("menu"));
     assert_eq!(host.vm_mut().current_line_no(), 7);
-}
-
-#[test]
-#[ignore = "requires a desktop session and GPU"]
-fn return_to_menu_queued_after_the_script_ended_restarts_the_menu() {
-    #[cfg(target_os = "linux")]
-    use winit::platform::wayland::EventLoopBuilderExtWayland;
-    #[cfg(target_os = "windows")]
-    use winit::platform::windows::EventLoopBuilderExtWindows;
-
-    struct Probe(Arc<AtomicBool>);
-    impl ApplicationHandler for Probe {
-        fn can_create_surfaces(&mut self, elwt: &dyn ActiveEventLoop) {
-            let window = elwt
-                .create_window(
-                    WindowAttributes::default()
-                        .with_visible(false)
-                        .with_surface_size(PhysicalSize::new(1280, 720)),
-                )
-                .unwrap();
-            run(Arc::from(window));
-            self.0.store(true, Ordering::Relaxed);
-            elwt.exit();
-        }
-
-        fn window_event(&mut self, _: &dyn ActiveEventLoop, _: WindowId, _: WindowEvent) {}
-    }
-
-    let ran = Arc::new(AtomicBool::new(false));
-    EventLoop::builder()
-        .with_any_thread(true)
-        .build()
-        .unwrap()
-        .run_app(Probe(ran.clone()))
-        .unwrap();
-    assert!(ran.load(Ordering::Relaxed));
 }

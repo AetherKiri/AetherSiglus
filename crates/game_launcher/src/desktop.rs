@@ -31,9 +31,10 @@ pub fn run(root: &Path, nls: Option<Nls>) -> i32 {
         }
     };
     if engine == EngineKind::Siglus {
-        // Like the framebuffer engines below, the window is sized in
-        // physical pixels: no HiDPI scaling for any engine in the app.
-        return siglus_scene_vm::pump_host::run_game(&root.to_string_lossy(), true);
+        let Ok(path) = std::ffi::CString::new(root.to_string_lossy().as_bytes()) else {
+            return 1;
+        };
+        return unsafe { siglus_scene_vm::pump_host::siglus_run_entry(path.as_ptr()) };
     }
     match run_framebuffer(root, engine, nls) {
         Ok(()) => 0,

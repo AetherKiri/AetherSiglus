@@ -8,10 +8,10 @@ name = "siglus_omv_decoder"
 path = "src/lib.rs"
 
 [dependencies]
-anyhow = { version = "1", default-features = false }
-theora-rs = { path = "../theora-rs" }
+anyhow = "1"
 ogg = "0.9.2"
-lewton = "0.10.2"
+lewton = { version = "0.10", default-features = true }
+theora-rs = { path = "../theora-rs" }
 
 [lints]
 workspace = true

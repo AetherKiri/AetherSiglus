@@ -66,7 +66,7 @@ The older format modules are still available and are used by `uk2_verify`:
 ## Binaries
 
 ```text
-uk2_player <game-directory>                 desktop player (wgpu + winit + kira)
+uk2_player <game-directory>                 desktop player (build with --features desktop-player)
 uk2_run <game-directory> [--script FILE] [--out DIR] [--ticks N] [--trace|--trace-mes] [--start NAME]
 uk2_music <score.MMM> <out.wav> [seconds]   render a PMD score to WAV
 uk2_disasm <file.MES>

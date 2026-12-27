@@ -10,14 +10,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::pump_events::{EventLoopExtPumpEvents, PumpStatus};
-use winit::event_loop::run_on_demand::EventLoopExtRunOnDemand;
+use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::event::{
+    ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::monitor::Fullscreen;
-use winit::window::{Window, WindowAttributes, WindowId};
+use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
+use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::desktop_viewport::DesktopViewport;
 use crate::host::{
@@ -30,7 +30,7 @@ use crate::runtime::game_display_info::resolve_game_name_from_project_dir;
 use crate::runtime::input::{VmKey, VmMouseButton};
 
 pub struct SiglusPumpHandle {
-    event_loop: EventLoop,
+    event_loop: EventLoop<()>,
     app: PumpApp,
 }
 
@@ -58,18 +58,15 @@ impl WindowTitle {
 
 struct PumpApp {
     title: WindowTitle,
+    window_mode: WindowModeState,
     config: SiglusHostConfig,
-    window: Option<&'static dyn Window>,
+    window: Option<&'static Window>,
     window_id: Option<WindowId>,
     host: Option<SiglusHost>,
     init_error: Option<String>,
     exit_requested: bool,
     native_messagebox_callback: Option<SiglusNativeMessageBoxCallback>,
     native_messagebox_user_data: *mut c_void,
-    /// Size the window and map input in physical pixels, ignoring the
-    /// display's HiDPI scale (the launcher app does this for every engine).
-    physical_pixels: bool,
-    window_mode: WindowModeState,
     gamepad: crate::desktop_controller::PollingPads,
 }
 
@@ -151,7 +148,6 @@ impl WindowModeState {
 impl PumpApp {
     fn new(config: SiglusHostConfig) -> Self {
         Self {
-            physical_pixels: false,
             config,
             title: WindowTitle::default(),
             window: None,
@@ -166,15 +162,7 @@ impl PumpApp {
         }
     }
 
-    /// The window's scale factor, or 1 in physical-pixel mode.
-    fn scale_factor(&self) -> f64 {
-        if self.physical_pixels {
-            return 1.0;
-        }
-        self.window.map_or(1.0, |w| w.scale_factor())
-    }
-
-    fn ensure_created(&mut self, elwt: &dyn ActiveEventLoop) {
+    fn ensure_created(&mut self, elwt: &ActiveEventLoop) {
         if self.window.is_some() || self.init_error.is_some() {
             return;
         }
@@ -182,13 +170,11 @@ impl PumpApp {
         let height = self.config.height.unwrap_or(720).max(1);
         let title = resolve_game_name_from_project_dir(&self.config.project_dir);
         self.title.game.clone_from(&title);
-        let attributes = WindowAttributes::default().with_title(title);
-        let attributes = if self.physical_pixels {
-            attributes.with_surface_size(winit::dpi::PhysicalSize::new(width, height))
-        } else {
-            attributes.with_surface_size(LogicalSize::new(width as f64, height as f64))
-        };
-        let window = match elwt.create_window(attributes) {
+        let window = match elwt.create_window(
+            WindowAttributes::default()
+                .with_title(title)
+                .with_inner_size(LogicalSize::new(width as f64, height as f64)),
+        ) {
             Ok(w) => w,
             Err(e) => {
                 self.init_error = Some(format!("create window: {e:?}"));
@@ -196,7 +182,7 @@ impl PumpApp {
                 return;
             }
         };
-        let window: &'static dyn Window = Box::leak(window);
+        let window: &'static Window = Box::leak(Box::new(window));
         let renderer = match pollster::block_on(Renderer::new(window)) {
             Ok(r) => r,
             Err(e) => {
@@ -224,28 +210,18 @@ impl PumpApp {
             self.native_messagebox_callback,
             self.native_messagebox_user_data,
         );
-        // Preserve Gameexe's canvas size; resizing the window must only change
-        // presentation, never the fixed coordinates used by game scripts.
-        let size = window.surface_size();
-        let scale = if self.physical_pixels {
-            1.0
-        } else {
-            window.scale_factor() as f32
-        };
-        resize_game_viewport(&mut host, size.width, size.height, scale);
         self.window_id = Some(window.id());
         self.window = Some(window);
         self.host = Some(host);
         window.request_redraw();
     }
 
-    fn handle_window_event(&mut self, event: WindowEvent, elwt: &dyn ActiveEventLoop) {
-        let scale = self.scale_factor();
-        let surface = self.window.map(|w| w.surface_size());
+    fn handle_window_event(&mut self, event: WindowEvent, elwt: &ActiveEventLoop) {
         let Some(host) = self.host.as_mut() else {
             return;
         };
         let (gw, gh) = host.logical_size();
+        let surface=self.window.as_ref().map(|w|w.inner_size());
         let viewport = surface.map(|s| DesktopViewport::fit(s.width, s.height, gw, gh));
         match event {
             WindowEvent::Focused(false) => host.vm_mut().ctx.release_controller(),
@@ -253,9 +229,13 @@ impl PumpApp {
                 self.exit_requested = true;
                 elwt.exit();
             }
-            WindowEvent::SurfaceResized(size) => {
-                let sf = scale as f32;
-                resize_game_viewport(host, size.width, size.height, sf);
+            WindowEvent::Resized(size) => {
+                let sf = self
+                    .window
+                    .as_ref()
+                    .map(|w| w.scale_factor() as f32)
+                    .unwrap_or(1.0);
+                host.resize(size.width.max(1), size.height.max(1), sf);
             }
             WindowEvent::KeyboardInput {
                 event:
@@ -270,10 +250,10 @@ impl PumpApp {
                 if let Some(k) = map_keycode(code) {
                     host.key_down(k);
                 }
-                if host.vm_mut().ctx.editbox_accepts_direct_text()
-                    && let Some(text) = text.as_deref()
-                {
-                    host.text_input(text);
+                if host.vm_mut().ctx.editbox_accepts_direct_text() {
+                    if let Some(text) = text.as_deref() {
+                        host.text_input(text);
+                    }
                 }
             }
             WindowEvent::KeyboardInput {
@@ -293,49 +273,34 @@ impl PumpApp {
             WindowEvent::Ime(Ime::Commit(text)) => host.text_input(&text),
             WindowEvent::Ime(Ime::Disabled) => host.ime_disabled(),
             WindowEvent::Ime(Ime::Enabled) => {}
-            WindowEvent::PointerMoved {
-                position,
-                primary: true,
-                ..
-            }
-            | WindowEvent::PointerEntered {
-                position,
-                primary: true,
-                ..
-            } => {
-                let Some(viewport) = viewport else {
-                    return;
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = if let Some(w) = self.window.as_ref() {
+                    let p = position.to_logical::<f64>(w.scale_factor());
+                    (p.x, p.y)
+                } else {
+                    (position.x, position.y)
                 };
-                let (x, y) = viewport.game_position(position.x, position.y);
                 host.mouse_move(x, y);
             }
-            WindowEvent::PointerButton {
-                state,
-                button,
-                position,
-                primary: true,
-                ..
-            } => {
-                let Some(button) = button.mouse_button() else {
-                    return;
-                };
-                let Some(viewport) = viewport else {
-                    return;
-                };
-                let (x, y) = viewport.game_position(position.x, position.y);
-                host.mouse_move(x, y);
+            WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(b) = map_mouse_button(button) {
-                    match (state, b) {
-                        (ElementState::Pressed, VmMouseButton::Left) => {
-                            let (x, y) = current_mouse_pos(host);
-                            host.touch(0, x, y);
+                    match state {
+                        ElementState::Pressed => {
+                            if matches!(b, VmMouseButton::Left) {
+                                let (x, y) = current_mouse_pos(host);
+                                host.touch(0, x, y);
+                            } else {
+                                host.mouse_down(b);
+                            }
                         }
-                        (ElementState::Released, VmMouseButton::Left) => {
-                            let (x, y) = current_mouse_pos(host);
-                            host.touch(2, x, y);
+                        ElementState::Released => {
+                            if matches!(b, VmMouseButton::Left) {
+                                let (x, y) = current_mouse_pos(host);
+                                host.touch(2, x, y);
+                            } else {
+                                host.mouse_up(b);
+                            }
                         }
-                        (ElementState::Pressed, b) => host.mouse_down(b),
-                        (ElementState::Released, b) => host.mouse_up(b),
                     }
                 }
             }
@@ -343,7 +308,6 @@ impl PumpApp {
                 let dy = match delta {
                     MouseScrollDelta::LineDelta(_, y) => (y * 120.0) as i32,
                     MouseScrollDelta::PixelDelta(p) => p.y.round() as i32,
-                    _ => 0,
                 };
                 host.mouse_wheel(dy);
             }
@@ -351,7 +315,7 @@ impl PumpApp {
                 if let Some(window) = self.window.as_ref() {
                     self.window_mode
                         .observe(&mut host.vm_mut().ctx, window.fullscreen().is_some());
-                    apply_ime_window_state(*window, host);
+                    apply_ime_window_state(window, host);
                     self.gamepad.poll(host, window.has_focus());
                 }
                 let status = parse_bool_exit(host.step(16), "siglus_pump_step/redraw");
@@ -370,7 +334,7 @@ impl PumpApp {
                         let (x, y) = viewport.surface_position(x.into(), y.into());
                         let point =
                             winit::dpi::PhysicalPosition::new(x.round() as i32, y.round() as i32);
-                        if let Err(err) = window.set_cursor_position(point.into()) {
+                        if let Err(err) = window.set_cursor_position(point) {
                             log::debug!("Host cursor positioning unavailable: {err}");
                         }
                     }
@@ -387,9 +351,9 @@ impl PumpApp {
                             (gw.saturating_mul(percent) / 100).max(1),
                             (gh.saturating_mul(percent) / 100).max(1),
                         );
-                        if let Some(size) = window.request_surface_size(size.into()) {
+                        if let Some(size) = window.request_inner_size(size) {
                             // Wayland may apply the resize without another event.
-                            resize_game_viewport(host, size.width, size.height, scale as f32);
+                            resize_game_viewport(host, size.width, size.height, window.scale_factor() as f32);
                         }
                     }
                 }
@@ -400,22 +364,17 @@ impl PumpApp {
 }
 
 impl ApplicationHandler for PumpApp {
-    fn can_create_surfaces(&mut self, elwt: &dyn ActiveEventLoop) {
+    fn resumed(&mut self, elwt: &ActiveEventLoop) {
         self.ensure_created(elwt);
     }
 
-    fn window_event(
-        &mut self,
-        elwt: &dyn ActiveEventLoop,
-        window_id: WindowId,
-        event: WindowEvent,
-    ) {
+    fn window_event(&mut self, elwt: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
         if self.window_id == Some(window_id) {
             self.handle_window_event(event, elwt);
         }
     }
 
-    fn about_to_wait(&mut self, elwt: &dyn ActiveEventLoop) {
+    fn about_to_wait(&mut self, elwt: &ActiveEventLoop) {
         if self.exit_requested {
             elwt.exit();
             return;
@@ -423,8 +382,6 @@ impl ApplicationHandler for PumpApp {
         if let Some(w) = self.window.as_ref() {
             w.request_redraw();
         }
-        // elwt.set_control_flow(ControlFlow::WaitUntil(std::time::Instant::now() + Duration::from_millis(16)));
-        elwt.set_control_flow(ControlFlow::Poll);
     }
 }
 
@@ -434,21 +391,15 @@ fn resize_game_viewport(host: &mut SiglusHost, width: u32, height: u32, scale: f
     host.resize_with_logical_viewport(width.max(1), height.max(1), scale, gw, gh, x, y, w, h);
 }
 
-fn apply_ime_window_state(window: &dyn Window, host: &mut SiglusHost) {
+fn apply_ime_window_state(window: &Window, host: &mut SiglusHost) {
     if let Some((x, y, width, height)) = host.vm_mut().ctx.focused_editbox_ime_area() {
-        let surface = window.surface_size();
-        let (gw, gh) = host.logical_size();
-        let viewport = DesktopViewport::fit(surface.width, surface.height, gw, gh);
-        let (px, py) = viewport.surface_position(x.max(0) as f64, y.max(0) as f64);
-        let (pw, ph) = viewport.surface_extent(width.max(1) as f64, height.max(1) as f64);
-        let position =
-            winit::dpi::PhysicalPosition::new(px.round() as i32, py.round() as i32).into();
-        let size =
-            winit::dpi::PhysicalSize::new(pw.round().max(1.0) as u32, ph.round().max(1.0) as u32)
-                .into();
-        crate::ime::enable_ime(window, position, size);
+        window.set_ime_allowed(true);
+        window.set_ime_cursor_area(
+            LogicalPosition::new(x.max(0) as f64, y.max(0) as f64),
+            LogicalSize::new(width.max(1) as f64, height.max(1) as f64),
+        );
     } else {
-        crate::ime::disable_ime(window);
+        window.set_ime_allowed(false);
     }
 }
 
@@ -477,7 +428,7 @@ fn map_keycode(k: KeyCode) -> Option<VmKey> {
         Tab => Some(VmKey::Tab),
         ShiftLeft | ShiftRight => Some(VmKey::Shift),
         ControlLeft | ControlRight => Some(VmKey::Control),
-        MetaLeft | MetaRight => Some(VmKey::Meta),
+        SuperLeft | SuperRight => Some(VmKey::Meta),
         AltLeft | AltRight => Some(VmKey::Alt),
         Home => Some(VmKey::Home),
         End => Some(VmKey::End),
@@ -537,131 +488,93 @@ fn map_keycode(k: KeyCode) -> Option<VmKey> {
     }
 }
 
-/// Create a host to drive with `siglus_pump_step`, or return null on failure.
-///
-/// # Safety
-///
-/// If non-null, `game_root_utf8` must point to a NUL-terminated string in a
-/// single readable allocation of at most `isize::MAX` bytes, including the
-/// terminator. The bytes must remain valid and unchanged for this call.
-/// Call on the platform event-loop thread (the main thread on platforms that
-/// require it). Use and destroy the returned handle only on that thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_pump_create(
     game_root_utf8: *const c_char,
 ) -> *mut SiglusPumpHandle {
-    let game_root = match unsafe { cstr_required(game_root_utf8, "game_root_utf8") } {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!("siglus_pump_create: {e:?}");
-            return std::ptr::null_mut();
+    unsafe {
+        let game_root = match cstr_required(game_root_utf8, "game_root_utf8") {
+            Ok(s) => s,
+            Err(e) => {
+                log::error!("siglus_pump_create: {e:?}");
+                return std::ptr::null_mut();
+            }
+        };
+        let config = SiglusHostConfig::new(PathBuf::from(game_root));
+        let event_loop = match EventLoop::new() {
+            Ok(el) => el,
+            Err(e) => {
+                log::error!("siglus_pump_create: EventLoop::new: {e:?}");
+                return std::ptr::null_mut();
+            }
+        };
+        let mut handle = Box::new(SiglusPumpHandle {
+            event_loop,
+            app: PumpApp::new(config),
+        });
+        {
+            let event_loop = &mut handle.event_loop;
+            let app = &mut handle.app;
+            let _ = event_loop.pump_app_events(Some(Duration::ZERO), app);
         }
-    };
-    let config = SiglusHostConfig::new(PathBuf::from(game_root));
-    let mut event_loop = match EventLoop::new() {
-        Ok(el) => el,
-        Err(e) => {
-            log::error!("siglus_pump_create: EventLoop::new: {e:?}");
-            return std::ptr::null_mut();
-        }
-    };
-    let mut handle = Box::new(SiglusPumpHandle {
-        event_loop,
-        app: PumpApp::new(config),
-    });
-    {
-        let event_loop = &mut handle.event_loop;
-        let app = &mut handle.app;
-        let _ = event_loop.pump_app_events(Some(Duration::from_millis(0)), app);
+        Box::into_raw(handle)
     }
-    Box::into_raw(handle)
 }
 
-/// Set the callback used to display native message boxes.
-///
-/// # Safety
-///
-/// If non-null, `handle` must be a live pointer returned by `siglus_pump_create`.
-/// Call on the thread that created it, with exclusive access to the handle
-/// for the entire call, including during callbacks.
-/// The callback and any data it accesses through `user_data` must remain valid
-/// until the callback is replaced or the handle is destroyed. The callback
-/// must not unwind or reenter functions that access this handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_pump_set_native_messagebox_callback(
     handle: *mut SiglusPumpHandle,
     callback: Option<SiglusNativeMessageBoxCallback>,
     user_data: *mut c_void,
 ) {
-    if handle.is_null() {
-        return;
-    }
-    let h = unsafe { &mut *handle };
-    h.app.native_messagebox_callback = callback;
-    h.app.native_messagebox_user_data = user_data;
-    if let Some(host) = h.app.host.as_mut() {
-        host.set_native_messagebox_callback(callback, user_data);
+    unsafe {
+        if handle.is_null() {
+            return;
+        }
+        let h = &mut *handle;
+        h.app.native_messagebox_callback = callback;
+        h.app.native_messagebox_user_data = user_data;
+        if let Some(host) = h.app.host.as_mut() {
+            host.set_native_messagebox_callback(callback, user_data);
+        }
     }
 }
 
-/// Submit the result of a native message box.
-///
-/// # Safety
-///
-/// If non-null, `handle` must be a live pointer returned by `siglus_pump_create`.
-/// Call on the thread that created it, with exclusive access to the handle
-/// for the entire call, including during callbacks.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_pump_submit_messagebox_result(
     handle: *mut SiglusPumpHandle,
     request_id: u64,
     value: i64,
 ) {
-    if handle.is_null() {
-        return;
-    }
-    let h = unsafe { &mut *handle };
-    if let Some(host) = h.app.host.as_mut() {
-        host.submit_native_messagebox_result(request_id, value);
+    unsafe {
+        if handle.is_null() {
+            return;
+        }
+        let h = &mut *handle;
+        if let Some(host) = h.app.host.as_mut() {
+            host.submit_native_messagebox_result(request_id, value);
+        }
     }
 }
 
-/// Send committed text to the host.
-///
-/// # Safety
-///
-/// If non-null, `handle` must be a live pointer returned by `siglus_pump_create`.
-/// Call on the thread that created it, with exclusive access to the handle
-/// for the entire call, including during callbacks.
-/// If non-null, `text_utf8` must point to a NUL-terminated string in a single
-/// readable allocation of at most `isize::MAX` bytes, including the terminator.
-/// The bytes must remain valid and unchanged for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_pump_text_input(
     handle: *mut SiglusPumpHandle,
     text_utf8: *const c_char,
 ) {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return;
-    };
-    let Some(host) = handle.app.host.as_mut() else {
-        return;
-    };
-    if let Some(text) = unsafe { cstr_opt(text_utf8) } {
-        host.text_input(&text);
+    unsafe {
+        let Some(handle) = handle.as_mut() else {
+            return;
+        };
+        let Some(host) = handle.app.host.as_mut() else {
+            return;
+        };
+        if let Some(text) = cstr_opt(text_utf8) {
+            host.text_input(&text);
+        }
     }
 }
 
-/// Update IME composition, or disable IME if the text pointer is null.
-///
-/// # Safety
-///
-/// If non-null, `handle` must be a live pointer returned by `siglus_pump_create`.
-/// Call on the thread that created it, with exclusive access to the handle
-/// for the entire call, including during callbacks.
-/// If non-null, `text_utf8` must point to a NUL-terminated string in a single
-/// readable allocation of at most `isize::MAX` bytes, including the terminator.
-/// The bytes must remain valid and unchanged for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_pump_ime_preedit(
     handle: *mut SiglusPumpHandle,
@@ -669,155 +582,121 @@ pub unsafe extern "C" fn siglus_pump_ime_preedit(
     cursor_start: i32,
     cursor_end: i32,
 ) {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return;
-    };
-    let Some(host) = handle.app.host.as_mut() else {
-        return;
-    };
-    if text_utf8.is_null() {
-        host.ime_disabled();
-        return;
+    unsafe {
+        let Some(handle) = handle.as_mut() else {
+            return;
+        };
+        let Some(host) = handle.app.host.as_mut() else {
+            return;
+        };
+        if text_utf8.is_null() {
+            host.ime_disabled();
+            return;
+        }
+        let text = CStr::from_ptr(text_utf8).to_string_lossy().into_owned();
+        let cursor = if cursor_start >= 0 && cursor_end >= 0 {
+            Some((cursor_start as usize, cursor_end as usize))
+        } else {
+            None
+        };
+        host.ime_preedit(&text, cursor);
     }
-    let text = unsafe { CStr::from_ptr(text_utf8) }
-        .to_string_lossy()
-        .into_owned();
-    let cursor = if cursor_start >= 0 && cursor_end >= 0 {
-        Some((cursor_start as usize, cursor_end as usize))
-    } else {
-        None
-    };
-    host.ime_preedit(&text, cursor);
 }
 
-/// Send a key press to the host.
-///
-/// # Safety
-///
-/// If non-null, `handle` must be a live pointer returned by `siglus_pump_create`.
-/// Call on the thread that created it, with exclusive access to the handle
-/// for the entire call, including during callbacks.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_pump_key_down(handle: *mut SiglusPumpHandle, key_code: i32) {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return;
-    };
-    let Some(host) = handle.app.host.as_mut() else {
-        return;
-    };
-    host.key_down_code(key_code);
+    unsafe {
+        let Some(handle) = handle.as_mut() else {
+            return;
+        };
+        let Some(host) = handle.app.host.as_mut() else {
+            return;
+        };
+        host.key_down_code(key_code);
+    }
 }
 
-/// Send a key release to the host.
-///
-/// # Safety
-///
-/// If non-null, `handle` must be a live pointer returned by `siglus_pump_create`.
-/// Call on the thread that created it, with exclusive access to the handle
-/// for the entire call, including during callbacks.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_pump_key_up(handle: *mut SiglusPumpHandle, key_code: i32) {
-    let Some(handle) = (unsafe { handle.as_mut() }) else {
-        return;
-    };
-    let Some(host) = handle.app.host.as_mut() else {
-        return;
-    };
-    host.key_up_code(key_code);
+    unsafe {
+        let Some(handle) = handle.as_mut() else {
+            return;
+        };
+        let Some(host) = handle.app.host.as_mut() else {
+            return;
+        };
+        host.key_up_code(key_code);
+    }
 }
 
-/// Pump pending events and return the host status.
-///
-/// # Safety
-///
-/// If non-null, `handle` must be a live pointer returned by `siglus_pump_create`.
-/// Call on the thread that created it, with exclusive access to the handle
-/// for the entire call, including during callbacks.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_pump_step(handle: *mut SiglusPumpHandle, timeout_ms: u32) -> i32 {
-    if handle.is_null() {
-        return 2;
-    }
-    let h = unsafe { &mut *handle };
-    if let Some(w) = h.app.window.as_ref() {
-        w.request_redraw();
-    }
-    let status = {
-        let event_loop = &mut h.event_loop;
-        let app = &mut h.app;
-        event_loop.pump_app_events(Some(Duration::from_millis(timeout_ms.max(1) as u64)), app)
-    };
-    match status {
-        PumpStatus::Continue => 0,
-        _ => 1,
+    unsafe {
+        if handle.is_null() {
+            return 2;
+        }
+        let h = &mut *handle;
+        if let Some(w) = h.app.window.as_ref() {
+            w.request_redraw();
+        }
+        let status = {
+            let event_loop = &mut h.event_loop;
+            let app = &mut h.app;
+            event_loop.pump_app_events(
+                Some(Duration::from_millis(timeout_ms.max(1) as u64)),
+                app,
+            )
+        };
+        match status {
+            PumpStatus::Continue => 0,
+            _ => 1,
+        }
     }
 }
 
-/// Destroy a pump host. A null pointer is ignored.
-///
-/// # Safety
-///
-/// If non-null, `handle` must be a live pointer returned by `siglus_pump_create`.
-/// Call on the thread that created it, with exclusive access to the handle
-/// for the entire call, including during callbacks.
-/// The handle must not have been destroyed before. It and all pointers into it
-/// become invalid after this call and must not be used again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_pump_destroy(handle: *mut SiglusPumpHandle) {
-    if handle.is_null() {
-        return;
+    unsafe {
+        if handle.is_null() {
+            return;
+        }
+        drop(Box::from_raw(handle));
     }
-    drop(unsafe { Box::from_raw(handle) });
 }
 
-/// Run the host event loop until exit.
-///
-/// # Safety
-///
-/// If non-null, `game_root_utf8` must point to a NUL-terminated string in a
-/// single readable allocation of at most `isize::MAX` bytes, including the
-/// terminator. The bytes must remain valid and unchanged for this call.
-/// Call on the platform event-loop thread (the main thread on platforms that
-/// require it).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_run_entry(game_root_utf8: *const c_char) -> i32 {
-    let game_root = match unsafe { cstr_required(game_root_utf8, "game_root_utf8") } {
-        Ok(s) => s,
-        Err(e) => {
-            log::error!("siglus_run_entry: {e:?}");
-            return 1;
-        }
-    };
-    run_game(&game_root, false)
-}
-
-/// Runs a game in its own window until it ends. With `physical_pixels`, the
-/// window is sized in physical pixels and input is mapped without the
-/// display's HiDPI scale (what the launcher app uses for every engine).
-pub fn run_game(game_root: &str, physical_pixels: bool) -> i32 {
-    let mut event_loop = match EventLoop::new() {
-        Ok(el) => el,
-        Err(e) => {
-            log::error!("siglus_run_entry: EventLoop::new: {e:?}");
-            return 1;
-        }
-    };
-    event_loop.set_control_flow(ControlFlow::Poll);
-    let config = SiglusHostConfig::new(PathBuf::from(game_root));
-    let mut app = PumpApp::new(config);
-    app.physical_pixels = physical_pixels;
-    match event_loop.run_app_on_demand(&mut app) {
-        Ok(()) => {
-            if let Some(e) = app.init_error {
-                log::error!("siglus_run_entry: {e}");
-                1
-            } else {
-                0
+    unsafe {
+        let game_root = match cstr_required(game_root_utf8, "game_root_utf8") {
+            Ok(s) => s,
+            Err(e) => {
+                log::error!("siglus_run_entry: {e:?}");
+                return 1;
             }
-        }
-        Err(e) => {
-            log::error!("siglus_run_entry: run_app: {e:?}");
-            1
+        };
+        let event_loop = match EventLoop::new() {
+            Ok(el) => el,
+            Err(e) => {
+                log::error!("siglus_run_entry: EventLoop::new: {e:?}");
+                return 1;
+            }
+        };
+        event_loop.set_control_flow(ControlFlow::Poll);
+        let config = SiglusHostConfig::new(PathBuf::from(game_root));
+        let mut app = PumpApp::new(config);
+        match event_loop.run_app(&mut app) {
+            Ok(()) => {
+                if let Some(e) = app.init_error {
+                    log::error!("siglus_run_entry: {e}");
+                    1
+                } else {
+                    0
+                }
+            }
+            Err(e) => {
+                log::error!("siglus_run_entry: run_app: {e:?}");
+                1
+            }
         }
     }
 }

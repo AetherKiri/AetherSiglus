@@ -1,7 +1,5 @@
 use anyhow::Result;
 
-mod save_versions;
-
 use crate::runtime::globals::{
     SaveSlotState, SyscomFallbackDialogKind, SyscomFallbackDialogState, SyscomPendingProc,
     SyscomPendingProcKind, SystemMessageBoxButton, ToggleFeatureState, ValueFeatureState,
@@ -42,7 +40,7 @@ fn p_bool(params: &[Value], idx: usize) -> bool {
 }
 
 fn sg_debug_enabled_local() -> bool {
-    env_is_set!("SG_DEBUG")
+    crate::perf_flags::is_set("SG_DEBUG")
 }
 
 fn set_syscom_pending_proc(ctx: &mut CommandContext, kind: SyscomPendingProcKind) {
@@ -54,10 +52,39 @@ fn set_syscom_pending_proc(ctx: &mut CommandContext, kind: SyscomPendingProcKind
         leave_msgbk: false,
         save_id: 0,
         save_tid: None,
+        script_result: false,
     });
     ctx.globals.syscom.menu_open = false;
     ctx.globals.syscom.menu_kind = None;
     ctx.globals.syscom.menu_result = None;
+}
+
+/// Schedule the native return-to-title procedure used by `returnmenu()`.
+///
+/// Script `returnmenu()` is a global form rather than a `SYSCOM` property
+/// call, but it must enter the same pending-procedure path as
+/// `SYSCOM.RETURN_TO_MENU` so the host can perform the save/fade/scene reset.
+pub(crate) fn request_return_to_menu(ctx: &mut CommandContext, params: &[Value]) {
+    let leave_msgbk = params
+        .iter()
+        .find(|v| v.named_id() == Some(0))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        != 0;
+    ctx.globals.syscom.pending_proc = Some(SyscomPendingProc {
+        kind: SyscomPendingProcKind::ReturnToMenu,
+        warning: p_bool(params, 0),
+        se_play: p_bool(params, 1),
+        fade_out: p_bool(params, 2),
+        leave_msgbk,
+        save_id: 0,
+        save_tid: None,
+        script_result: false,
+    });
+    ctx.globals.syscom.last_menu_call = RETURN_TO_MENU;
+    ctx.globals.syscom.menu_open = false;
+    // RETURN_TO_MENU takes control before the script's next instruction.
+    ctx.request_proc_boundary(crate::runtime::ProcKind::Script);
 }
 
 fn gameexe_unquoted_owned(ctx: &CommandContext, key: &str) -> String {
@@ -161,43 +188,6 @@ fn config_default_chrkoe(
     crate::runtime::globals::ConfigChrKoeState { onoff, volume }
 }
 
-/// C_tnm_chrkoe masks names until their first named dialogue, unless always visible.
-pub fn config_chrkoe_name_visible(ctx: &CommandContext, index: usize) -> bool {
-    let Some(entry) = ctx
-        .tables
-        .gameexe
-        .as_ref()
-        .and_then(|cfg| cfg.get_indexed_entry("CHRKOE", index))
-    else {
-        return true;
-    };
-    let name = entry.item_unquoted(0).unwrap_or("");
-    ctx.globals
-        .syscom
-        .chrkoe_look_flags
-        .get(name)
-        .copied()
-        .unwrap_or_else(|| !matches!(entry.item_unquoted(1), Some("0" | "2")))
-}
-
-pub fn reveal_config_voice_name(ctx: &mut CommandContext, spoken_name: &str) {
-    let Some(cfg) = ctx.tables.gameexe.as_ref() else {
-        return;
-    };
-    for i in 0..configured_chrkoe_count(ctx) {
-        let Some(entry) = cfg.get_indexed_entry("CHRKOE", i) else {
-            continue;
-        };
-        if entry.item_unquoted(1) == Some("2")
-            && (entry.item_unquoted(0) == Some(spoken_name)
-                || entry.item_unquoted(2) == Some(spoken_name))
-        {
-            let name = entry.item_unquoted(0).unwrap_or("").to_owned();
-            ctx.globals.syscom.chrkoe_look_flags.insert(name, true);
-        }
-    }
-}
-
 fn config_default_indexed_bool(
     ctx: &CommandContext,
     prefix: &str,
@@ -244,14 +234,11 @@ fn config_default_font_name(ctx: &CommandContext) -> String {
     }
 }
 
-pub fn original_config_defaults(
+fn original_config_defaults(
     ctx: &CommandContext,
 ) -> crate::runtime::globals::OriginalConfigRuntimeState {
-    let mut cfg = crate::runtime::globals::OriginalConfigRuntimeState {
-        screen_size_mode: gameexe_i64_or(ctx, "CONFIG.WINDOW_MODE", 0).clamp(0, 1),
-        ..Default::default()
-    };
-
+    let mut cfg = crate::runtime::globals::OriginalConfigRuntimeState::default();
+    cfg.screen_size_mode = gameexe_i64_or(ctx, "CONFIG.WINDOW_MODE", 0).clamp(0, 1);
     let screen_size = (ctx.screen_w.max(1) as i64, ctx.screen_h.max(1) as i64);
     cfg.screen_size_free = screen_size;
     // The current host exposes one active display mode to the VM.  Persist that
@@ -338,6 +325,7 @@ fn local_extra_i64_param(params: &[Value]) -> i64 {
 }
 
 pub(crate) fn init_menu_flags(ctx: &mut CommandContext) {
+    ctx.tables.quick_slot_count = configured_save_count(ctx, true);
     let config = ctx.tables.gameexe.as_ref();
     let st = &mut ctx.globals.syscom;
     for (key, flag) in [
@@ -468,7 +456,8 @@ fn set_local_extra(
     true
 }
 
-fn get_toggle_get(op: i32, st: &crate::runtime::globals::SyscomRuntimeState) -> Option<i64> {
+fn get_toggle_get(op: i32, ctx: &CommandContext) -> Option<i64> {
+    let st = &ctx.globals.syscom;
     Some(match op {
         GET_READ_SKIP_ONOFF_FLAG => {
             if st.read_skip.onoff {
@@ -491,7 +480,7 @@ fn get_toggle_get(op: i32, st: &crate::runtime::globals::SyscomRuntimeState) -> 
                 0
             }
         }
-        CHECK_READ_SKIP_ENABLE => st.read_skip.check_enabled(),
+        CHECK_READ_SKIP_ENABLE => i64::from(ctx.read_skip_enabled()),
         GET_AUTO_SKIP_ONOFF_FLAG => {
             if st.auto_skip.onoff {
                 1
@@ -557,7 +546,7 @@ fn get_toggle_get(op: i32, st: &crate::runtime::globals::SyscomRuntimeState) -> 
                 0
             }
         }
-        CHECK_HIDE_MWND_ENABLE => st.hide_mwnd.check_enabled(),
+        CHECK_HIDE_MWND_ENABLE => i64::from(!ctx.globals.script.hide_mwnd_disable && st.hide_mwnd.check_enabled() != 0),
         GET_MSG_BACK_ENABLE_FLAG => {
             if st.msg_back.enable {
                 1
@@ -572,9 +561,9 @@ fn get_toggle_get(op: i32, st: &crate::runtime::globals::SyscomRuntimeState) -> 
                 0
             }
         }
-        CHECK_MSG_BACK_ENABLE => st.msg_back.check_enabled(),
+        CHECK_MSG_BACK_ENABLE => i64::from(ctx.msg_back_is_enable()),
         CHECK_MSG_BACK_OPEN => {
-            if st.msg_back_open || st.msg_back_resume_depth.is_some() {
+            if st.msg_back_open {
                 1
             } else {
                 0
@@ -594,7 +583,9 @@ fn get_toggle_get(op: i32, st: &crate::runtime::globals::SyscomRuntimeState) -> 
                 0
             }
         }
-        CHECK_RETURN_TO_SEL_ENABLE => st.return_to_sel.check_enabled(),
+        CHECK_RETURN_TO_SEL_ENABLE => {
+            i64::from(st.return_to_sel.check_enabled() != 0 && ctx.last_selection_save().is_some())
+        }
         GET_RETURN_TO_MENU_ENABLE_FLAG => {
             if st.return_to_menu.enable {
                 1
@@ -639,7 +630,9 @@ fn get_toggle_get(op: i32, st: &crate::runtime::globals::SyscomRuntimeState) -> 
                 0
             }
         }
-        CHECK_SAVE_ENABLE => st.save_feature.check_enabled(),
+        CHECK_SAVE_ENABLE => {
+            i64::from(st.save_feature.check_enabled() != 0 && local_save_available(ctx))
+        }
         GET_LOAD_ENABLE_FLAG => {
             if st.load_feature.enable {
                 1
@@ -665,7 +658,6 @@ fn apply_toggle_set(
     st: &mut crate::runtime::globals::SyscomRuntimeState,
 ) -> bool {
     match op {
-        SET_READ_SKIP_ONOFF_FLAG => st.read_skip.onoff = v,
         SET_READ_SKIP_ENABLE_FLAG => st.read_skip.enable = v,
         SET_READ_SKIP_EXIST_FLAG => st.read_skip.exist = v,
         SET_AUTO_SKIP_ONOFF_FLAG => st.auto_skip.onoff = v,
@@ -723,7 +715,7 @@ pub(crate) fn append_current_save_message(ctx: &mut CommandContext, msg: &str) {
 }
 
 fn save_load_trace_enabled() -> bool {
-    env_is_set!("SG_SAVELOAD_TRACE")
+    crate::perf_flags::is_set("SG_SAVELOAD_TRACE")
 }
 
 fn trace_save_load_event(
@@ -765,38 +757,62 @@ pub fn menu_save_slot(ctx: &mut CommandContext, quick: bool, idx: usize) {
 }
 
 pub fn menu_load_slot(ctx: &mut CommandContext, quick: bool, idx: usize) {
-    let Ok(raw) = i64::try_from(idx) else { return };
-    let Some((kind, idx)) = resolve_script_save_slot(ctx, quick, raw) else {
-        return;
-    };
-    load_save_slot(ctx, kind, idx);
-    ctx.request_runtime_load(runtime_save_kind(kind), idx);
-}
-
-/// tnm_syscom_msgbk_load validates the target before prompting or playing SE.
-pub(crate) fn request_backlog_load(
-    ctx: &mut CommandContext,
-    tid: [u16; 7],
-    warning: bool,
-    se_play: bool,
-    fade_out: bool,
-) {
-    if !ctx.has_backlog_save(tid) {
+    let path = slot_path_with_counts(
+        &ctx.project_dir,
+        quick,
+        idx,
+        configured_save_count(ctx, false),
+        configured_save_count(ctx, true),
+    );
+    trace_save_load_event(ctx, "menu_load_slot", quick, idx, Some(&path));
+    if !slot_exists_for_menu_action(ctx, quick, idx) {
         return;
     }
-    ctx.globals.syscom.pending_proc = Some(SyscomPendingProc {
-        kind: SyscomPendingProcKind::BacklogLoad,
-        warning: warning && saveload_alert_on(ctx),
-        se_play,
-        fade_out,
-        leave_msgbk: false,
-        save_id: 0,
-        save_tid: Some(tid),
-    });
+    let kind = if quick {
+        RuntimeSaveKind::Quick
+    } else {
+        RuntimeSaveKind::Normal
+    };
+    ctx.request_runtime_load(kind, idx);
 }
 
-fn saveload_alert_on(ctx: &CommandContext) -> bool {
+pub(crate) fn saveload_alert_on(ctx: &CommandContext) -> bool {
     cfg_get_int(&ctx.globals.syscom, GET_SAVELOAD_ALERT_ONOFF, 1) != 0
+}
+
+pub fn warning_text(ctx: &CommandContext, kind: SyscomPendingProcKind) -> String {
+    use SyscomPendingProcKind::*;
+    let (keys, fallback): (&[&str], &str) = match kind {
+        EndGame => (&["WARNINGINFO.GAMEEND_WARNING_STR"], "終了してもよろしいですか？"),
+        ReturnToSel => (
+            &["WARNINGINFO.RETURNSEL_WARNING_STR", "WARNINGINFO.RETURNMENU_WARNING_STR"],
+            "前の選択肢に戻ってもよろしいですか？",
+        ),
+        Save | EndSave => (
+            &["SAVEINFO.WARNING_STR", "WARNINGINFO.SAVE_WARNING_STR"],
+            "セーブデータを上書きしてもよろしいですか？",
+        ),
+        QuickSave => (
+            &["SAVEINFO.QUICK_WARNING_STR", "SAVEINFO.WARNING_STR", "WARNINGINFO.SAVE_WARNING_STR"],
+            "クイックセーブデータを上書きしてもよろしいですか？",
+        ),
+        Load | InnerLoad => (
+            &["LOADINFO.WARNING_STR", "WARNINGINFO.LOAD_WARNING_STR"],
+            "セーブデータをロードしてもよろしいですか？",
+        ),
+        QuickLoad => (
+            &["LOADINFO.QUICK_WARNING_STR", "LOADINFO.WARNING_STR", "WARNINGINFO.LOAD_WARNING_STR"],
+            "クイックセーブデータをロードしてもよろしいですか？",
+        ),
+        BacklogLoad => (
+            &["LOADINFO.MSGBK_WARNING_STR", "WARNINGINFO.MSGBK_WARNING_STR"],
+            "このメッセージ位置へ戻ってもよろしいですか？",
+        ),
+        _ => (&["WARNINGINFO.RETURNMENU_WARNING_STR"], "タイトルに戻ってもよろしいですか？"),
+    };
+    ctx.tables.gameexe.as_ref().and_then(|config| {
+        keys.iter().find_map(|key| config.get_unquoted(key).filter(|text| !text.is_empty()))
+    }).unwrap_or(fallback).to_string()
 }
 
 fn slot_exists_for_menu_action(ctx: &mut CommandContext, quick: bool, idx: usize) -> bool {
@@ -834,6 +850,7 @@ fn request_confirmed_save_or_load(
             leave_msgbk: false,
             save_id: idx as i64,
             save_tid: None,
+            script_result: false,
         });
         ctx.globals.syscom.menu_open = false;
         ctx.globals.syscom.menu_kind = None;
@@ -842,6 +859,63 @@ fn request_confirmed_save_or_load(
     } else {
         false
     }
+}
+
+fn queue_script_save_load(ctx: &mut CommandContext, proc: SyscomPendingProc) {
+    if proc.script_result {
+        ctx.wait.wait_system_modal();
+    }
+    ctx.globals.syscom.pending_proc = Some(proc);
+    ctx.request_proc_boundary(crate::runtime::ProcKind::Script);
+}
+
+fn script_returns_int(ctx: &CommandContext) -> bool {
+    ctx.vm_call.as_ref().is_some_and(|call| call.ret_form == i64::from(super::codes::FM_INT))
+}
+
+fn queue_slot_load(
+    ctx: &mut CommandContext,
+    kind: SyscomPendingProcKind,
+    slot: i64,
+    options: &[Value],
+) {
+    let proc = SyscomPendingProc {
+        kind,
+        warning: p_bool(options, 0) && saveload_alert_on(ctx),
+        se_play: p_bool(options, 1),
+        fade_out: p_bool(options, 2),
+        leave_msgbk: false,
+        save_id: slot,
+        save_tid: None,
+        script_result: kind == SyscomPendingProcKind::InnerLoad && script_returns_int(ctx),
+    };
+    queue_script_save_load(ctx, proc);
+}
+
+fn queue_slot_save(
+    ctx: &mut CommandContext,
+    kind: SyscomPendingProcKind,
+    slot: i64,
+    address: Option<(SaveKind, usize)>,
+    options: &[Value],
+) {
+    let Some((save_kind, index)) = address.filter(|_| local_save_available(ctx)) else {
+        ctx.push(Value::Int(0));
+        return;
+    };
+    let proc = SyscomPendingProc {
+        kind,
+        warning: p_bool(options, 0)
+            && saveload_alert_on(ctx)
+            && local_save_file_exists(ctx, save_kind, index),
+        se_play: p_bool(options, 1),
+        fade_out: false,
+        leave_msgbk: false,
+        save_id: slot,
+        save_tid: None,
+        script_result: script_returns_int(ctx),
+    };
+    queue_script_save_load(ctx, proc);
 }
 
 fn local_save_available(ctx: &CommandContext) -> bool {
@@ -990,10 +1064,10 @@ fn pick_thumb_source_name(ctx: &CommandContext) -> Option<String> {
                 continue;
             };
             for obj in objs.iter().rev() {
-                if let Some(file) = obj.file_name.as_deref()
-                    && let Some(mapped) = table.get_by_file_stem(file)
-                {
-                    return Some(mapped.clone());
+                if let Some(file) = obj.file_name.as_deref() {
+                    if let Some(mapped) = table.get_by_file_stem(file) {
+                        return Some(mapped.clone());
+                    }
                 }
             }
         }
@@ -1005,11 +1079,12 @@ fn capture_slot_thumb(
     ctx: &mut CommandContext,
     config: SaveThumbConfig,
 ) -> anyhow::Result<RgbaImage> {
-    if let Some(name) = pick_thumb_source_name(ctx)
-        && let Ok(img_id) = ctx.images.load_g00(&name, 0)
-        && let Some(img) = ctx.images.get(&img_id)
-    {
-        return Ok(resize_rgba(img.as_ref(), config.width, config.height));
+    if let Some(name) = pick_thumb_source_name(ctx) {
+        if let Ok(img_id) = ctx.images.load_g00(&name, 0) {
+            if let Some(img) = ctx.images.get(img_id) {
+                return Ok(resize_rgba(img.as_ref(), config.width, config.height));
+            }
+        }
     }
 
     let img = ctx.capture_frame_rgba()?;
@@ -1107,6 +1182,9 @@ fn write_slot_thumb_for_save_no(ctx: &mut CommandContext, save_no: usize) {
     let Some(img) = ctx.globals.save_thumb_capture_image.clone() else {
         ctx.unknown
             .record_note(&format!("save_thumb.capture.missing:{save_no}"));
+        ctx.platform.log.write(format_args!(
+            "save thumbnail skipped file_number={save_no} reason=no capture"
+        ));
         return;
     };
     let path = thumb_path_for_no_with_config(&ctx.project_dir, config, save_no);
@@ -1128,6 +1206,10 @@ fn write_slot_thumb_for_save_no(ctx: &mut CommandContext, save_no: usize) {
     };
     ctx.images.invalidate_file(&path);
     if let Err(err) = result {
+        ctx.platform.log.write(format_args!(
+            "save thumbnail failed file={} error={err:#}",
+            path.display()
+        ));
         eprintln!(
             "[SG_SAVE] failed to write save thumb {}: {err:#}",
             path.display()
@@ -1175,6 +1257,24 @@ fn unescape_str(s: &str) -> String {
 
 fn read_slot(path: &Path) -> Option<SaveSlotState> {
     original_save::read_slot_from_path(path)
+}
+
+pub fn reveal_config_voice_name(ctx: &mut CommandContext, spoken_name: &str) {
+    let Some(cfg) = ctx.tables.gameexe.as_ref() else {
+        return;
+    };
+    for i in 0..configured_chrkoe_count(ctx) {
+        let Some(entry) = cfg.get_indexed_entry("CHRKOE", i) else {
+            continue;
+        };
+        if entry.item_unquoted(1) == Some("2")
+            && (entry.item_unquoted(0) == Some(spoken_name)
+                || entry.item_unquoted(2) == Some(spoken_name))
+        {
+            let name = entry.item_unquoted(0).unwrap_or("").to_owned();
+            if let Some(entry)=ctx.globals.chrkoe_look_flags.iter_mut().find(|e|e.0==name) {entry.1=true;} else {ctx.globals.chrkoe_look_flags.push((name,true));}
+        }
+    }
 }
 
 fn configured_chrkoe_count(ctx: &CommandContext) -> usize {
@@ -1565,7 +1665,6 @@ fn apply_original_config_to_runtime(ctx: &mut CommandContext) {
     apply_audio_config(ctx);
 }
 
-/// Apply dialog edits through the same state and audio routing used by scripts.
 pub fn apply_config_dialog_state(
     ctx: &mut CommandContext,
     mut config: crate::runtime::globals::OriginalConfigRuntimeState,
@@ -1660,11 +1759,22 @@ pub fn write_config_save(ctx: &CommandContext) {
     stream.push_str(&cfg.editor_path);
     stream.push_str(&cfg.koe_path);
     stream.push_str(&cfg.koe_tool_path);
-    stream.push_bool(cfg.joypad_swap_ab);
-    stream.push_bool(cfg.joypad_swap_xy);
 
-    if let Err(err) = original_save::write_config_save_file(&ctx.project_dir, &stream.into_inner())
-    {
+    // Keep older games on the 1.3 output layout unless 1.4 settings are needed.
+    let minor_version =
+        if cfg.config_save_minor_version == 4 || cfg.joypad_swap_ab || cfg.joypad_swap_xy {
+            stream.push_bool(cfg.joypad_swap_ab);
+            stream.push_bool(cfg.joypad_swap_xy);
+            4
+        } else {
+            3
+        };
+
+    if let Err(err) = original_save::write_config_save_file(
+        &ctx.project_dir,
+        minor_version,
+        &stream.into_inner(),
+    ) {
         log::error!("[SG_SAVE] failed to write config.sav: {err:#}");
     }
 }
@@ -1673,21 +1783,138 @@ fn load_config_save(ctx: &mut CommandContext) -> Result<()> {
     let mut cfg = original_config_defaults(ctx);
     let config_path = original_save::save_dir(&ctx.project_dir).join("config.sav");
     if !crate::resource::game_file_exists(&config_path) {
-        resize_original_config_arrays(ctx, &mut cfg);
-        ctx.globals.syscom.original_config = cfg;
-        apply_original_config_to_runtime(ctx);
+        apply_config_dialog_state(ctx, cfg);
         return Ok(());
     }
     let (header, payload) = original_save::read_config_save_file(&ctx.project_dir)?;
-    save_versions::read_config(
-        header,
-        &payload,
-        &mut cfg,
-        &gameexe_unquoted_owned(ctx, "GAMEID"),
-    )?;
-    resize_original_config_arrays(ctx, &mut cfg);
-    ctx.globals.syscom.original_config = cfg;
-    apply_original_config_to_runtime(ctx);
+    let mut rd = original_save::OriginalStreamReader::new(&payload);
+    let result: anyhow::Result<()> = (|| {
+        cfg.screen_size_mode = rd.i32()? as i64;
+        let v12_uses_v13_screen_layout = header.minor_version == 2
+            && gameexe_unquoted_owned(ctx, "GAMEID") == "planetarian [HD Edition]";
+        if header.minor_version >= 3 || v12_uses_v13_screen_layout {
+            cfg.screen_size_mode_window = rd.i32()? as i64;
+            cfg.screen_size_scale = (rd.i32()? as i64, rd.i32()? as i64);
+            cfg.screen_size_free = (rd.i32()? as i64, rd.i32()? as i64);
+        } else {
+            cfg.screen_size_scale = (rd.i32()? as i64, rd.i32()? as i64);
+        }
+        cfg.fullscreen_change_resolution = rd.bool()?;
+        cfg.fullscreen_display_cnt = rd.i32()? as i64;
+        cfg.fullscreen_display_no = rd.i32()? as i64;
+        cfg.fullscreen_resolution_cnt = rd.i32()? as i64;
+        cfg.fullscreen_resolution_no = rd.i32()? as i64;
+        cfg.fullscreen_resolution = (rd.i32()? as i64, rd.i32()? as i64);
+        cfg.fullscreen_mode = rd.i32()? as i64;
+        cfg.fullscreen_scale = (rd.i32()? as i64, rd.i32()? as i64);
+        cfg.fullscreen_scale_sync_switch = rd.bool()?;
+        cfg.fullscreen_move = (rd.i32()? as i64, rd.i32()? as i64);
+        cfg.all_sound_user_volume = rd.i32()? as i64;
+        for value in &mut cfg.sound_user_volume {
+            *value = rd.i32()? as i64;
+        }
+        cfg.play_all_sound_check = rd.bool()?;
+        for value in &mut cfg.play_sound_check {
+            *value = rd.bool()?;
+        }
+        cfg.bgmfade_volume = rd.i32()? as i64;
+        cfg.bgmfade_use_check = rd.bool()?;
+        cfg.filter_color_argb = u32::from_le_bytes(rd.take_raw(4)?.try_into().unwrap());
+        cfg.font_proportional = rd.bool()?;
+        cfg.font_name = rd.string()?;
+        cfg.font_shadow = rd.i32()? as i64;
+        cfg.font_futoku = rd.bool()?;
+        cfg.message_speed = rd.i32()? as i64;
+        cfg.message_speed_nowait = rd.bool()?;
+        cfg.auto_mode_onoff = rd.bool()?;
+        cfg.auto_mode_moji_wait = rd.i32()? as i64;
+        cfg.auto_mode_min_wait = rd.i32()? as i64;
+        // The 1.1 stream predates the mouse-cursor-autohide fields.  They are
+        // present from 1.2 onward (and in the planetarian 1.2 layout that
+        // uses the newer screen header).
+        if header.minor_version >= 2 || v12_uses_v13_screen_layout {
+            cfg.mouse_cursor_hide_onoff = rd.bool()?;
+            cfg.mouse_cursor_hide_time = rd.i32()? as i64;
+        }
+        cfg.jitan_normal_onoff = rd.bool()?;
+        cfg.jitan_auto_mode_onoff = rd.bool()?;
+        cfg.jitan_msgbk_onoff = rd.bool()?;
+        cfg.jitan_speed = rd.i32()? as i64;
+        cfg.koe_mode = rd.i32()? as i64;
+        let chrkoe_count_raw = rd.i32()?;
+        anyhow::ensure!(
+            (0..=256).contains(&chrkoe_count_raw),
+            "invalid config.sav CHRKOE count: {chrkoe_count_raw}"
+        );
+        let chrkoe_count = chrkoe_count_raw as usize;
+        cfg.chrkoe.clear();
+        cfg.chrkoe.reserve(chrkoe_count);
+        for _ in 0..chrkoe_count {
+            let onoff = rd.bool()?;
+            rd.skip(3)?;
+            let volume = rd.i32()? as i64;
+            cfg.chrkoe.push(crate::runtime::globals::ConfigChrKoeState {
+                onoff,
+                volume: volume.clamp(0, 255),
+            });
+        }
+        cfg.message_chrcolor_flag = rd.bool()?;
+        let object_count_raw = rd.i32()?;
+        anyhow::ensure!(
+            object_count_raw == 4,
+            "invalid config.sav OBJECT_DISP count: {object_count_raw}"
+        );
+        let object_count = object_count_raw as usize;
+        cfg.object_disp_flag.clear();
+        for _ in 0..object_count {
+            cfg.object_disp_flag.push(rd.bool()?);
+        }
+        let switch_count_raw = rd.i32()?;
+        anyhow::ensure!(
+            switch_count_raw == 4,
+            "invalid config.sav GLOBAL_EXTRA_SWITCH count: {switch_count_raw}"
+        );
+        let switch_count = switch_count_raw as usize;
+        cfg.global_extra_switch_flag.clear();
+        for _ in 0..switch_count {
+            cfg.global_extra_switch_flag.push(rd.bool()?);
+        }
+        let mode_count_raw = rd.i32()?;
+        anyhow::ensure!(
+            mode_count_raw == 4,
+            "invalid config.sav GLOBAL_EXTRA_MODE count: {mode_count_raw}"
+        );
+        let mode_count = mode_count_raw as usize;
+        cfg.global_extra_mode_flag.clear();
+        for _ in 0..mode_count {
+            cfg.global_extra_mode_flag.push(rd.i32()? as i64);
+        }
+        cfg.sleep_flag = rd.bool()?;
+        cfg.no_wipe_anime_flag = rd.bool()?;
+        cfg.skip_wipe_anime_flag = rd.bool()?;
+        cfg.no_mwnd_anime_flag = rd.bool()?;
+        cfg.wheel_next_message_flag = rd.bool()?;
+        cfg.koe_dont_stop_flag = rd.bool()?;
+        cfg.skip_unread_message_flag = rd.bool()?;
+        cfg.saveload_alert_flag = rd.bool()?;
+        cfg.saveload_dblclick_flag = rd.bool()?;
+        cfg.ss_path = rd.string()?;
+        cfg.editor_path = rd.string()?;
+        cfg.koe_path = rd.string()?;
+        cfg.koe_tool_path = rd.string()?;
+        if header.minor_version == 4 {
+            cfg.joypad_swap_ab = rd.bool()?;
+            cfg.joypad_swap_xy = rd.bool()?;
+            anyhow::ensure!(
+                rd.remaining().is_empty(),
+                "unexpected trailing config save 1.4 data"
+            );
+            cfg.config_save_minor_version = 4;
+        }
+        Ok(())
+    })();
+    result?;
+    apply_config_dialog_state(ctx, cfg);
     Ok(())
 }
 
@@ -1702,7 +1929,6 @@ fn write_read_flags(ctx: &CommandContext) -> Result<()> {
             .cloned()
             .unwrap_or_default();
         flags.resize(*flag_count, 0);
-        flags.truncate(*flag_count);
         rows.push((scene_name.clone(), flags));
     }
     original_save::write_read_save_file(&ctx.project_dir, &rows)
@@ -1732,7 +1958,8 @@ fn load_read_flags(ctx: &mut CommandContext) -> Result<()> {
             continue;
         };
         // Original C++ applies a row only when its saved count exactly matches
-        // Gp_lexer->get_read_flag_cnt(scene_no).
+        // the current scene lexer.  This prevents shifted flags after script
+        // recompilation from marking unrelated lines as read.
         if saved_flags.len() == *real_flag_count {
             ctx.globals.read_flags.insert(scene_no as i64, saved_flags);
         }
@@ -1740,10 +1967,6 @@ fn load_read_flags(ctx: &mut CommandContext) -> Result<()> {
     Ok(())
 }
 
-/// A fingerprint of what the global save keeps across sessions (global
-/// flags and names, CG and BGM tables, read flags), leaving out the play
-/// time. Hosts that can be killed without warning (Vita) write the global
-/// save when this changes.
 pub fn global_save_fingerprint(ctx: &CommandContext) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1849,20 +2072,7 @@ pub fn write_global_save(ctx: &CommandContext) {
     stream.push_i32(0);
 
     let cg_flags: Vec<i64> = ctx.tables.cg_flags.iter().map(|v| *v as i64).collect();
-    // Without a CGTABLE_FILE, native C_tnm_cg_table::init leaves flag in
-    // its default extendable state. Its empty save contains only a count.
-    let has_cg_table = ctx.tables.cgtable.is_some()
-        || ctx
-            .tables
-            .gameexe
-            .as_ref()
-            .and_then(|cfg| cfg.get_unquoted("CGTABLE_FILE"))
-            .is_some_and(|name| !name.is_empty());
-    if !has_cg_table && cg_flags.is_empty() {
-        stream.push_extend_i32_list(&[]);
-    } else {
-        stream.push_fixed_i32_list(&cg_flags, cg_flag_cnt);
-    }
+    stream.push_fixed_i32_list(&cg_flags, cg_flag_cnt);
 
     let bgm_flags: Vec<i64> = ctx
         .globals
@@ -1880,17 +2090,12 @@ pub fn write_global_save(ctx: &CommandContext) {
         eprintln!("[SG_SAVE] failed to write Twitter state: {err:#}");
     }
 
-    let chrkoe_count = configured_chrkoe_count(ctx);
-    stream.push_i32(chrkoe_count as i32);
-    for index in 0..chrkoe_count {
-        let name = ctx
-            .tables
-            .gameexe
-            .as_ref()
-            .and_then(|cfg| cfg.get_indexed_item_unquoted("CHRKOE", index, 0))
-            .unwrap_or("");
+    // Keep the native named voice unlocks even when a host does not expose
+    // that gallery. Dropping them rewrites a full-completion save as unseen.
+    stream.push_i32(ctx.globals.chrkoe_look_flags.len() as i32);
+    for (name, seen) in &ctx.globals.chrkoe_look_flags {
         stream.push_str(name);
-        stream.push_bool(config_chrkoe_name_visible(ctx, index));
+        stream.push_bool(*seen);
     }
 
     let payload = stream.into_inner();
@@ -1905,7 +2110,7 @@ pub fn write_global_save(ctx: &CommandContext) {
 pub fn load_global_save(ctx: &mut CommandContext) -> Result<()> {
     let global_path = original_save::save_dir(&ctx.project_dir).join("global.sav");
     if crate::resource::resolve_windows_case_insensitive_file(&global_path)?.is_some() {
-        let (header, payload) = original_save::read_global_save_file(&ctx.project_dir)?;
+        let payload = original_save::read_global_save_file(&ctx.project_dir)?;
         let fixed_flag_cnt = ctx
             .tables
             .gameexe
@@ -1915,23 +2120,45 @@ pub fn load_global_save(ctx: &mut CommandContext) -> Result<()> {
                     .or_else(|| cfg.get_usize("GLOBAL_FLAG.CNT"))
             })
             .map(|count| count.min(10000));
-        let save_versions::GlobalSaveData {
-            total_play_time,
-            mut g,
-            mut z,
-            mut m,
-            mut namae_global,
-            cg,
-            bgm,
-            chrkoe_look_flags,
-        } = save_versions::read_global(header, &payload)?;
-        if let Some(count) = fixed_flag_cnt {
-            g.resize(count, 0);
-            z.resize(count, 0);
-            m.resize_with(count, String::new);
+        let mut rd = original_save::OriginalStreamReader::new(&payload);
+        let total_play_time = rd.i64()?;
+        let mut g = rd.fixed_i32_list()?;
+        if let Some(fixed_flag_cnt) = fixed_flag_cnt {
+            g.resize(fixed_flag_cnt, 0);
+            g.truncate(fixed_flag_cnt);
         }
+        let mut z = rd.fixed_i32_list()?;
+        if let Some(fixed_flag_cnt) = fixed_flag_cnt {
+            z.resize(fixed_flag_cnt, 0);
+            z.truncate(fixed_flag_cnt);
+        }
+        let mut m = rd.fixed_str_list()?;
+        if let Some(fixed_flag_cnt) = fixed_flag_cnt {
+            m.resize_with(fixed_flag_cnt, String::new);
+            m.truncate(fixed_flag_cnt);
+        }
+        let mut namae_global = rd.fixed_str_list()?;
         namae_global.resize_with(26 + 26 * 26, String::new);
-        ctx.globals.syscom.chrkoe_look_flags = chrkoe_look_flags.into_iter().collect();
+        namae_global.truncate(26 + 26 * 26);
+        let _dummy_check_id = rd.i32()?;
+        // An uninitialized native CG table is serialized as an extendable
+        // empty list (a single zero count), while later saves use the fixed
+        // jump/count/list form.  Seishoujo's 1.5 global.sav uses the former.
+        let cg = if rd.remaining().starts_with(&0i32.to_le_bytes()) {
+            rd.extend_i32_list()?
+        } else {
+            rd.fixed_i32_list()?
+        };
+        let bgm = rd.fixed_i32_list()?;
+        let chrkoe_cnt = rd.i32()?;
+        let mut chrkoe_look_flags = Vec::new();
+        for _ in 0..chrkoe_cnt.max(0) {
+            let name = rd.string()?;
+            // The original stream writes this flag as a one-byte bool. Reading
+            // an i32 consumes the start of the next UTF-16 string's length.
+            let look_flag = rd.bool()?;
+            chrkoe_look_flags.push((name, look_flag));
+        }
 
         ctx.globals.syscom.total_play_time = total_play_time;
         ctx.globals
@@ -1947,9 +2174,9 @@ pub fn load_global_save(ctx: &mut CommandContext) -> Result<()> {
             crate::runtime::forms::codes::ELM_GLOBAL_NAMAE_GLOBAL as u32,
             namae_global,
         );
-        // C_tnm_cg_table::load() restores the fixed C_elm_int_list<int> verbatim.
-        ctx.tables.cg_flags = cg.into_iter().map(|v| v as i32).collect();
+        ctx.tables.cg_flags = cg.into_iter().map(|v| if v != 0 { 1 } else { 0 }).collect();
         ctx.globals.bgm_table_flags = bgm.into_iter().map(|v| v != 0).collect();
+        ctx.globals.chrkoe_look_flags = chrkoe_look_flags;
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         crate::runtime::twitter::ensure_state_loaded(ctx);
     }
@@ -1966,12 +2193,8 @@ fn ensure_slot_loaded_with_counts(
     slots: &mut Vec<SaveSlotState>,
     idx: usize,
 ) {
-    let kind = if quick {
-        SaveKind::Quick
-    } else {
-        SaveKind::Normal
-    };
-    ensure_kind_slot_loaded(project_dir, kind, save_cnt, quick_cnt, slots, idx);
+    let kind = if quick { SaveKind::Quick } else { SaveKind::Normal };
+    ensure_kind_slot_loaded(project_dir,kind,save_cnt,quick_cnt,slots,idx);
 }
 
 fn ensure_kind_slot_loaded(
@@ -1982,19 +2205,7 @@ fn ensure_kind_slot_loaded(
     slots: &mut Vec<SaveSlotState>,
     idx: usize,
 ) {
-    // C_tnm_save_cache::load_cache() has a positive cache and a negative
-    // data_none_flag cache. Once a slot has been queried, metadata commands
-    // must not reopen the save file until an operation explicitly changes it.
-    if slots
-        .get(idx)
-        .map(|slot| slot.header_cache_valid)
-        .unwrap_or(false)
-    {
-        return;
-    }
-
-    let path =
-        original_save::save_file_path_with_counts(project_dir, save_cnt, quick_cnt, kind, idx);
+    let path = original_save::save_file_path_with_counts(project_dir, save_cnt, quick_cnt, kind, idx);
     if save_load_trace_enabled() {
         let before_exist = slots.get(idx).map(|s| s.exist).unwrap_or(false);
         eprintln!(
@@ -2006,84 +2217,41 @@ fn ensure_kind_slot_loaded(
             before_exist
         );
     }
-
-    let next = match read_slot(&path) {
-        Some(slot) => slot,
-        None => {
-            // Mirrors C_tnm_save_cache::data_none_flag: a missing/invalid save
-            // is cached as absent instead of being probed again by every
-            // GET_SAVE_* command in LOAD_SCENE.
-
-            SaveSlotState {
-                header_cache_valid: true,
-                ..Default::default()
-            }
-        }
-    };
-    *ensure_slot(slots, idx) = next;
+    if let Some(slot) = read_slot(&path) {
+        let s = ensure_slot(slots, idx);
+        *s = slot;
+        return;
+    }
+    if !slots.get(idx).map(|s| s.exist).unwrap_or(false) {
+        let s = ensure_slot(slots, idx);
+        *s = SaveSlotState::default();
+    }
 }
 
-pub(crate) fn read_save_flag_values(
-    ctx: &mut CommandContext,
-    quick: bool,
-    raw_idx: i64,
-    flag_cnt: usize,
-) -> Option<Vec<i64>> {
-    let (kind, idx) = resolve_script_save_slot(ctx, quick, raw_idx)?;
-    let slot = load_save_slot(ctx, kind, idx);
-    if !slot.exist {
-        return None;
-    }
-    Some(
-        (0..flag_cnt.min(original_save::SAVE_FLAG_MAX_CNT))
-            .map(|i| slot.values.get(&(i as i32)).copied().unwrap_or(0))
-            .collect(),
-    )
-}
-
-pub(crate) fn write_save_flag_values(
-    ctx: &mut CommandContext,
-    quick: bool,
-    raw_idx: i64,
-    values: &[i64],
-) -> bool {
-    let Some((kind, idx)) = resolve_script_save_slot(ctx, quick, raw_idx) else {
-        return false;
-    };
-    let slot = load_save_slot(ctx, kind, idx);
-    if !slot.exist {
-        return false;
-    }
-    for (i, value) in values
-        .iter()
-        .copied()
-        .take(original_save::SAVE_FLAG_MAX_CNT)
-        .enumerate()
-    {
-        if value == 0 {
-            slot.values.remove(&(i as i32));
-        } else {
-            slot.values.insert(i as i32, value);
-        }
-    }
-    persist_save_slot(ctx, kind, idx);
-    true
-}
-
-fn sync_slots_from_disk_with_counts(
+fn reload_slot_from_disk_with_counts(
     project_dir: &Path,
     quick: bool,
     save_cnt: usize,
     quick_cnt: usize,
     slots: &mut Vec<SaveSlotState>,
+    idx: usize,
+) {
+    let path = slot_path_with_counts(project_dir, quick, idx, save_cnt, quick_cnt);
+    let next = read_slot(&path).unwrap_or_default();
+    let s = ensure_slot(slots, idx);
+    *s = next;
+}
+
+fn sync_slots_from_disk_with_counts(
+    cache: &mut crate::runtime::save_header_cache::SaveHeaderCache,
+    project_dir: &Path,
+    quick: bool,
+    save_cnt: usize,
+    _quick_cnt: usize,
+    slots: &mut Vec<SaveSlotState>,
     count: usize,
 ) {
-    if slots.len() < count {
-        slots.resize_with(count, SaveSlotState::default);
-    }
-    for idx in 0..count {
-        ensure_slot_loaded_with_counts(project_dir, quick, save_cnt, quick_cnt, slots, idx);
-    }
+    *slots = cache.slots(project_dir, if quick { save_cnt } else { 0 }, count);
 }
 
 pub(crate) fn sync_save_slots_from_disk(ctx: &mut CommandContext, quick: bool) {
@@ -2098,6 +2266,7 @@ pub(crate) fn sync_save_slots_from_disk(ctx: &mut CommandContext, quick: bool) {
     let quick_cnt = configured_save_count(ctx, true);
     if quick {
         sync_slots_from_disk_with_counts(
+            &mut ctx.save_headers,
             &project_dir,
             true,
             save_cnt,
@@ -2105,8 +2274,10 @@ pub(crate) fn sync_save_slots_from_disk(ctx: &mut CommandContext, quick: bool) {
             &mut ctx.globals.syscom.quick_save_slots,
             quick_cnt,
         );
+        ctx.globals.syscom.quick_save_slots_synced = true;
     } else {
         sync_slots_from_disk_with_counts(
+            &mut ctx.save_headers,
             &project_dir,
             false,
             save_cnt,
@@ -2122,15 +2293,11 @@ fn persist_slot_with_counts(
     quick: bool,
     save_cnt: usize,
     quick_cnt: usize,
-    slots: &mut [SaveSlotState],
+    slots: &mut Vec<SaveSlotState>,
     idx: usize,
 ) {
-    let kind = if quick {
-        SaveKind::Quick
-    } else {
-        SaveKind::Normal
-    };
-    persist_kind_slot(project_dir, kind, save_cnt, quick_cnt, slots, idx);
+    let kind = if quick { SaveKind::Quick } else { SaveKind::Normal };
+    persist_kind_slot(project_dir,kind,save_cnt,quick_cnt,slots,idx);
 }
 
 fn persist_kind_slot(
@@ -2138,39 +2305,121 @@ fn persist_kind_slot(
     kind: SaveKind,
     save_cnt: usize,
     quick_cnt: usize,
-    slots: &mut [SaveSlotState],
+    slots: &mut Vec<SaveSlotState>,
     idx: usize,
 ) {
-    let Some(slot) = slots.get(idx) else {
+    let Some(slot) = slots.get(idx).cloned() else {
         return;
     };
-    // SET_SAVE_COMMENT / SET_SAVE_VALUE only rewrite an existing header in the
-    // original engine. They must never fabricate a local-save payload.
-    if !slot.header_cache_valid || !slot.exist {
-        return;
-    }
-
-    let path =
-        original_save::save_file_path_with_counts(project_dir, save_cnt, quick_cnt, kind, idx);
+    let path = original_save::save_file_path_with_counts(project_dir, save_cnt, quick_cnt, kind, idx);
     let Some(existing_path) = crate::resource::resolve_game_file(&path).ok().flatten() else {
+        *ensure_slot(slots, idx) = SaveSlotState::default();
         return;
     };
-    let header = original_save::OriginalSaveHeader::from_slot(slot, slot.packed_data_size);
-
-    // C_tnm_save_cache::save_cache() calls clear_cache(save_no) before opening
-    // the file and does not repopulate save_header after the write.  Therefore
-    // the next GET_SAVE_* must reload the header from disk.  Keeping the Rust
-    // positive cache alive here can make a later LOAD_SCENE observe state that
-    // the original engine would have discarded.
-    if let Some(slot) = slots.get_mut(idx) {
-        slot.header_cache_valid = false;
-    }
-
+    let old_header = match original_save::read_header_from_path(&existing_path) {
+        Ok(header) if header.to_slot().exist => header,
+        Ok(_) => {
+            *ensure_slot(slots, idx) = SaveSlotState::default();
+            return;
+        }
+        Err(err) => {
+            eprintln!(
+                "[SG_SAVE] failed to read original save header {}: {err:#}",
+                existing_path.display()
+            );
+            *ensure_slot(slots, idx) = SaveSlotState::default();
+            return;
+        }
+    };
+    let mut header =
+        original_save::OriginalSaveHeader::from_slot(&slot, old_header.data_size.max(0) as usize);
+    header.comment2 = old_header.comment2;
     if let Err(err) = original_save::write_header_in_place(&existing_path, &header) {
         eprintln!(
             "[SG_SAVE] failed to update original save header {}: {err:#}",
             existing_path.display()
         );
+    }
+}
+
+#[cfg(test)]
+mod save_metadata_persistence_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn test_project_dir() -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "siglus-save-metadata-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn metadata_updates_do_not_create_or_revalidate_empty_slots() {
+        let project_dir = test_project_dir();
+        let path = slot_path_with_counts(&project_dir, false, 2, 10, 0);
+        let mut slots = vec![SaveSlotState::default(); 3];
+        slots[2].exist = true;
+        slots[2].comment = "must not create a save".into();
+
+        persist_slot_with_counts(&project_dir, false, 10, 0, &mut slots, 2);
+        assert!(!path.exists());
+        assert!(!slots[2].exist);
+
+        original_save::write_slot_file(&path, &SaveSlotState::default()).unwrap();
+        let placeholder = fs::read(&path).unwrap();
+        slots[2].exist = true;
+        slots[2].comment = "must not revive a placeholder".into();
+
+        persist_slot_with_counts(&project_dir, false, 10, 0, &mut slots, 2);
+        assert!(!slots[2].exist);
+        assert_eq!(fs::read(&path).unwrap(), placeholder);
+        fs::remove_dir_all(project_dir).unwrap();
+    }
+
+    #[test]
+    fn metadata_updates_preserve_existing_save_payload() {
+        let project_dir = test_project_dir();
+        let path = slot_path_with_counts(&project_dir, false, 2, 10, 0);
+        let mut saved = SaveSlotState {
+            exist: true,
+            year: 2026,
+            month: 9,
+            day: 16,
+            comment: "old".into(),
+            ..SaveSlotState::default()
+        };
+        saved.values.insert(4, 10);
+        let env = original_save::OriginalLocalSaveEnvelope::from_slot_with_streams(
+            &saved,
+            vec![0x5a; 512],
+            vec![0xa5; 64],
+        );
+        original_save::write_local_save_file(&path, &saved, &env).unwrap();
+        let mut header = original_save::read_header_from_path(&path).unwrap();
+        header.comment2 = "preserve me".into();
+        original_save::write_header_in_place(&path, &header).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        saved.comment = "updated".into();
+        saved.values.insert(4, 99);
+        let mut slots = vec![SaveSlotState::default(); 3];
+        slots[2] = saved;
+        persist_slot_with_counts(&project_dir, false, 10, 0, &mut slots, 2);
+
+        let after = fs::read(&path).unwrap();
+        let updated = original_save::read_header_from_path(&path).unwrap();
+        assert_eq!(updated.comment, "updated");
+        assert_eq!(updated.comment2, "preserve me");
+        assert_eq!(updated.flag[4], 99);
+        assert_eq!(updated.data_size, header.data_size);
+        assert_eq!(
+            &after[original_save::SAVE_HEADER_SIZE..],
+            &before[original_save::SAVE_HEADER_SIZE..]
+        );
+        fs::remove_dir_all(project_dir).unwrap();
     }
 }
 
@@ -2394,15 +2643,7 @@ fn delete_slot(
 ) -> bool {
     ensure_slot_loaded_with_counts(project_dir, quick, save_cnt, quick_cnt, slots, idx);
     let existed = slots.get(idx).map(|s| s.exist).unwrap_or(false);
-    let mut deleted = SaveSlotState {
-        header_cache_valid: true,
-        ..Default::default()
-    };
-    // tnm_delete_save_file() clears the cache, then the next existence check
-    // observes the missing file. We already know the deletion result here, so
-    // retain the equivalent negative-cache state directly.
-
-    *ensure_slot(slots, idx) = deleted;
+    *ensure_slot(slots, idx) = SaveSlotState::default();
     let path = slot_path_with_counts(project_dir, quick, idx, save_cnt, quick_cnt);
     remove_game_file(&path);
     remove_thumb_file(project_dir, save_cnt, quick_cnt, quick, thumb_config, idx);
@@ -2418,6 +2659,264 @@ fn capture_flags_path(image_path: &Path) -> PathBuf {
         .unwrap_or_else(|| "siglus_flags".to_string());
     p.set_extension(ext);
     p
+}
+
+pub(crate) struct PendingCaptureFile {
+    id: u64,
+    save: bool,
+    extension: String,
+    params: Vec<Value>,
+}
+
+fn capture_file_name(file_name: &str, extension: &str) -> String {
+    if file_name
+        .to_ascii_lowercase()
+        .ends_with(&format!(".{extension}"))
+    {
+        file_name.to_string()
+    } else {
+        format!("{file_name}.{extension}")
+    }
+}
+
+fn capture_file_path(ctx: &CommandContext, file_name: &str, extension: &str) -> PathBuf {
+    save_dir(&ctx.project_dir).join(capture_file_name(file_name, extension))
+}
+
+fn save_capture_file(
+    ctx: &CommandContext,
+    path: &Path,
+    extension: &str,
+    params: &[Value],
+) -> Result<bool> {
+    let Some(img) = ctx.globals.syscom.capture_buffer.as_ref() else {
+        return Ok(false);
+    };
+    if extension == "bmp" {
+        write_capture_bmp(path, img, ctx, params)?;
+    } else if extension == "png" && named_i64(params, 4, 0) <= 0 {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let Some(buf) = image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()) else {
+            anyhow::bail!("invalid rgba capture buffer");
+        };
+        buf.save_with_format(path, image::ImageFormat::Png)?;
+        mark_game_file_written(path);
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn load_capture_file(ctx: &mut CommandContext, path: &Path, params: &[Value]) -> Result<bool> {
+    let result = crate::resource::read_file_bytes(path)
+        .and_then(|bytes| crate::runtime::capture_flags::decode_bmp(&bytes));
+    let (flags, strings) = match result {
+        Ok(values) => values,
+        Err(error) => {
+            // Older Rust versions wrote a sidecar. A missing or malformed
+            // sidecar is not success merely because the image exists.
+            match load_capture_flags_sidecar(path) {
+                Some(values) => values,
+                None => {
+                    log::warn!("capture metadata read failed {}: {error:#}", path.display());
+                    return Ok(false);
+                }
+            }
+        }
+    };
+    if let Some(form) = named_element(params, 2).and_then(|e| e.first().copied()) {
+        let start = named_i64(params, 3, 0).max(0) as usize;
+        let requested = named_i64(params, 4, 0).max(0) as usize;
+        if let Some(list) = ctx.globals.int_lists.get_mut(&(form as u32)) {
+            let count = requested
+                .min(flags.len())
+                .min(list.len().saturating_sub(start));
+            if count != 0 {
+                list[start..start + count].copy_from_slice(&flags[..count]);
+            }
+        }
+    }
+    if let Some(form) = named_element(params, 5).and_then(|e| e.first().copied()) {
+        let start = named_i64(params, 6, 0).max(0) as usize;
+        let requested = named_i64(params, 7, 0).max(0) as usize;
+        if let Some(list) = ctx.globals.str_lists.get_mut(&(form as u32)) {
+            let count = requested
+                .min(strings.len())
+                .min(list.len().saturating_sub(start));
+            if count != 0 {
+                list[start..start + count].clone_from_slice(&strings[..count]);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn dispatch_capture_file(ctx: &mut CommandContext, params: &[Value], save: bool) -> Result<()> {
+    let file_name = params.first().and_then(Value::as_str).unwrap_or("");
+    let extension = params
+        .get(1)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(extension.as_str(), "bmp" | "png")
+        || (!save && extension != "bmp")
+        || (save && extension == "png" && named_i64(params, 4, 0) > 0)
+    {
+        ctx.push(Value::Int(0));
+        return Ok(());
+    }
+    let path = capture_file_path(ctx, file_name, &extension);
+    if named_i64(params, 0, 0) != 0 {
+        if !ctx.platform.available() {
+            log::warn!("capture file dialog requested but this host has no file dialog service");
+            ctx.push(Value::Int(0));
+            return Ok(());
+        }
+        let title = params
+            .iter()
+            .find_map(|v| match v {
+                Value::NamedArg { id: 1, value } => value.as_str(),
+                _ => None,
+            })
+            .unwrap_or(if save { "Save capture" } else { "Load capture" })
+            .to_string();
+        let id = ctx.platform.next_id();
+        ctx.pending_capture_file = Some(PendingCaptureFile {
+            id,
+            save,
+            extension: extension.clone(),
+            params: params.to_vec(),
+        });
+        ctx.wait.wait_system_modal();
+        ctx.platform.request(
+            "siglus_capture_file",
+            &[
+                ("id", &id.to_string()),
+                ("save", if save { "1" } else { "0" }),
+                ("path", &path.to_string_lossy()),
+                ("extension", &extension),
+                ("title", &title),
+            ],
+        );
+        return Ok(());
+    }
+    let result = if save {
+        save_capture_file(ctx, &path, &extension, params)
+    } else {
+        load_capture_file(ctx, &path, params)
+    };
+    let ok = result.unwrap_or_else(|error| {
+        log::error!(
+            "capture file operation failed {}: {error:#}",
+            path.display()
+        );
+        false
+    });
+    ctx.push(Value::Int(i64::from(ok)));
+    Ok(())
+}
+
+pub(crate) fn complete_capture_file_dialog(
+    ctx: &mut CommandContext,
+    argument: &str,
+) -> Result<bool> {
+    let fields = crate::runtime::platform::parse_form(argument)
+        .ok_or_else(|| anyhow::anyhow!("invalid capture response encoding"))?;
+    let Some(id) = fields.get("id").and_then(|value| value.parse::<u64>().ok()) else {
+        return Ok(false);
+    };
+    if ctx.pending_capture_file.as_ref().map(|request| request.id) != Some(id) {
+        return Ok(false);
+    }
+    let request = ctx.pending_capture_file.take().expect("request id checked");
+    let path = fields
+        .get("path")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let result = match path {
+        Some(path) if request.save => {
+            save_capture_file(ctx, &path, &request.extension, &request.params)
+        }
+        Some(path) => load_capture_file(ctx, &path, &request.params),
+        None => Ok(false),
+    };
+    let ok = result.unwrap_or_else(|error| {
+        log::error!("capture dialog operation failed: {error:#}");
+        false
+    });
+    ctx.wait.finish_system_modal(Value::Int(i64::from(ok)));
+    Ok(true)
+}
+
+pub(crate) fn complete_host_dialog(
+    ctx: &mut CommandContext,
+    operation: &str,
+    argument: &str,
+) -> Result<bool> {
+    let Some(fields) = crate::runtime::platform::parse_form(argument) else {
+        return Ok(false);
+    };
+    let Some(id) = fields.get("id").and_then(|v| v.parse::<u64>().ok()) else {
+        return Ok(false);
+    };
+    if !ctx
+        .pending_host_dialog
+        .as_ref()
+        .is_some_and(|(pending_id, pending_op)| *pending_id == id && pending_op == operation)
+    {
+        return Ok(false);
+    }
+    // Cancel sends only the request ID. Apply edits atomically and only to
+    // the matching script wait, including when a previous dialog closes late.
+    match operation {
+        "siglus_font_config" => {
+            if let (Some(name), Some(bold), Some(decoration)) = (
+                fields.get("font").filter(|n| !n.trim().is_empty()),
+                fields.get("bold").and_then(|v| v.parse::<i64>().ok()),
+                fields.get("decoration").and_then(|v| v.parse::<i64>().ok()),
+            ) {
+                let st = &mut ctx.globals.syscom;
+                let decoration = crate::text_render::normalize_font_shadow_mode(decoration);
+                st.original_config.font_name = name.clone();
+                st.original_config.font_futoku = bold != 0;
+                st.original_config.font_shadow = decoration;
+                cfg_set_str(st, GET_FONT_NAME, name.clone());
+                cfg_set_int(st, GET_FONT_BOLD, i64::from(bold != 0));
+                cfg_set_int(st, GET_FONT_DECORATION, decoration);
+            }
+        }
+        "siglus_movie_config" => {
+            if let (Some(enabled), Some(volume)) = (
+                fields.get("enabled").and_then(|v| v.parse::<i64>().ok()),
+                fields.get("volume").and_then(|v| v.parse::<i64>().ok()),
+            ) {
+                set_sound_onoff_by_type(ctx, 4, enabled != 0);
+                set_sound_volume_by_type(ctx, 4, volume);
+                apply_audio_config(ctx);
+            }
+        }
+        _ => {}
+    }
+    ctx.pending_host_dialog = None;
+    ctx.input.clear_all();
+    ctx.script_input.clear_all();
+    ctx.wait.finish_system_modal(Value::Int(0));
+    Ok(true)
+}
+
+fn open_host_dialog(ctx: &mut CommandContext, operation: &str, fields: &[(&str, &str)]) -> bool {
+    if !ctx.platform.available() {
+        return false;
+    }
+    let id = ctx.platform.next_id();
+    ctx.pending_host_dialog = Some((id, operation.to_string()));
+    ctx.wait.wait_system_modal();
+    let id = id.to_string();
+    let mut request = vec![("id", id.as_str())];
+    request.extend_from_slice(fields);
+    ctx.platform.request(operation, &request)
 }
 
 fn named_i64(params: &[Value], id: i32, default: i64) -> i64 {
@@ -2440,106 +2939,106 @@ fn named_element(params: &[Value], id: i32) -> Option<Vec<i32>> {
     })
 }
 
-fn save_capture_flags_sidecar(ctx: &CommandContext, image_path: &Path, params: &[Value]) {
-    let Some(flag_chain) = named_element(params, 2) else {
-        return;
-    };
-    let Some(flag_form) = flag_chain.first().copied() else {
-        return;
-    };
-    let flag_index = named_i64(params, 3, 0).max(0) as usize;
-    let flag_cnt = named_i64(params, 4, 0).max(0) as usize;
-    let str_chain = named_element(params, 5);
-    let str_index = named_i64(params, 6, 0).max(0) as usize;
-    let str_cnt = named_i64(params, 7, 0).max(0) as usize;
-
-    let mut out = String::new();
-    out.push_str("version=1\n");
-    out.push_str(&format!("flag_cnt={flag_cnt}\n"));
-    if let Some(list) = ctx.globals.int_lists.get(&(flag_form as u32)) {
-        for i in 0..flag_cnt {
-            let v = list.get(flag_index + i).copied().unwrap_or(0);
-            out.push_str(&format!("flag.{i}={v}\n"));
+fn parse_capture_flags_sidecar(data: &str) -> Option<(Vec<i64>, Vec<String>)> {
+    let mut fields = std::collections::HashMap::new();
+    for line in data.lines() {
+        let (key, value) = line.split_once('=')?;
+        if fields.insert(key, value).is_some() {
+            return None;
         }
     }
-    if let Some(str_form) = str_chain.and_then(|v| v.first().copied()) {
-        out.push_str(&format!("str_cnt={str_cnt}\n"));
-        if let Some(list) = ctx.globals.str_lists.get(&(str_form as u32)) {
-            for i in 0..str_cnt {
-                let v = list.get(str_index + i).cloned().unwrap_or_default();
-                out.push_str(&format!("str.{i}={}\n", escape_str(&v)));
+    if fields.get("version").copied() != Some("1") {
+        return None;
+    }
+    let flags: usize = fields.get("flag_cnt")?.parse().ok()?;
+    let strings: usize = fields.get("str_cnt").copied().unwrap_or("0").parse().ok()?;
+    // Bound allocations by actual records, not an untrusted count.
+    if flags.checked_add(strings)? > fields.len() {
+        return None;
+    }
+    let mut flag_values = Vec::with_capacity(flags);
+    for index in 0..flags {
+        flag_values.push(
+            fields
+                .get(format!("flag.{index}").as_str())?
+                .parse::<i64>()
+                .ok()?,
+        );
+    }
+    let mut string_values = Vec::with_capacity(strings);
+    for index in 0..strings {
+        let value = fields.get(format!("str.{index}").as_str())?;
+        let mut chars = value.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' && !matches!(chars.next(), Some('n' | 'r' | 't' | '\\')) {
+                return None;
             }
         }
+        string_values.push(unescape_str(value));
     }
-    if let Some(parent) = image_path.parent() {
-        let _ = fs::create_dir_all(parent);
+    let expected = 2 + usize::from(fields.contains_key("str_cnt")) + flags + strings;
+    if fields.len() != expected {
+        return None;
     }
-    let sidecar = capture_flags_path(image_path);
-    if fs::write(&sidecar, out).is_ok() {
-        mark_game_file_written(&sidecar);
-    }
+    Some((flag_values, string_values))
 }
 
-fn load_capture_flags_sidecar(
-    ctx: &mut CommandContext,
-    image_path: &Path,
-    params: &[Value],
-) -> bool {
-    let path = capture_flags_path(image_path);
-    let Ok(data) = crate::resource::read_file_to_string(&path) else {
-        return crate::resource::game_file_exists(image_path);
+fn load_capture_flags_sidecar(image_path: &Path) -> Option<(Vec<i64>, Vec<String>)> {
+    if !crate::resource::game_file_exists(image_path) {
+        return None;
+    }
+    let data = crate::resource::read_file_to_string(&capture_flags_path(image_path)).ok()?;
+    parse_capture_flags_sidecar(&data)
+}
+
+fn write_msg_back(ctx: &CommandContext) {
+    let form_id = ctx.ids.form_global_msgbk;
+    if form_id == 0 {
+        return;
+    }
+    let Some(st) = ctx.globals.msgbk_forms.get(&form_id) else {
+        return;
     };
-    if let Some(flag_chain) = named_element(params, 2)
-        && let Some(flag_form) = flag_chain.first().copied()
-    {
-        let flag_index = named_i64(params, 3, 0).max(0) as usize;
-        let flag_cnt = named_i64(params, 4, 0).max(0) as usize;
-        let mut values = vec![0_i64; flag_cnt];
-        for line in data.lines() {
-            if let Some((k, v)) = line.split_once('=')
-                && let Some(i) = k
-                    .strip_prefix("flag.")
-                    .and_then(|x| x.parse::<usize>().ok())
-                && i < values.len()
-            {
-                values[i] = v.trim().parse::<i64>().unwrap_or(0);
+    let dir = save_dir(&ctx.project_dir);
+    let path = dir.join("msg_back.txt");
+
+    let mut out = String::new();
+    for idx in st.ordered_history_indices() {
+        let Some(entry) = st.history.get(idx) else {
+            continue;
+        };
+        out.push_str(&format!("-- entry {} --\n", idx));
+        if !entry.original_name.is_empty() || !entry.disp_name.is_empty() {
+            out.push_str("NAME: ");
+            out.push_str(&entry.disp_name);
+            out.push('\n');
+        }
+        if !entry.msg_str.is_empty() {
+            if entry.pct_flag {
+                out.push_str(&format!(
+                    "IMG: {} {} {}\n",
+                    entry.msg_str, entry.pct_pos_x, entry.pct_pos_y
+                ));
+            } else {
+                out.push_str("TEXT: ");
+                out.push_str(&entry.msg_str);
+                out.push('\n');
             }
         }
-        let list = ctx.globals.int_lists.entry(flag_form as u32).or_default();
-        if list.len() < flag_index + flag_cnt {
-            list.resize(flag_index + flag_cnt, 0);
+        for (koe_no, chara_no) in entry.koe_no_list.iter().zip(entry.chr_no_list.iter()) {
+            out.push_str(&format!("KOE: {} {}\n", koe_no, chara_no));
         }
-        for (i, v) in values.into_iter().enumerate() {
-            list[flag_index + i] = v;
+        if entry.scn_no >= 0 || entry.line_no >= 0 {
+            out.push_str(&format!("SCENE_LINE: {} {}\n", entry.scn_no, entry.line_no));
         }
+        out.push('\n');
     }
-    if let Some(str_chain) = named_element(params, 5)
-        && let Some(str_form) = str_chain.first().copied()
-    {
-        let str_index = named_i64(params, 6, 0).max(0) as usize;
-        let str_cnt = named_i64(params, 7, 0).max(0) as usize;
-        let mut values = vec![String::new(); str_cnt];
-        for line in data.lines() {
-            if let Some((k, v)) = line.split_once('=')
-                && let Some(i) = k.strip_prefix("str.").and_then(|x| x.parse::<usize>().ok())
-                && i < values.len()
-            {
-                values[i] = unescape_str(v);
-            }
-        }
-        let list = ctx.globals.str_lists.entry(str_form as u32).or_default();
-        if list.len() < str_index + str_cnt {
-            list.resize(str_index + str_cnt, String::new());
-        }
-        for (i, v) in values.into_iter().enumerate() {
-            list[str_index + i] = v;
-        }
+    if std::fs::write(&path, out).is_ok() {
+        mark_game_file_written(&path);
     }
-    true
 }
 
 fn open_msg_back_proc(ctx: &mut CommandContext) -> bool {
-    // Script calls bypass menu visibility but still require recorded history.
     if !ctx.can_open_msg_back() {
         return false;
     }
@@ -2580,7 +3079,7 @@ pub(crate) fn configured_save_count(ctx: &CommandContext, quick: bool) -> usize 
     ctx.tables
         .gameexe
         .as_ref()
-        .and_then(|cfg| keys.iter().find_map(|key| cfg.get_usize(key)))
+        .and_then(|cfg| keys.iter().find_map(|key| cfg.get_usize(*key)))
         .unwrap_or(default_count)
         .min(10000)
 }
@@ -2597,7 +3096,7 @@ fn configured_end_save_count(ctx: &CommandContext) -> usize {
         .min(10000)
 }
 
-fn resolve_save_no(ctx: &CommandContext, raw: i64) -> Option<(SaveKind, usize)> {
+pub(crate) fn resolve_save_no(ctx: &CommandContext, raw: i64) -> Option<(SaveKind, usize)> {
     let no = usize::try_from(raw).ok()?;
     let normal = configured_save_count(ctx, false);
     let quick = configured_save_count(ctx, true);
@@ -2612,7 +3111,7 @@ fn resolve_save_no(ctx: &CommandContext, raw: i64) -> Option<(SaveKind, usize)> 
     }
 }
 
-fn resolve_script_save_slot(
+pub(crate) fn resolve_script_save_slot(
     ctx: &CommandContext,
     quick: bool,
     raw: i64,
@@ -2624,7 +3123,7 @@ fn resolve_script_save_slot(
     (idx < configured_save_count(ctx, true)).then_some((SaveKind::Quick, idx))
 }
 
-fn runtime_save_kind(kind: SaveKind) -> RuntimeSaveKind {
+pub(crate) fn runtime_save_kind(kind: SaveKind) -> RuntimeSaveKind {
     match kind {
         SaveKind::Normal => RuntimeSaveKind::Normal,
         SaveKind::Quick => RuntimeSaveKind::Quick,
@@ -2673,6 +3172,9 @@ fn persist_save_slot(ctx: &mut CommandContext, kind: SaveKind, idx: usize) {
 }
 
 fn invalidate_save_slot(ctx: &mut CommandContext, kind: SaveKind, idx: usize) {
+    if kind == SaveKind::Quick {
+        ctx.globals.syscom.quick_save_slots_synced = false;
+    }
     if let Some(slot) = save_slots_mut(ctx, kind).get_mut(idx) {
         slot.header_cache_valid = false;
     }
@@ -2863,6 +3365,11 @@ fn open_system_menu_fallback(ctx: &mut CommandContext) {
         };
         buttons.push(fallback_button(label, 4));
     }
+    if fallback_feature_available(&ctx.globals.syscom.return_to_sel)
+        && ctx.last_selection_save().is_some()
+    {
+        buttons.push(fallback_button("前の選択肢に戻る / Previous Choice", 7));
+    }
     if fallback_feature_available(&ctx.globals.syscom.return_to_menu) {
         buttons.push(fallback_button("タイトルへ戻る / Return to Title", 5));
     }
@@ -2915,7 +3422,7 @@ fn open_save_load_fallback(
         open_fallback_notice(ctx, "No save slots are configured.", return_kind);
         return;
     }
-    let page_count = count.div_ceil(FALLBACK_SLOTS_PER_PAGE).max(1);
+    let page_count = ((count + FALLBACK_SLOTS_PER_PAGE - 1) / FALLBACK_SLOTS_PER_PAGE).max(1);
     let page = page.min(page_count - 1);
     let start = page * FALLBACK_SLOTS_PER_PAGE;
     let end = (start + FALLBACK_SLOTS_PER_PAGE).min(count);
@@ -3218,8 +3725,6 @@ fn open_config_other_fallback(ctx: &mut CommandContext) {
     let no_wipe = cfg_get_int(&ctx.globals.syscom, GET_NO_WIPE_ANIME_ONOFF, 0) != 0;
     let no_mwnd = cfg_get_int(&ctx.globals.syscom, GET_NO_MWND_ANIME_ONOFF, 0) != 0;
     let alert = cfg_get_int(&ctx.globals.syscom, GET_SAVELOAD_ALERT_ONOFF, 1) != 0;
-    let swap_ab = ctx.globals.syscom.original_config.joypad_swap_ab;
-    let swap_xy = ctx.globals.syscom.original_config.joypad_swap_xy;
     request_fallback_dialog(
         ctx,
         SyscomFallbackDialogKind::ConfigOther,
@@ -3227,15 +3732,13 @@ fn open_config_other_fallback(ctx: &mut CommandContext) {
         Some(SyscomFallbackDialogKind::ConfigRoot),
         "CONFIG - OTHER",
         format!(
-            "Wheel advances message: {}\nSkip unread message: {}\nAuto-hide cursor: {}\nDisable wipe animation: {}\nDisable window animation: {}\nSave/load confirmation: {}\nSwap controller A/B: {}\nSwap controller X/Y: {}",
+            "Wheel advances message: {}\nSkip unread message: {}\nAuto-hide cursor: {}\nDisable wipe animation: {}\nDisable window animation: {}\nSave/load confirmation: {}",
             fallback_onoff(wheel),
             fallback_onoff(unread),
             fallback_onoff(mouse_hide),
             fallback_onoff(no_wipe),
             fallback_onoff(no_mwnd),
             fallback_onoff(alert),
-            fallback_onoff(swap_ab),
-            fallback_onoff(swap_xy),
         ),
         vec![
             fallback_button("Mouse wheel message", 0),
@@ -3244,8 +3747,6 @@ fn open_config_other_fallback(ctx: &mut CommandContext) {
             fallback_button("Wipe animation", 3),
             fallback_button("Message-window animation", 4),
             fallback_button("Save/load confirmation", 5),
-            fallback_button("Controller A/B swap", 6),
-            fallback_button("Controller X/Y swap", 7),
             fallback_button("戻る / Back", FALLBACK_BACK),
         ],
     );
@@ -3284,10 +3785,12 @@ pub fn open_fallback_dialog(ctx: &mut CommandContext, kind: SyscomPendingProcKin
     match kind {
         SyscomPendingProcKind::OpenSyscomMenu => open_system_menu_fallback(ctx),
         SyscomPendingProcKind::OpenSave => {
+            sync_save_slots_from_disk(ctx, false);
             prepare_runtime_save_thumb_capture_with_priority(ctx, CAPTURE_PRIOR_SAVE);
             open_save_load_fallback(ctx, true, 0, None);
         }
         SyscomPendingProcKind::OpenLoad => {
+            sync_save_slots_from_disk(ctx, false);
             open_save_load_fallback(ctx, false, 0, None);
         }
         SyscomPendingProcKind::OpenConfigDialog
@@ -3318,6 +3821,7 @@ fn queue_fallback_pending_proc(
         leave_msgbk: false,
         save_id,
         save_tid: None,
+        script_result: false,
     });
     ctx.globals.syscom.fallback_dialog = None;
     ctx.globals.syscom.fallback_origin = None;
@@ -3385,6 +3889,7 @@ pub(crate) fn poll_fallback_dialog(ctx: &mut CommandContext) {
             }
             5 => queue_fallback_pending_proc(ctx, SyscomPendingProcKind::ReturnToMenu, true, 0),
             6 => queue_fallback_pending_proc(ctx, SyscomPendingProcKind::EndGame, true, 0),
+            7 => queue_fallback_pending_proc(ctx, SyscomPendingProcKind::ReturnToSel, true, 0),
             _ => close_fallback_dialog(ctx, false),
         },
         SyscomFallbackDialogKind::SaveMenu | SyscomFallbackDialogKind::LoadMenu => {
@@ -3409,7 +3914,7 @@ pub(crate) fn poll_fallback_dialog(ctx: &mut CommandContext) {
                         close_fallback_dialog(ctx, false);
                     }
                 }
-                slot @ 0.. => {
+                slot if slot >= 0 => {
                     let idx = slot as usize;
                     if idx >= configured_save_count(ctx, false) {
                         open_save_load_fallback(ctx, save, state.page, state.return_kind);
@@ -3655,14 +4160,6 @@ pub(crate) fn poll_fallback_dialog(ctx: &mut CommandContext) {
                     if current == 0 { 1 } else { 0 },
                 );
                 open_config_other_fallback(ctx);
-            } else if result == 6 {
-                ctx.globals.syscom.original_config.joypad_swap_ab =
-                    !ctx.globals.syscom.original_config.joypad_swap_ab;
-                open_config_other_fallback(ctx);
-            } else if result == 7 {
-                ctx.globals.syscom.original_config.joypad_swap_xy =
-                    !ctx.globals.syscom.original_config.joypad_swap_xy;
-                open_config_other_fallback(ctx);
             } else {
                 let origin = ctx.globals.syscom.fallback_origin;
                 open_config_root_fallback(ctx, origin);
@@ -3671,69 +4168,110 @@ pub(crate) fn poll_fallback_dialog(ctx: &mut CommandContext) {
     }
 }
 
-fn save_header_is_older(lhs: &SaveSlotState, rhs: &SaveSlotState) -> bool {
-    macro_rules! compare_field {
-        ($field:ident) => {
-            if lhs.$field < rhs.$field {
-                return true;
-            }
-            if lhs.$field > rhs.$field {
-                return false;
-            }
-        };
-    }
-
-    // S_tnm_save_header::operator< in the original engine compares the
-    // timestamp fields in this exact order (weekday is intentionally ignored),
-    // then title.  Equality also returns true, so a later slot wins ties.
-    compare_field!(year);
-    compare_field!(month);
-    compare_field!(day);
-    compare_field!(hour);
-    compare_field!(minute);
-    compare_field!(second);
-    compare_field!(millisecond);
-    lhs.title <= rhs.title
-}
-
-fn newest_slot_in_range(
-    slots: &[SaveSlotState],
-    start: i64,
-    cnt: i64,
-    configured_count: usize,
-) -> i64 {
-    if cnt <= 0 || configured_count == 0 {
+fn newest_slot(slots: &[SaveSlotState], params: &[Value]) -> i64 {
+    // NEW_NO means the most recent occupied save, not the first empty slot.
+    // The optional overload restricts the search to [start, start + count).
+    let (start, count) = if params.is_empty() {
+        (0, slots.len() as i64)
+    } else if params.len() == 2 {
+        (p_i64(params, 0), p_i64(params, 1))
+    } else {
         return -1;
-    }
-
-    // The original loops [start, start + cnt) but only accepts indices inside
-    // the configured save range.  Intersect first so malformed script input
-    // cannot force an unbounded loop or grow the Rust slot cache.
-    let end = start.saturating_add(cnt);
-    let lo = start.max(0).min(configured_count as i64);
-    let hi = end.max(0).min(configured_count as i64);
-    if hi <= lo {
-        return -1;
-    }
-
-    let mut newest_idx = -1i64;
-    let mut newest_slot: Option<&SaveSlotState> = None;
-    for idx in lo as usize..hi as usize {
-        let Some(slot) = slots.get(idx) else {
-            continue;
-        };
+    };
+    let end = start
+        .saturating_add(count.max(0))
+        .clamp(0, slots.len() as i64) as usize;
+    let start = start.clamp(0, slots.len() as i64) as usize;
+    let time = |slot: &SaveSlotState| {
+        [
+            slot.year,
+            slot.month,
+            slot.day,
+            slot.hour,
+            slot.minute,
+            slot.second,
+            slot.millisecond,
+        ]
+    };
+    let mut newest: Option<usize> = None;
+    for index in start..end {
+        let slot = &slots[index];
         if !slot.exist {
             continue;
         }
-        if newest_slot
-            .map(|current| save_header_is_older(current, slot))
-            .unwrap_or(true)
-        {
-            newest_idx = idx as i64;
-            newest_slot = Some(slot);
+        if newest.is_none_or(|previous| {
+            time(&slots[previous]) < time(slot)
+                || (time(&slots[previous]) == time(slot)
+                    && slots[previous]
+                        .title
+                        .encode_utf16()
+                        .cmp(slot.title.encode_utf16())
+                        .is_le())
+        }) {
+            newest = Some(index);
         }
     }
-    newest_idx
+    newest.map_or(-1, |index| index as i64)
+}
+
+#[cfg(test)]
+mod newest_slot_tests {
+    use super::*;
+
+    #[test]
+    fn newest_is_occupied_timestamp_order_not_first_free_slot() {
+        let slots = vec![
+            SaveSlotState {
+                exist: true,
+                year: 2025,
+                ..Default::default()
+            },
+            SaveSlotState::default(),
+            SaveSlotState {
+                exist: true,
+                year: 2026,
+                month: 1,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(newest_slot(&slots, &[]), 2);
+        assert_eq!(newest_slot(&slots, &[Value::Int(0), Value::Int(2)]), 0);
+        assert_eq!(newest_slot(&slots, &[Value::Int(1), Value::Int(1)]), -1);
+        assert_eq!(newest_slot(&slots, &[Value::Int(-1), Value::Int(2)]), 0);
+        assert_eq!(
+            newest_slot(&slots, &[Value::Int(i64::MAX), Value::Int(i64::MAX)]),
+            -1
+        );
+        assert_eq!(newest_slot(&slots, &[Value::Int(0), Value::Int(-1)]), -1);
+        assert_eq!(newest_slot(&[], &[]), -1);
+        assert_eq!(newest_slot(&vec![SaveSlotState::default(); 3], &[]), -1);
+    }
+
+    #[test]
+    fn equal_dates_follow_native_title_and_last_equal_slot_tie_break() {
+        let slots = vec![
+            SaveSlotState {
+                exist: true,
+                year: 2026,
+                title: "B".into(),
+                ..Default::default()
+            },
+            SaveSlotState {
+                exist: true,
+                year: 2026,
+                title: "A".into(),
+                ..Default::default()
+            },
+            SaveSlotState {
+                exist: true,
+                year: 2026,
+                title: "B".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(newest_slot(&slots, &[]), 2);
+        assert_eq!(newest_slot(&slots, &[Value::Int(0), Value::Int(2)]), 0);
+    }
 }
 
 fn slot_i64(slot: &SaveSlotState, op: i32) -> i64 {
@@ -3760,16 +4298,7 @@ fn slot_i64(slot: &SaveSlotState, op: i32) -> i64 {
 fn slot_str(slot: &SaveSlotState, op: i32) -> String {
     match op {
         GET_SAVE_TITLE | GET_QUICK_SAVE_TITLE => slot.title.clone(),
-        GET_SAVE_MESSAGE | GET_QUICK_SAVE_MESSAGE => {
-            // Older Rust saves could lose the short summary when the deferred
-            // auto-savepoint replaced it after PRINT. Display the retained page
-            // text in that case, without rewriting the user's save file.
-            if slot.message.is_empty() {
-                slot.full_message.clone()
-            } else {
-                slot.message.clone()
-            }
-        }
+        GET_SAVE_MESSAGE | GET_QUICK_SAVE_MESSAGE => slot.message.clone(),
         GET_SAVE_FULL_MESSAGE | GET_QUICK_SAVE_FULL_MESSAGE => slot.full_message.clone(),
         GET_SAVE_COMMENT | GET_QUICK_SAVE_COMMENT => slot.comment.clone(),
         GET_SAVE_APPEND_DIR | GET_QUICK_SAVE_APPEND_DIR => slot.append_dir.clone(),
@@ -3962,7 +4491,7 @@ fn chrkoe_route(
     for (index, state) in config.chrkoe.iter().enumerate() {
         if chara_lists
             .get(index)
-            .is_some_and(|numbers| numbers.contains(&chara_no))
+            .is_some_and(|numbers| numbers.iter().any(|number| *number == chara_no))
         {
             if !state.onoff {
                 onoff = false;
@@ -4062,7 +4591,7 @@ pub(crate) fn update_audio_routing(
         .collect();
     for (channel, state) in source_channels {
         let routed = pcmch_routed_volume(
-            config,
+            &config,
             chrkoe_lists.as_slice(),
             &state,
             all_total,
@@ -4082,7 +4611,7 @@ pub(crate) fn update_audio_routing(
     let koe_chara_no = ctx.globals.sound_routing.koe_chara_no;
     let koe_ex_flag = ctx.globals.sound_routing.koe_ex_flag;
     let (koe_chara_onoff, koe_chara_volume) =
-        chrkoe_route(config, chrkoe_lists.as_slice(), koe_chara_no);
+        chrkoe_route(&config, chrkoe_lists.as_slice(), koe_chara_no);
     let mut koe_buf_total = if koe_ex_flag {
         mul_raw(all_total, config.sound_user_volume[1])
     } else {
@@ -4212,7 +4741,7 @@ pub(crate) fn update_audio_routing(
         .collect();
     for (channel, state) in normal_channels {
         let routed = pcmch_routed_volume(
-            config,
+            &config,
             chrkoe_lists.as_slice(),
             &state,
             all_total,
@@ -4238,7 +4767,7 @@ pub(crate) fn update_audio_routing(
             .collect();
         for (channel, state) in sources {
             let routed = pcmch_routed_volume(
-                config,
+                &config,
                 chrkoe_lists.as_slice(),
                 &state,
                 all_total,
@@ -4298,7 +4827,7 @@ fn mark_game_file_written(path: &Path) {
 
 fn opaque_rgba(img: &RgbaImage) -> RgbaImage {
     let mut rgba = img.rgba.clone();
-    for px in rgba.as_chunks_mut::<4>().0.iter_mut() {
+    for px in rgba.chunks_exact_mut(4) {
         px[3] = 255;
     }
     RgbaImage {
@@ -4318,6 +4847,58 @@ fn write_rgba_png(path: &Path, img: &RgbaImage) -> Result<()> {
         anyhow::bail!("invalid rgba buffer for {}x{} image", img.width, img.height);
     };
     buf.save(path)?;
+    mark_game_file_written(path);
+    Ok(())
+}
+
+fn write_capture_bmp(
+    path: &Path,
+    img: &RgbaImage,
+    ctx: &CommandContext,
+    params: &[Value],
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let Some(buf) = image::RgbaImage::from_raw(img.width, img.height, img.rgba.clone()) else {
+        anyhow::bail!("invalid rgba capture buffer");
+    };
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(buf).write_to(
+        &mut std::io::Cursor::new(&mut bytes),
+        image::ImageOutputFormat::Bmp,
+    )?;
+    let flag_values = named_element(params, 2)
+        .and_then(|e| e.first().copied())
+        .and_then(|form| {
+            let start = named_i64(params, 3, 0).max(0) as usize;
+            let cnt = named_i64(params, 4, 0).max(0) as usize;
+            Some(
+                ctx.globals
+                    .int_lists
+                    .get(&(form as u32))
+                    .map(|v| v.iter().skip(start).take(cnt).copied().collect::<Vec<_>>())
+                    .unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default();
+    let str_values = named_element(params, 5)
+        .and_then(|e| e.first().copied())
+        .map(|form| {
+            let start = named_i64(params, 6, 0).max(0) as usize;
+            let cnt = named_i64(params, 7, 0).max(0) as usize;
+            ctx.globals
+                .str_lists
+                .get(&(form as u32))
+                .map(|v| v.iter().skip(start).take(cnt).cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    bytes.extend_from_slice(&crate::runtime::capture_flags::encode(
+        &flag_values,
+        &str_values,
+    ));
+    fs::write(path, bytes)?;
     mark_game_file_written(path);
     Ok(())
 }
@@ -4370,7 +4951,7 @@ fn write_rgba_bmp_top_down(path: &Path, img: &RgbaImage) -> Result<()> {
     push_u32_le(&mut out, 0);
     push_u32_le(&mut out, 0);
 
-    for px in img.rgba.as_chunks::<4>().0.iter() {
+    for px in img.rgba.chunks_exact(4) {
         out.push(px[2]);
         out.push(px[1]);
         out.push(px[0]);
@@ -4424,10 +5005,8 @@ fn blend_tweet_overlay_fullscreen(base: &mut RgbaImage, overlay: &RgbaImage) {
     let scaled = resize_rgba(overlay, base.width, base.height);
     for (dst, src) in base
         .rgba
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(scaled.rgba.as_chunks::<4>().0.iter())
+        .chunks_exact_mut(4)
+        .zip(scaled.rgba.chunks_exact(4))
     {
         let alpha = u32::from(src[3]);
         if alpha == 0 {
@@ -4457,7 +5036,7 @@ pub fn capture_for_tweet(ctx: &mut CommandContext) -> Result<RgbaImage> {
 
     match ctx.images.load_g00(&overlap_name, 0) {
         Ok(image_id) => {
-            if let Some(overlay) = ctx.images.get(&image_id).map(|image| (*image).clone()) {
+            if let Some(overlay) = ctx.images.get(image_id).map(|image| (**image).clone()) {
                 blend_tweet_overlay_fullscreen(&mut capture, &overlay);
             }
         }
@@ -4514,38 +5093,17 @@ fn font_exists(project_dir: &Path, name: &str) -> bool {
         return true;
     }
 
-    let name_lower = name.to_ascii_lowercase();
-    for font_dir in [project_dir.join("font"), project_dir.join("fonts")] {
-        let Some(font_dir) = crate::resource::resolve_game_path(&font_dir).ok().flatten() else {
-            continue;
-        };
-        let Ok(entries) = fs::read_dir(font_dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if ext != "ttf" && ext != "otf" && ext != "ttc" {
-                continue;
-            }
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if stem == name_lower {
-                return true;
-            }
-        }
+    let target = crate::text_render::normalized_font_name(name);
+    if target.is_empty() {
+        return false;
     }
-    false
+    crate::text_render::project_font_paths(project_dir).any(|path| {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| crate::text_render::normalized_font_name(stem) == target)
+    }) || crate::text_render::project_font_names(project_dir)
+        .iter()
+        .any(|face| crate::text_render::normalized_font_name(face) == target)
 }
 
 pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Result<bool> {
@@ -4555,28 +5113,8 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
     let op = call.op;
     let params = call.params;
 
-    // eng_syscom.cpp::tnm_syscom_read_skip_is_enable() also gates read skip
-    // on the current message's committed read flag unless unread-skip is on.
-    if op == CHECK_READ_SKIP_ENABLE {
-        ctx.push(Value::Int(if ctx.runtime_read_skip_is_enable() {
-            1
-        } else {
-            0
-        }));
-        return Ok(true);
-    }
-    if matches!(
-        op,
-        SET_READ_SKIP_ONOFF_FLAG | SET_READ_SKIP_ENABLE_FLAG | SET_READ_SKIP_EXIST_FLAG
-    ) {
-        let value = p_bool(params, 0);
-        match op {
-            SET_READ_SKIP_ONOFF_FLAG => ctx.globals.syscom.read_skip.onoff = value,
-            SET_READ_SKIP_ENABLE_FLAG => ctx.globals.syscom.read_skip.enable = value,
-            SET_READ_SKIP_EXIST_FLAG => ctx.globals.syscom.read_skip.exist = value,
-            _ => unreachable!(),
-        }
-        ctx.runtime_update_read_skip_menu();
+    if op == SET_READ_SKIP_ONOFF_FLAG {
+        ctx.globals.syscom.read_skip.onoff = p_bool(params, 0) && ctx.read_skip_enabled();
         ctx.push(Value::Int(0));
         return Ok(true);
     }
@@ -4587,15 +5125,8 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.push(Value::Int(v));
             return Ok(true);
         }
-        if let Some(v) = get_toggle_get(op, st) {
-            let available = match op {
-                CHECK_HIDE_MWND_ENABLE => ctx.menu_conditions().hide_mwnd,
-                CHECK_MSG_BACK_ENABLE => ctx.menu_conditions().msg_back,
-                CHECK_RETURN_TO_SEL_ENABLE => ctx.menu_conditions().return_to_sel,
-                CHECK_SAVE_ENABLE => ctx.menu_conditions().save,
-                _ => true,
-            };
-            ctx.push(Value::Int(if available { v } else { 0 }));
+        if let Some(v) = get_toggle_get(op, ctx) {
+            ctx.push(Value::Int(v));
             return Ok(true);
         }
     }
@@ -4632,6 +5163,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 leave_msgbk: false,
                 save_id: 0,
                 save_tid: None,
+                script_result: false,
             });
             ctx.globals.syscom.last_menu_call = CALL_SYSCOM_MENU;
             return Ok(true);
@@ -4694,9 +5226,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         }
         INIT_SYSCOM_FLAG => {
             init_menu_flags(ctx);
-            ctx.globals.syscom.msg_back_resume_depth = None;
             ctx.globals.syscom.msg_back_open = false;
-            ctx.runtime_update_read_skip_menu();
         }
         OPEN_MSG_BACK => {
             if open_msg_back_proc(ctx) {
@@ -4708,12 +5238,12 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                     leave_msgbk: false,
                     save_id: 0,
                     save_tid: None,
+                    script_result: false,
                 });
             }
             ctx.globals.syscom.last_menu_call = OPEN_MSG_BACK;
         }
         CLOSE_MSG_BACK => {
-            ctx.globals.syscom.msg_back_resume_depth = None;
             ctx.globals.syscom.msg_back_open = false;
             ctx.globals.syscom.msg_back_proc_initialized = false;
             ctx.globals.syscom.last_menu_call = CLOSE_MSG_BACK;
@@ -4727,28 +5257,14 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 leave_msgbk: false,
                 save_id: 0,
                 save_tid: None,
+                script_result: false,
             });
             ctx.globals.syscom.last_menu_call = RETURN_TO_SEL;
             ctx.globals.syscom.menu_open = false;
+            ctx.request_proc_boundary(crate::runtime::ProcKind::Script);
         }
         RETURN_TO_MENU => {
-            let leave_msgbk = params
-                .iter()
-                .find(|v| v.named_id() == Some(0))
-                .and_then(Value::as_i64)
-                .unwrap_or(0)
-                != 0;
-            ctx.globals.syscom.pending_proc = Some(SyscomPendingProc {
-                kind: SyscomPendingProcKind::ReturnToMenu,
-                warning: p_bool(params, 0),
-                se_play: p_bool(params, 1),
-                fade_out: p_bool(params, 2),
-                leave_msgbk,
-                save_id: 0,
-                save_tid: None,
-            });
-            ctx.globals.syscom.last_menu_call = RETURN_TO_MENU;
-            ctx.globals.syscom.menu_open = false;
+            request_return_to_menu(ctx, params);
         }
         END_GAME => {
             ctx.globals.syscom.pending_proc = Some(SyscomPendingProc {
@@ -4759,6 +5275,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 leave_msgbk: false,
                 save_id: 0,
                 save_tid: None,
+                script_result: false,
             });
             ctx.globals.syscom.last_menu_call = END_GAME;
             ctx.globals.syscom.menu_open = false;
@@ -4777,10 +5294,10 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 // not inherit a preceding EXKOE/other-character voice.
                 crate::runtime::forms::global::remember_global_koe(ctx, koe_no, chara_no, false);
                 let append_dir = ctx.globals.append_dir.clone();
-                let jitan_rate = ctx.koe_jitan_rate(None, true);
+                let rate = ctx.koe_jitan_rate(None, true);
                 if let Err(err) = {
                     let (koe, audio) = (&mut ctx.koe, &mut ctx.audio);
-                    koe.play_koe_no_with_rate(audio, koe_no, &append_dir, jitan_rate)
+                    koe.play_koe_no_with_rate(audio, koe_no, &append_dir, rate)
                 } {
                     log::error!(
                         "SYSCOM.REPLAY_KOE failed koe_no={koe_no} chara_no={chara_no}: {err:#}"
@@ -4829,114 +5346,56 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             return Ok(true);
         }
         SET_TOTAL_PLAY_TIME => {
-            ctx.globals.syscom.total_play_time = p_i64(params, 0);
+            ctx.globals.syscom.total_play_time = if params.len() == 5 {
+                let [day, hour, minute, second, millis] =
+                    std::array::from_fn(|index| i64::from(p_i64(params, index) as i32));
+                (((day * 24 + hour) * 60 + minute) * 60 + second) * 1_000 + millis
+            } else {
+                p_i64(params, 0)
+            };
             write_global_save(ctx);
         }
         CALL_SAVE_MENU => {
+            sync_save_slots_from_disk(ctx, false);
             prepare_runtime_save_thumb_capture_with_priority(ctx, CAPTURE_PRIOR_SAVE);
             set_syscom_pending_proc(ctx, SyscomPendingProcKind::OpenSave);
             ctx.globals.syscom.last_menu_call = CALL_SAVE_MENU;
             return Ok(true);
         }
         CALL_LOAD_MENU => {
+            sync_save_slots_from_disk(ctx, false);
             set_syscom_pending_proc(ctx, SyscomPendingProcKind::OpenLoad);
             ctx.globals.syscom.last_menu_call = CALL_LOAD_MENU;
             return Ok(true);
         }
-        SAVE => {
+        SAVE | QUICK_SAVE => {
             let raw = p_i64(params, 0);
-            let address = resolve_save_no(ctx, raw);
-            let idx = usize::try_from(raw).unwrap_or(usize::MAX);
-            let warning = p_bool(params, 1);
-            let ok = address.is_some() && local_save_available(ctx);
-            if ok
-                && !request_confirmed_save_or_load(
-                    ctx,
-                    SyscomPendingProcKind::Save,
-                    idx,
-                    warning,
-                    true,
-                )
-                && ok
-            {
-                menu_save_slot(ctx, false, idx);
-            }
-            ctx.globals.syscom.last_menu_call = SAVE;
-            ctx.push(Value::Int(if ok { 1 } else { 0 }));
+            let quick = op == QUICK_SAVE;
+            let kind = if quick { SyscomPendingProcKind::QuickSave } else { SyscomPendingProcKind::Save };
+            let address = resolve_script_save_slot(ctx, quick, raw);
+            queue_slot_save(ctx, kind, raw, address, params.get(1..).unwrap_or_default());
+            ctx.globals.syscom.last_menu_call = op;
             return Ok(true);
         }
-        LOAD => {
+        LOAD | QUICK_LOAD => {
             let raw = p_i64(params, 0);
-            let address = resolve_save_no(ctx, raw);
-            let idx = usize::try_from(raw).unwrap_or(usize::MAX);
-            let warning = p_bool(params, 1);
-            let ok = address
-                .map(|(kind, index)| local_save_file_exists(ctx, kind, index))
-                .unwrap_or(false);
-            if ok
-                && !request_confirmed_save_or_load(
-                    ctx,
-                    SyscomPendingProcKind::Load,
-                    idx,
-                    warning,
-                    false,
-                )
+            let quick = op == QUICK_LOAD;
+            if resolve_script_save_slot(ctx, quick, raw)
+                .is_some_and(|(kind, index)| local_save_file_exists(ctx, kind, index))
             {
-                menu_load_slot(ctx, false, idx);
+                let kind = if quick { SyscomPendingProcKind::QuickLoad } else { SyscomPendingProcKind::Load };
+                queue_slot_load(ctx, kind, raw, params.get(1..).unwrap_or_default());
             }
-            ctx.globals.syscom.last_menu_call = LOAD;
-        }
-        QUICK_SAVE => {
-            let idx = p_i64(params, 0).max(0) as usize;
-            let warning = p_bool(params, 1);
-            let ok = idx < configured_save_count(ctx, true) && local_save_available(ctx);
-            if ok
-                && !request_confirmed_save_or_load(
-                    ctx,
-                    SyscomPendingProcKind::QuickSave,
-                    idx,
-                    warning,
-                    true,
-                )
-                && ok
-            {
-                menu_save_slot(ctx, true, idx);
-            }
-            ctx.globals.syscom.last_menu_call = QUICK_SAVE;
-            ctx.push(Value::Int(if ok { 1 } else { 0 }));
-            return Ok(true);
-        }
-        QUICK_LOAD => {
-            let idx = p_i64(params, 0).max(0) as usize;
-            let warning = p_bool(params, 1);
-            let ok = idx < configured_save_count(ctx, true)
-                && local_save_file_exists(ctx, SaveKind::Quick, idx);
-            if ok
-                && !request_confirmed_save_or_load(
-                    ctx,
-                    SyscomPendingProcKind::QuickLoad,
-                    idx,
-                    warning,
-                    false,
-                )
-            {
-                menu_load_slot(ctx, true, idx);
-            }
-            ctx.globals.syscom.last_menu_call = QUICK_LOAD;
+            ctx.globals.syscom.last_menu_call = op;
         }
         END_SAVE => {
-            // C++ `END_SAVE(warning, se_play)` always targets
-            // save_cnt + quick_save_cnt; it has no script-supplied index.
-            let _warning = p_bool(params, 0);
-            let ok = request_end_save(ctx);
-            ctx.push(Value::Int(if ok { 1 } else { 0 }));
+            queue_slot_save(ctx, SyscomPendingProcKind::EndSave, 0, Some((SaveKind::End, 0)), params);
             return Ok(true);
         }
         END_LOAD => {
-            // C++ `END_LOAD(warning, se_play, fade_out)` loads the single end-save
-            // slot at save_cnt + quick_save_cnt.
             if local_save_file_exists(ctx, SaveKind::End, 0) {
-                ctx.request_runtime_load(RuntimeSaveKind::End, 0);
+                let slot = configured_save_count(ctx, false) + configured_save_count(ctx, true);
+                queue_slot_load(ctx, SyscomPendingProcKind::Load, slot as i64, params);
             }
             ctx.globals.syscom.last_menu_call = END_LOAD;
         }
@@ -4950,19 +5409,16 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             return Ok(true);
         }
         INNER_LOAD => {
-            let idx = p_i64(params, 0).max(0) as usize;
+            let raw = p_i64(params, 0);
             ctx.globals.syscom.last_menu_call = INNER_LOAD;
-            let exists = ctx
-                .globals
-                .syscom
-                .inner_save_streams
-                .get(idx)
-                .map(|s| !s.is_empty())
-                .unwrap_or(false);
+            let exists = usize::try_from(raw).ok()
+                .and_then(|idx| ctx.globals.syscom.inner_save_streams.get(idx))
+                .is_some_and(|stream| !stream.is_empty());
             if exists {
-                ctx.request_runtime_load(RuntimeSaveKind::Inner, idx);
+                queue_slot_load(ctx, SyscomPendingProcKind::InnerLoad, raw, params.get(1..).unwrap_or_default());
+            } else {
+                ctx.push(Value::Int(0));
             }
-            ctx.push(Value::Int(if exists { 1 } else { 0 }));
             return Ok(true);
         }
         CLEAR_INNER_SAVE => {
@@ -5029,15 +5485,23 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             return Ok(true);
         }
         MSG_BACK_LOAD => {
-            let tid = ctx.globals.syscom.msg_back_load_tid;
-            request_backlog_load(
-                ctx,
-                tid,
-                p_bool(params, 0),
-                p_bool(params, 1),
-                p_bool(params, 2),
-            );
+            if !ctx.has_backlog_save(ctx.globals.syscom.msg_back_load_tid) {
+                ctx.push(Value::Int(0));
+                return Ok(true);
+            }
+            let proc = SyscomPendingProc {
+                kind: SyscomPendingProcKind::BacklogLoad,
+                warning: p_bool(params, 0) && saveload_alert_on(ctx),
+                se_play: p_bool(params, 1),
+                fade_out: p_bool(params, 2),
+                leave_msgbk: false,
+                save_id: 0,
+                save_tid: Some(ctx.globals.syscom.msg_back_load_tid),
+                script_result: false,
+            };
+            queue_script_save_load(ctx, proc);
             ctx.globals.syscom.last_menu_call = MSG_BACK_LOAD;
+            write_msg_back(ctx);
         }
         GET_SAVE_CNT => {
             let v = configured_save_count(ctx, false) as i64;
@@ -5051,51 +5515,19 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         }
         GET_SAVE_NEW_NO => {
             sync_save_slots_from_disk(ctx, false);
-            let save_cnt = configured_save_count(ctx, false);
-            let v = match params.len() {
-                0 => newest_slot_in_range(
-                    &ctx.globals.syscom.save_slots,
-                    0,
-                    save_cnt as i64,
-                    save_cnt,
-                ),
-                2 => newest_slot_in_range(
-                    &ctx.globals.syscom.save_slots,
-                    p_i64(params, 0),
-                    p_i64(params, 1),
-                    save_cnt,
-                ),
-                _ => -1,
-            };
+            let v = newest_slot(&ctx.globals.syscom.save_slots, params);
             ctx.push(Value::Int(v));
             return Ok(true);
         }
         GET_QUICK_SAVE_NEW_NO => {
             sync_save_slots_from_disk(ctx, true);
-            let quick_cnt = configured_save_count(ctx, true);
-            let v = match params.len() {
-                0 => newest_slot_in_range(
-                    &ctx.globals.syscom.quick_save_slots,
-                    0,
-                    quick_cnt as i64,
-                    quick_cnt,
-                ),
-                2 => newest_slot_in_range(
-                    &ctx.globals.syscom.quick_save_slots,
-                    p_i64(params, 0),
-                    p_i64(params, 1),
-                    quick_cnt,
-                ),
-                _ => -1,
-            };
+            let v = newest_slot(&ctx.globals.syscom.quick_save_slots, params);
             ctx.push(Value::Int(v));
             return Ok(true);
         }
         GET_SAVE_EXIST | GET_SAVE_YEAR | GET_SAVE_MONTH | GET_SAVE_DAY | GET_SAVE_WEEKDAY
         | GET_SAVE_HOUR | GET_SAVE_MINUTE | GET_SAVE_SECOND | GET_SAVE_MILLISECOND => {
-            let value = resolve_save_no(ctx, p_i64(params, 0))
-                .map(|(kind, idx)| slot_i64(load_save_slot(ctx, kind, idx), op))
-                .unwrap_or(0);
+            let value = resolve_save_no(ctx,p_i64(params,0)).map(|(kind,idx)| slot_i64(load_save_slot(ctx,kind,idx),op)).unwrap_or_default();
             ctx.push(Value::Int(value));
             return Ok(true);
         }
@@ -5105,65 +5537,138 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         | GET_SAVE_COMMENT
         | GET_SAVE_APPEND_DIR
         | GET_SAVE_APPEND_NAME => {
-            let value = resolve_save_no(ctx, p_i64(params, 0))
-                .map(|(kind, idx)| slot_str(load_save_slot(ctx, kind, idx), op))
-                .unwrap_or_default();
+            let value = resolve_save_no(ctx,p_i64(params,0)).map(|(kind,idx)| slot_str(load_save_slot(ctx,kind,idx),op)).unwrap_or_default();
             ctx.push(Value::Str(value));
             return Ok(true);
         }
         SET_SAVE_COMMENT => {
-            if let Some((kind, idx)) = resolve_save_no(ctx, p_i64(params, 0)) {
-                let slot = load_save_slot(ctx, kind, idx);
-                if slot.exist {
-                    slot.comment = params
-                        .get(1)
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    persist_save_slot(ctx, kind, idx);
-                }
+            let idx = p_i64(params, 0).max(0) as usize;
+            let comment = params
+                .get(1)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let slot = ensure_slot(&mut ctx.globals.syscom.save_slots, idx);
+            slot.exist = true;
+            slot.comment = comment;
+            {
+                let save_cnt = configured_save_count(ctx, false);
+                let quick_cnt = configured_save_count(ctx, true);
+                persist_slot_with_counts(
+                    &ctx.project_dir,
+                    false,
+                    save_cnt,
+                    quick_cnt,
+                    &mut ctx.globals.syscom.save_slots,
+                    idx,
+                );
             }
-            return Ok(true);
         }
         GET_SAVE_VALUE => {
-            let Some(Value::Element(chain)) = params.get(1).map(Value::unwrap_named) else {
-                return Ok(true);
-            };
-            let Some(&form_id) = chain.first() else {
-                return Ok(true);
-            };
-            let start = p_i64(params, 2).max(0) as usize;
-            let count = (p_i64(params, 3).max(0) as usize).min(original_save::SAVE_FLAG_MAX_CNT);
-            if let Some(values) = read_save_flag_values(ctx, false, p_i64(params, 0), count) {
-                let list = ctx.globals.int_lists.entry(form_id as u32).or_default();
-                if list.len() < start + count {
-                    list.resize(start + count, 0);
-                }
-                list[start..start + count].copy_from_slice(&values);
+            let idx = p_i64(params, 0).max(0) as usize;
+            {
+                let save_cnt = configured_save_count(ctx, false);
+                let quick_cnt = configured_save_count(ctx, true);
+                ensure_slot_loaded_with_counts(
+                    &ctx.project_dir,
+                    false,
+                    save_cnt,
+                    quick_cnt,
+                    &mut ctx.globals.syscom.save_slots,
+                    idx,
+                );
             }
+            if let Some(Value::Element(chain)) = params.get(1).map(|v| v.unwrap_named()) {
+                let Some(form_id) = chain.first().copied() else {
+                    ctx.push(Value::Int(0));
+                    return Ok(true);
+                };
+                let flag_index = p_i64(params, 2).max(0) as usize;
+                let flag_cnt = p_i64(params, 3).max(0) as usize;
+                let values: Vec<i64> = (0..flag_cnt)
+                    .map(|i| {
+                        ctx.globals
+                            .syscom
+                            .save_slots
+                            .get(idx)
+                            .and_then(|s| s.values.get(&(i as i32)).copied())
+                            .unwrap_or(0)
+                    })
+                    .collect();
+                let list = ctx.globals.int_lists.entry(form_id as u32).or_default();
+                if list.len() < flag_index + flag_cnt {
+                    list.resize(flag_index + flag_cnt, 0);
+                }
+                for (i, v) in values.into_iter().enumerate() {
+                    list[flag_index + i] = v;
+                }
+                ctx.push(Value::Int(0));
+                return Ok(true);
+            }
+            let key = p_i64(params, 1) as i32;
+            let v = ctx
+                .globals
+                .syscom
+                .save_slots
+                .get(idx)
+                .and_then(|s| s.values.get(&key).copied())
+                .unwrap_or(0);
+            ctx.push(Value::Int(v));
             return Ok(true);
         }
         SET_SAVE_VALUE => {
-            let Some(Value::Element(chain)) = params.get(1).map(Value::unwrap_named) else {
+            let idx = p_i64(params, 0).max(0) as usize;
+            if let Some(Value::Element(chain)) = params.get(1).map(|v| v.unwrap_named()) {
+                let Some(form_id) = chain.first().copied() else {
+                    return Ok(true);
+                };
+                let flag_index = p_i64(params, 2).max(0) as usize;
+                let flag_cnt = p_i64(params, 3).max(0) as usize;
+                let values: Vec<i64> = (0..flag_cnt)
+                    .map(|i| {
+                        ctx.globals
+                            .int_lists
+                            .get(&(form_id as u32))
+                            .and_then(|list| list.get(flag_index + i).copied())
+                            .unwrap_or(0)
+                    })
+                    .collect();
+                let slot = ensure_slot(&mut ctx.globals.syscom.save_slots, idx);
+                slot.exist = true;
+                for (i, v) in values.into_iter().enumerate() {
+                    slot.values.insert(i as i32, v);
+                }
+                {
+                    let save_cnt = configured_save_count(ctx, false);
+                    let quick_cnt = configured_save_count(ctx, true);
+                    persist_slot_with_counts(
+                        &ctx.project_dir,
+                        false,
+                        save_cnt,
+                        quick_cnt,
+                        &mut ctx.globals.syscom.save_slots,
+                        idx,
+                    );
+                }
                 return Ok(true);
-            };
-            let Some(&form_id) = chain.first() else {
-                return Ok(true);
-            };
-            let start = p_i64(params, 2).max(0) as usize;
-            let count = (p_i64(params, 3).max(0) as usize).min(original_save::SAVE_FLAG_MAX_CNT);
-            let values: Vec<_> = (0..count)
-                .map(|i| {
-                    ctx.globals
-                        .int_lists
-                        .get(&(form_id as u32))
-                        .and_then(|list| list.get(start + i))
-                        .copied()
-                        .unwrap_or(0)
-                })
-                .collect();
-            write_save_flag_values(ctx, false, p_i64(params, 0), &values);
-            return Ok(true);
+            }
+            let key = p_i64(params, 1) as i32;
+            let val = p_i64(params, 2);
+            let slot = ensure_slot(&mut ctx.globals.syscom.save_slots, idx);
+            slot.exist = true;
+            slot.values.insert(key, val);
+            {
+                let save_cnt = configured_save_count(ctx, false);
+                let quick_cnt = configured_save_count(ctx, true);
+                persist_slot_with_counts(
+                    &ctx.project_dir,
+                    false,
+                    save_cnt,
+                    quick_cnt,
+                    &mut ctx.globals.syscom.save_slots,
+                    idx,
+                );
+            }
         }
         GET_QUICK_SAVE_EXIST
         | GET_QUICK_SAVE_YEAR
@@ -5174,15 +5679,10 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         | GET_QUICK_SAVE_MINUTE
         | GET_QUICK_SAVE_SECOND
         | GET_QUICK_SAVE_MILLISECOND => {
-            let raw_idx = p_i64(params, 0);
-            let quick_cnt = configured_save_count(ctx, true);
-            if raw_idx < 0 || raw_idx as usize >= quick_cnt {
-                ctx.push(Value::Int(0));
-                return Ok(true);
-            }
-            let idx = raw_idx as usize;
+            let idx = p_i64(params, 0).max(0) as usize;
             {
                 let save_cnt = configured_save_count(ctx, false);
+                let quick_cnt = configured_save_count(ctx, true);
                 ensure_slot_loaded_with_counts(
                     &ctx.project_dir,
                     true,
@@ -5208,15 +5708,10 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         | GET_QUICK_SAVE_COMMENT
         | GET_QUICK_SAVE_APPEND_DIR
         | GET_QUICK_SAVE_APPEND_NAME => {
-            let raw_idx = p_i64(params, 0);
-            let quick_cnt = configured_save_count(ctx, true);
-            if raw_idx < 0 || raw_idx as usize >= quick_cnt {
-                ctx.push(Value::Str(String::new()));
-                return Ok(true);
-            }
-            let idx = raw_idx as usize;
+            let idx = p_i64(params, 0).max(0) as usize;
             {
                 let save_cnt = configured_save_count(ctx, false);
+                let quick_cnt = configured_save_count(ctx, true);
                 ensure_slot_loaded_with_counts(
                     &ctx.project_dir,
                     true,
@@ -5237,152 +5732,133 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             return Ok(true);
         }
         SET_QUICK_SAVE_COMMENT => {
-            let raw_idx = p_i64(params, 0);
-            let quick_cnt = configured_save_count(ctx, true);
-            if raw_idx < 0 || raw_idx as usize >= quick_cnt {
-                return Ok(true);
-            }
-            let idx = raw_idx as usize;
-            let save_cnt = configured_save_count(ctx, false);
-            ensure_slot_loaded_with_counts(
-                &ctx.project_dir,
-                true,
-                save_cnt,
-                quick_cnt,
-                &mut ctx.globals.syscom.quick_save_slots,
-                idx,
-            );
-            if !ctx
-                .globals
-                .syscom
-                .quick_save_slots
-                .get(idx)
-                .map(|slot| slot.exist)
-                .unwrap_or(false)
-            {
-                return Ok(true);
-            }
+            let idx = p_i64(params, 0).max(0) as usize;
             let comment = params
                 .get(1)
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            ctx.globals.syscom.quick_save_slots[idx].comment = comment;
-            persist_slot_with_counts(
-                &ctx.project_dir,
-                true,
-                save_cnt,
-                quick_cnt,
-                &mut ctx.globals.syscom.quick_save_slots,
-                idx,
-            );
-            return Ok(true);
+            let slot = ensure_slot(&mut ctx.globals.syscom.quick_save_slots, idx);
+            slot.exist = true;
+            slot.comment = comment;
+            {
+                let save_cnt = configured_save_count(ctx, false);
+                let quick_cnt = configured_save_count(ctx, true);
+                persist_slot_with_counts(
+                    &ctx.project_dir,
+                    true,
+                    save_cnt,
+                    quick_cnt,
+                    &mut ctx.globals.syscom.quick_save_slots,
+                    idx,
+                );
+            }
         }
         GET_QUICK_SAVE_VALUE => {
-            let raw_idx = p_i64(params, 0);
-            let quick_cnt = configured_save_count(ctx, true);
-            if raw_idx < 0 || raw_idx as usize >= quick_cnt {
+            let idx = p_i64(params, 0).max(0) as usize;
+            {
+                let save_cnt = configured_save_count(ctx, false);
+                let quick_cnt = configured_save_count(ctx, true);
+                ensure_slot_loaded_with_counts(
+                    &ctx.project_dir,
+                    true,
+                    save_cnt,
+                    quick_cnt,
+                    &mut ctx.globals.syscom.quick_save_slots,
+                    idx,
+                );
+            }
+            if let Some(Value::Element(chain)) = params.get(1).map(|v| v.unwrap_named()) {
+                let Some(form_id) = chain.first().copied() else {
+                    ctx.push(Value::Int(0));
+                    return Ok(true);
+                };
+                let flag_index = p_i64(params, 2).max(0) as usize;
+                let flag_cnt = p_i64(params, 3).max(0) as usize;
+                let values: Vec<i64> = (0..flag_cnt)
+                    .map(|i| {
+                        ctx.globals
+                            .syscom
+                            .quick_save_slots
+                            .get(idx)
+                            .and_then(|s| s.values.get(&(i as i32)).copied())
+                            .unwrap_or(0)
+                    })
+                    .collect();
+                let list = ctx.globals.int_lists.entry(form_id as u32).or_default();
+                if list.len() < flag_index + flag_cnt {
+                    list.resize(flag_index + flag_cnt, 0);
+                }
+                for (i, v) in values.into_iter().enumerate() {
+                    list[flag_index + i] = v;
+                }
+                ctx.push(Value::Int(0));
                 return Ok(true);
             }
-            let idx = raw_idx as usize;
-            let save_cnt = configured_save_count(ctx, false);
-            ensure_slot_loaded_with_counts(
-                &ctx.project_dir,
-                true,
-                save_cnt,
-                quick_cnt,
-                &mut ctx.globals.syscom.quick_save_slots,
-                idx,
-            );
-            let Some(slot) = ctx
+            let key = p_i64(params, 1) as i32;
+            let v = ctx
                 .globals
                 .syscom
                 .quick_save_slots
                 .get(idx)
-                .filter(|slot| slot.exist)
-            else {
-                return Ok(true);
-            };
-            let Some(Value::Element(chain)) = params.get(1).map(|v| v.unwrap_named()) else {
-                return Ok(true);
-            };
-            let Some(form_id) = chain.first().copied() else {
-                return Ok(true);
-            };
-            let flag_index = p_i64(params, 2).max(0) as usize;
-            let flag_cnt = (p_i64(params, 3).max(0) as usize).min(original_save::SAVE_FLAG_MAX_CNT);
-            let values: Vec<i64> = (0..flag_cnt)
-                .map(|i| slot.values.get(&(i as i32)).copied().unwrap_or(0))
-                .collect();
-            let list = ctx.globals.int_lists.entry(form_id as u32).or_default();
-            if list.len() < flag_index + flag_cnt {
-                list.resize(flag_index + flag_cnt, 0);
-            }
-            for (i, value) in values.into_iter().enumerate() {
-                list[flag_index + i] = value;
-            }
+                .and_then(|s| s.values.get(&key).copied())
+                .unwrap_or(0);
+            ctx.push(Value::Int(v));
             return Ok(true);
         }
         SET_QUICK_SAVE_VALUE => {
-            let raw_idx = p_i64(params, 0);
-            let quick_cnt = configured_save_count(ctx, true);
-            if raw_idx < 0 || raw_idx as usize >= quick_cnt {
-                return Ok(true);
-            }
-            let idx = raw_idx as usize;
-            let save_cnt = configured_save_count(ctx, false);
-            ensure_slot_loaded_with_counts(
-                &ctx.project_dir,
-                true,
-                save_cnt,
-                quick_cnt,
-                &mut ctx.globals.syscom.quick_save_slots,
-                idx,
-            );
-            if !ctx
-                .globals
-                .syscom
-                .quick_save_slots
-                .get(idx)
-                .map(|slot| slot.exist)
-                .unwrap_or(false)
-            {
-                return Ok(true);
-            }
-            let Some(Value::Element(chain)) = params.get(1).map(|v| v.unwrap_named()) else {
-                return Ok(true);
-            };
-            let Some(form_id) = chain.first().copied() else {
-                return Ok(true);
-            };
-            let flag_index = p_i64(params, 2).max(0) as usize;
-            let flag_cnt = (p_i64(params, 3).max(0) as usize).min(original_save::SAVE_FLAG_MAX_CNT);
-            let values: Vec<i64> = (0..flag_cnt)
-                .map(|i| {
-                    ctx.globals
-                        .int_lists
-                        .get(&(form_id as u32))
-                        .and_then(|list| list.get(flag_index + i).copied())
-                        .unwrap_or(0)
-                })
-                .collect();
-            let slot = &mut ctx.globals.syscom.quick_save_slots[idx];
-            for (i, value) in values.into_iter().enumerate() {
-                if value == 0 {
-                    slot.values.remove(&(i as i32));
-                } else {
-                    slot.values.insert(i as i32, value);
+            let idx = p_i64(params, 0).max(0) as usize;
+            if let Some(Value::Element(chain)) = params.get(1).map(|v| v.unwrap_named()) {
+                let Some(form_id) = chain.first().copied() else {
+                    return Ok(true);
+                };
+                let flag_index = p_i64(params, 2).max(0) as usize;
+                let flag_cnt = p_i64(params, 3).max(0) as usize;
+                let values: Vec<i64> = (0..flag_cnt)
+                    .map(|i| {
+                        ctx.globals
+                            .int_lists
+                            .get(&(form_id as u32))
+                            .and_then(|list| list.get(flag_index + i).copied())
+                            .unwrap_or(0)
+                    })
+                    .collect();
+                let slot = ensure_slot(&mut ctx.globals.syscom.quick_save_slots, idx);
+                slot.exist = true;
+                for (i, v) in values.into_iter().enumerate() {
+                    slot.values.insert(i as i32, v);
                 }
+                {
+                    let save_cnt = configured_save_count(ctx, false);
+                    let quick_cnt = configured_save_count(ctx, true);
+                    persist_slot_with_counts(
+                        &ctx.project_dir,
+                        true,
+                        save_cnt,
+                        quick_cnt,
+                        &mut ctx.globals.syscom.quick_save_slots,
+                        idx,
+                    );
+                }
+                return Ok(true);
             }
-            persist_slot_with_counts(
-                &ctx.project_dir,
-                true,
-                save_cnt,
-                quick_cnt,
-                &mut ctx.globals.syscom.quick_save_slots,
-                idx,
-            );
-            return Ok(true);
+            let key = p_i64(params, 1) as i32;
+            let val = p_i64(params, 2);
+            let slot = ensure_slot(&mut ctx.globals.syscom.quick_save_slots, idx);
+            slot.exist = true;
+            slot.values.insert(key, val);
+            {
+                let save_cnt = configured_save_count(ctx, false);
+                let quick_cnt = configured_save_count(ctx, true);
+                persist_slot_with_counts(
+                    &ctx.project_dir,
+                    true,
+                    save_cnt,
+                    quick_cnt,
+                    &mut ctx.globals.syscom.quick_save_slots,
+                    idx,
+                );
+            }
         }
         GET_END_SAVE_EXIST => {
             let idx = usize::try_from(p_i64(params, 0)).ok();
@@ -5469,15 +5945,46 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.push(Value::Int(if ok { 1 } else { 0 }));
             return Ok(true);
         }
-        // The original menu only selected a Windows playback backend.
-        // All hosts use the built-in player. Preserve the void script call
-        // without opening a modal or disturbing the active script.
-        CALL_CONFIG_MOVIE_MENU => return Ok(true),
-        CALL_CONFIG_MENU => {
-            set_syscom_pending_proc(ctx, SyscomPendingProcKind::OpenConfig);
-            ctx.globals.syscom.last_menu_call = op;
+        // These two solo dialogs can be opened from CONFIG_SCENE itself.
+        // Calling the root scene again recursively stacks its script frames.
+        CALL_CONFIG_FONT_MENU if ctx.platform.available() => {
+            let st = &ctx.globals.syscom;
+            let mut font = cfg_get_str(st, GET_FONT_NAME);
+            if font.is_empty() {
+                font = config_default_font_name(ctx);
+            }
+            let mut fonts = crate::text_render::project_font_names(&ctx.project_dir);
+            if let Some(name) = crate::text_render::embedded_default_font_names().first() {
+                fonts.push(name.to_string());
+            }
+            let bold = cfg_get_int(st, GET_FONT_BOLD, 0).to_string();
+            let decoration = cfg_get_int(st, GET_FONT_DECORATION, 2).to_string();
+            return Ok(open_host_dialog(
+                ctx,
+                "siglus_font_config",
+                &[
+                    ("font", &font),
+                    ("fonts", &fonts.join("\n")),
+                    ("bold", &bold),
+                    ("decoration", &decoration),
+                ],
+            ));
         }
-        CALL_CONFIG_WINDOW_MODE_MENU
+        CALL_CONFIG_MOVIE_MENU if ctx.platform.available() => {
+            let enabled = if get_sound_onoff_by_type(ctx, 4) {
+                "1"
+            } else {
+                "0"
+            };
+            let volume = get_sound_volume_by_type(ctx, 4).to_string();
+            return Ok(open_host_dialog(
+                ctx,
+                "siglus_movie_config",
+                &[("enabled", enabled), ("volume", &volume)],
+            ));
+        }
+        CALL_CONFIG_MENU
+        | CALL_CONFIG_WINDOW_MODE_MENU
         | CALL_CONFIG_VOLUME_MENU
         | CALL_CONFIG_BGMFADE_MENU
         | CALL_CONFIG_KOEMODE_MENU
@@ -5488,7 +5995,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         | CALL_CONFIG_AUTO_MODE_MENU
         | CALL_CONFIG_FONT_MENU
         | CALL_CONFIG_SYSTEM_MENU
-        | OPEN_JOYPAD_CONFIG => {
+        | CALL_CONFIG_MOVIE_MENU => {
             // C++ cmd_syscom opens cfg_wnd_solo_* directly for these calls.
             // Re-entering CONFIG_SCENE would share the active EXCALL storage;
             // returning from the inner menu frees the outer menu's objects.
@@ -5769,15 +6276,16 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 .original_config
                 .chrkoe
                 .resize_with(count, crate::runtime::globals::ConfigChrKoeState::default);
-            if index >= 0
-                && let Some(item) = ctx
+            if index >= 0 {
+                if let Some(item) = ctx
                     .globals
                     .syscom
                     .original_config
                     .chrkoe
                     .get_mut(index as usize)
-            {
-                item.onoff = p_bool(params, 1);
+                {
+                    item.onoff = p_bool(params, 1);
+                }
             }
             apply_audio_config(ctx);
         }
@@ -5827,15 +6335,16 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 .original_config
                 .chrkoe
                 .resize_with(count, crate::runtime::globals::ConfigChrKoeState::default);
-            if index >= 0
-                && let Some(item) = ctx
+            if index >= 0 {
+                if let Some(item) = ctx
                     .globals
                     .syscom
                     .original_config
                     .chrkoe
                     .get_mut(index as usize)
-            {
-                item.volume = p_i64(params, 1).clamp(0, 255);
+                {
+                    item.volume = p_i64(params, 1).clamp(0, 255);
+                }
             }
             apply_audio_config(ctx);
         }
@@ -6283,13 +6792,18 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.push(Value::Int(v));
             return Ok(true);
         }
-        SET_SKIP_UNREAD_MESSAGE_ONOFF => cfg_set_int(
-            &mut ctx.globals.syscom,
-            GET_SKIP_UNREAD_MESSAGE_ONOFF,
-            if p_bool(params, 0) { 1 } else { 0 },
-        ),
+        SET_SKIP_UNREAD_MESSAGE_ONOFF => {
+            let value = p_bool(params, 0);
+            ctx.globals.syscom.original_config.skip_unread_message_flag = value;
+            cfg_set_int(
+                &mut ctx.globals.syscom,
+                GET_SKIP_UNREAD_MESSAGE_ONOFF,
+                if value { 1 } else { 0 },
+            );
+        }
         SET_SKIP_UNREAD_MESSAGE_ONOFF_DEFAULT => {
             let value = gameexe_bool_or(ctx, "CONFIG.SKIP_UNREAD_MESSAGE.ONOFF", false);
+            ctx.globals.syscom.original_config.skip_unread_message_flag = value;
             cfg_set_int(
                 &mut ctx.globals.syscom,
                 GET_SKIP_UNREAD_MESSAGE_ONOFF,
@@ -6316,7 +6830,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         }
         SET_FONT_NAME => {
             let v = params
-                .first()
+                .get(0)
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
@@ -6337,7 +6851,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             return Ok(true);
         }
         IS_FONT_EXIST => {
-            let name = params.first().and_then(|v| v.as_str()).unwrap_or("");
+            let name = params.get(0).and_then(|v| v.as_str()).unwrap_or("");
             let exists = font_exists(&ctx.project_dir, name);
             ctx.push(Value::Int(if exists { 1 } else { 0 }));
             return Ok(true);
@@ -6398,66 +6912,32 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.globals.syscom.capture_buffer = Some(img);
         }
         SAVE_CAPTURE_BUFFER_TO_FILE => {
-            let file_name = params.first().and_then(|v| v.as_str()).unwrap_or("");
-            let extension = params.get(1).and_then(|v| v.as_str()).unwrap_or("");
-            let mut name = file_name.to_string();
-            if !extension.is_empty()
-                && !name
-                    .to_ascii_lowercase()
-                    .ends_with(&format!(".{}", extension.to_ascii_lowercase()))
-            {
-                name.push('.');
-                name.push_str(extension);
-            }
-            let path = join_game_path(&ctx.project_dir, &name);
-            if ctx.globals.syscom.capture_buffer.is_none() {
-                let mut img = ctx.capture_frame_rgba()?;
-                if let Some((w, h)) = ctx.globals.syscom.capture_size {
-                    img = resize_rgba(&img, w, h);
-                }
-                ctx.globals.syscom.capture_buffer = Some(img);
-            }
-            if let Some(img) = ctx.globals.syscom.capture_buffer.as_ref() {
-                write_rgba_png(&path, img);
-                save_capture_flags_sidecar(ctx, &path, params);
-                ctx.push(Value::Int(1));
-            } else {
-                ctx.push(Value::Int(0));
-            }
+            dispatch_capture_file(ctx, params, true)?;
             return Ok(true);
         }
         LOAD_FLAG_FROM_CAPTURE_FILE => {
-            let file_name = params.first().and_then(|v| v.as_str()).unwrap_or("");
-            let extension = params.get(1).and_then(|v| v.as_str()).unwrap_or("");
-            let mut name = file_name.to_string();
-            if !extension.is_empty()
-                && !name
-                    .to_ascii_lowercase()
-                    .ends_with(&format!(".{}", extension.to_ascii_lowercase()))
-            {
-                name.push('.');
-                name.push_str(extension);
-            }
-            let path = join_game_path(&ctx.project_dir, &name);
-            let ok = load_capture_flags_sidecar(ctx, &path, params);
-            ctx.push(Value::Int(if ok { 1 } else { 0 }));
+            dispatch_capture_file(ctx, params, false)?;
             return Ok(true);
         }
         CAPTURE_AND_SAVE_BUFFER_TO_PNG => {
             let file_name = params.get(2).and_then(|v| v.as_str()).unwrap_or("");
-            let path = join_game_path(&ctx.project_dir, file_name);
+            let path = capture_file_path(ctx, file_name, "png");
             let mut img = ctx.capture_frame_rgba()?;
             if let Some((w, h)) = ctx.globals.syscom.capture_size {
                 img = resize_rgba(&img, w, h);
             }
-            write_rgba_png(&path, &img);
+            write_rgba_png(&path, &img)?;
         }
         OPEN_TWEET_DIALOG => {
-            open_tweet_dialog(ctx)?;
+            let text = gameexe_unquoted_owned(ctx, "TWITTER.INITIAL_TWEET_TEXT");
+            if open_host_dialog(ctx, "siglus_tweet", &[("text", &text)]) {
+                return Ok(true);
+            }
+            log::warn!("this host does not provide a Tweet composer");
         }
         SET_RETURN_SCENE_ONCE => {
             let name = params
-                .first()
+                .get(0)
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
@@ -6499,6 +6979,13 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             }));
             return Ok(true);
         }
+        OPEN_JOYPAD_CONFIG => {
+            if open_host_dialog(ctx, "siglus_joypad_config", &[]) {
+                return Ok(true);
+            }
+            set_syscom_pending_proc(ctx, SyscomPendingProcKind::OpenConfigDialog);
+            ctx.globals.syscom.last_menu_call = op;
+        }
         _ => {
             return Ok(false);
         }
@@ -6506,6 +6993,42 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
 
     ctx.push(Value::Int(0));
     Ok(true)
+}
+
+#[cfg(test)]
+mod solo_config_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_matching_dialog_response_applies_settings_and_releases_the_wait() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        let font = "siglus_font_config";
+        let movie = "siglus_movie_config";
+        ctx.pending_host_dialog = Some((4, font.to_owned()));
+        ctx.wait.wait_system_modal();
+        assert!(!complete_host_dialog(&mut ctx, movie, "id=4").unwrap());
+        assert!(!complete_host_dialog(&mut ctx, font, "id=3").unwrap());
+        assert!(ctx.wait.system_modal_active());
+        assert!(
+            complete_host_dialog(&mut ctx, font, "id=4&font=Round%20Face&bold=1&decoration=3")
+                .unwrap()
+        );
+        assert!(!ctx.wait.system_modal_active());
+        let st = &ctx.globals.syscom;
+        assert_eq!(st.original_config.font_name, "Round Face");
+        assert_eq!(cfg_get_int(st, GET_FONT_BOLD, 0), 1);
+        assert_eq!(cfg_get_int(st, GET_FONT_DECORATION, 0), 3);
+        ctx.pending_host_dialog = Some((5, movie.to_owned()));
+        ctx.wait.wait_system_modal();
+        assert!(complete_host_dialog(&mut ctx, movie, "id=5&enabled=0&volume=91").unwrap());
+        assert!(!get_sound_onoff_by_type(&ctx, 4));
+        assert_eq!(get_sound_volume_by_type(&ctx, 4), 91);
+        ctx.pending_host_dialog = Some((6, movie.to_owned()));
+        ctx.wait.wait_system_modal();
+        assert!(complete_host_dialog(&mut ctx, movie, "id=6").unwrap());
+        assert_eq!(get_sound_volume_by_type(&ctx, 4), 91);
+        assert!(!ctx.wait.system_modal_active());
+    }
 }
 
 #[cfg(test)]
@@ -6530,7 +7053,7 @@ mod tweet_compat_tests {
         };
 
         blend_tweet_overlay_fullscreen(&mut base, &overlay);
-        for pixel in base.rgba.as_chunks::<4>().0.iter() {
+        for pixel in base.rgba.chunks_exact(4) {
             assert_eq!(pixel, &[128, 32, 0, 255]);
         }
     }
@@ -6543,23 +7066,6 @@ mod global_save_init_tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    #[test]
-    fn save_summary_uses_retained_page_only_when_short_summary_is_empty() {
-        let mut slot = SaveSlotState::default();
-        for op in [GET_SAVE_MESSAGE, GET_QUICK_SAVE_MESSAGE] {
-            assert_eq!(slot_str(&slot, op), "");
-        }
-        slot.full_message = "retained page".into();
-        for op in [GET_SAVE_MESSAGE, GET_QUICK_SAVE_MESSAGE] {
-            assert_eq!(slot_str(&slot, op), "retained page");
-        }
-        slot.message = "current block".into();
-        for op in [GET_SAVE_MESSAGE, GET_QUICK_SAVE_MESSAGE] {
-            assert_eq!(slot_str(&slot, op), "current block");
-        }
-        assert_eq!(slot_str(&slot, GET_SAVE_FULL_MESSAGE), "retained page");
-    }
-
     fn test_project_dir() -> std::path::PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         std::env::temp_dir().join(format!(
@@ -6570,307 +7076,80 @@ mod global_save_init_tests {
     }
 
     #[test]
-    fn absolute_save_numbers_preserve_layout_and_share_family_caches() {
-        // Each layout uses a synthetic payload. Metadata operations must not
-        // decode or rewrite it, even when accessed through another slot API.
-        for layout in 0..3 {
-            let project = test_project_dir();
-            let mut ctx = CommandContext::new(project.clone());
-            ctx.tables.gameexe = Some(siglus_assets::gameexe::GameexeConfig::from_text(
-                "#SAVE.CNT = 1010\n#QUICK_SAVE.CNT = 10\n#END_SAVE.CNT = 1\n",
-            ));
-            assert_eq!(resolve_save_no(&ctx, -1), None);
-            assert_eq!(resolve_save_no(&ctx, 1021), None);
-            assert_eq!(resolve_save_no(&ctx, i64::MAX), None);
-            for (no, kind, idx) in [
-                (1009, SaveKind::Normal, 1009),
-                (1010, SaveKind::Quick, 0),
-                (1019, SaveKind::Quick, 9),
-                (1020, SaveKind::End, 0),
-            ] {
-                assert_eq!(resolve_save_no(&ctx, no), Some((kind, idx)));
-                let slot = SaveSlotState {
-                    title: format!("slot-{no}"),
-                    year: 2026,
-                    ..Default::default()
-                };
-                let payload = [0x55; 8];
-                let mut bytes =
-                    original_save::OriginalSaveHeader::from_slot(&slot, payload.len()).to_bytes();
-                if layout != 0 {
-                    bytes.drain(40 + 4 * 512..40 + 5 * 512); // full_message
-                    bytes.drain(40..40 + 2 * 512); // append_dir/name
-                }
-                if layout == 2 {
-                    bytes.extend_from_slice(&8i32.to_le_bytes());
-                }
-                let header_len = bytes.len();
-                bytes.extend_from_slice(&payload);
-                if layout == 2 {
-                    bytes.extend_from_slice(&[0xaa; 8]);
-                }
-                let path = original_save::save_file_path_for_no(&project, no as usize);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(&path, &bytes).unwrap();
-                let loaded = load_save_slot(&mut ctx, kind, idx);
-                assert!(loaded.exist);
-                assert_eq!(loaded.title, slot.title);
-                assert_eq!(loaded.year, 2026);
-                assert_eq!(fs::read(&path).unwrap(), bytes);
-                loaded.comment = "updated".into();
-                persist_save_slot(&mut ctx, kind, idx);
-                assert!(write_save_flag_values(&mut ctx, false, no, &[17]));
-                assert_eq!(
-                    read_save_flag_values(&mut ctx, false, no, 1),
-                    Some(vec![17])
-                );
-                if kind == SaveKind::Quick {
-                    assert_eq!(
-                        read_save_flag_values(&mut ctx, true, idx as i64, 1),
-                        Some(vec![17])
-                    );
-                    assert!(ctx.globals.syscom.save_slots.len() <= 1010);
-                }
-                assert_eq!(load_save_slot(&mut ctx, kind, idx).comment, "updated");
-                let after = fs::read(&path).unwrap();
-                assert_eq!(after.len(), bytes.len());
-                assert_eq!(&after[header_len..], &bytes[header_len..]);
-                menu_save_slot(&mut ctx, false, no as usize);
-                let save = ctx.take_runtime_save_request().unwrap();
-                assert_eq!((save.kind, save.index), (runtime_save_kind(kind), idx));
-                menu_load_slot(&mut ctx, false, no as usize);
-                let load = ctx.take_runtime_load_request().unwrap();
-                assert_eq!((load.kind, load.index), (runtime_save_kind(kind), idx));
-            }
-            // A copy/delete across families must invalidate that family's cache.
-            assert!(copy_or_change_save_no(&mut ctx, 1009, 1010, false));
-            assert_eq!(
-                load_save_slot(&mut ctx, SaveKind::Quick, 0).title,
-                "slot-1009"
-            );
-            assert!(delete_save_no(&mut ctx, 1010));
-            assert!(!load_save_slot(&mut ctx, SaveKind::Quick, 0).exist);
-            fs::remove_dir_all(project).unwrap();
-        }
+    fn capture_responses_require_a_live_matching_request_and_cancel_unblocks() {
+        let mut ctx = CommandContext::new(test_project_dir());
+        assert!(!complete_capture_file_dialog(&mut ctx, "path=").unwrap());
+        assert!(!complete_capture_file_dialog(&mut ctx, "id=1&path=").unwrap());
+        ctx.pending_capture_file = Some(PendingCaptureFile {
+            id: 7,
+            save: true,
+            extension: "bmp".into(),
+            params: vec![],
+        });
+        ctx.wait.wait_system_modal();
+        assert!(!complete_capture_file_dialog(&mut ctx, "id=8&path=").unwrap());
+        assert!(ctx.wait.system_modal);
+        assert!(complete_capture_file_dialog(&mut ctx, "id=7&path=").unwrap());
+        assert!(!ctx.wait.system_modal);
+        assert_eq!(ctx.wait.pending_value.as_ref().unwrap().as_i64(), Some(0));
+        assert!(!complete_capture_file_dialog(&mut ctx, "id=7&path=").unwrap());
     }
 
     #[test]
-    fn config_save_versions_preserve_settings_after_optional_fields() {
-        for (minor_version, planetarian, sound_count) in [
-            (0, false, 4),
-            (0, false, 5),
-            (1, false, 32),
-            (2, false, 32),
-            (2, true, 32),
-            (3, false, 32),
-            (4, false, 32),
-        ] {
-            let project_dir = test_project_dir();
-            let mut stream = original_save::OriginalStreamWriter::new();
-            stream.push_i32(0); // screen mode
-            if minor_version >= 3 || planetarian {
-                stream.push_i32(1); // window mode
-            }
-            stream.push_i32(80);
-            stream.push_i32(90);
-            if minor_version >= 3 || planetarian {
-                stream.push_i32(1280);
-                stream.push_i32(720);
-            }
-            stream.push_bool(false); // fullscreen resolution change
-            for value in [1, 0, 28, 27, 1920, 1080, 1, 100, 100] {
-                stream.push_i32(value);
-            }
-            stream.push_bool(true); // fullscreen scale sync
-            stream.push_i32(0);
-            stream.push_i32(0);
-            stream.push_i32(180); // master volume
-            for _ in 0..sound_count {
-                stream.push_i32(200);
-            }
-            for _ in 0..=sound_count {
-                stream.push_bool(true);
-            }
-            stream.push_i32(175); // BGM fade
-            stream.push_bool(true);
-            stream.push_u32(0xe61d0818); // filter
-            stream.push_bool(false); // proportional font
-            stream.push_str("Test Font");
-            stream.push_i32(2); // font shadow
-            stream.push_bool(false); // bold
-            stream.push_i32(20); // message speed
-            stream.push_bool(false); // no wait
-            stream.push_bool(false); // auto mode
-            stream.push_i32(70);
-            stream.push_i32(300);
-            if minor_version >= 2 {
-                stream.push_bool(true); // cursor auto-hide
-                stream.push_i32(2468);
-            }
-            stream.push_bool(true); // jitan normal
-            stream.push_bool(false); // jitan auto
-            stream.push_bool(true); // jitan backlog
-            stream.push_i32(125); // jitan speed
-            stream.push_i32(1); // voice mode
-            stream.push_i32(1); // character voices
-            stream.push_bool(false);
-            stream.push_padding(3);
-            stream.push_i32(170);
-            stream.push_bool(true); // character text colors
-            for _ in 0..2 {
-                // object and extra-switch flags
-                stream.push_i32(4);
-                for flag in [true, false, true, false] {
-                    stream.push_bool(flag);
-                }
-            }
-            stream.push_i32(4); // extra modes
-            for value in [0, 1, 2, 3] {
-                stream.push_i32(value);
-            }
-            for flag in [false, false, false, false, true, false, false] {
-                stream.push_bool(flag);
-            }
-            if minor_version == 0 {
-                if sound_count == 5 {
-                    stream.push_bool(true);
-                }
-                stream.push_i32(0x12345678);
-            }
-            stream.push_bool(true); // save/load alert
-            stream.push_bool(false); // save/load double click
-            for path in ["screenshots", "editor"] {
-                stream.push_str(path);
-            }
-            if minor_version >= 1 {
-                stream.push_str("voices");
-                stream.push_str("voice-tool");
-            }
-            if minor_version >= 4 {
-                stream.push_bool(true); // swap controller A/B
-                stream.push_bool(false); // keep controller X/Y
-            }
-            let payload = stream.into_inner();
-            let packed = original_save::pack_buffer(&payload);
-            let mut data = original_save::OriginalConfigSaveHeader {
-                major_version: 1,
-                minor_version,
-                config_data_size: packed.len() as i32,
-            }
-            .to_bytes();
-            data.extend_from_slice(&packed);
-            fs::create_dir_all(project_dir.join("savedata")).unwrap();
-            fs::write(project_dir.join("savedata/config.sav"), data).unwrap();
-            let mut ctx = CommandContext::new(project_dir.clone());
-            if planetarian {
-                ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
-                    "#GAMEID=\"planetarian [HD Edition]\"\n",
-                ));
-            }
-            let defaults = original_config_defaults(&ctx);
+    fn capture_bmp_roundtrip_uses_savedata_and_never_grows_destination_flags() {
+        let project = test_project_dir();
+        let mut ctx = CommandContext::new(project.clone());
+        ctx.globals.syscom.capture_buffer = Some(crate::assets::RgbaImage {
+            width: 1,
+            height: 1,
+            center_x: 0,
+            center_y: 0,
+            rgba: vec![20, 30, 40, 255],
+        });
+        let form = codes::ELM_GLOBAL_A as u32;
+        ctx.globals.int_lists.insert(form, vec![7, 8, 9]);
+        let named = |id, value| Value::NamedArg {
+            id,
+            value: Box::new(value),
+        };
+        let params = vec![
+            Value::Str("test.bmp".into()),
+            Value::Str("bmp".into()),
+            named(2, Value::Element(vec![form as i32])),
+            named(4, Value::Int(3)),
+        ];
+        let path = capture_file_path(&ctx, "test.bmp", "bmp");
+        assert_eq!(path, project.join("savedata/test.bmp"));
+        assert!(save_capture_file(&ctx, &path, "bmp", &params).unwrap());
+        ctx.globals.int_lists.insert(form, vec![0, 0]);
+        assert!(load_capture_file(&mut ctx, &path, &params).unwrap());
+        assert_eq!(ctx.globals.int_lists[&form], vec![7, 8]);
+        // A plain image without the trailer cannot report restored flags.
+        let image = image::RgbaImage::from_raw(1, 1, vec![0, 0, 0, 255]).unwrap();
+        image
+            .save_with_format(&path, image::ImageFormat::Bmp)
+            .unwrap();
+        assert!(!load_capture_file(&mut ctx, &path, &params).unwrap());
+        fs::remove_dir_all(project).unwrap();
+    }
 
-            load_config_save(&mut ctx).unwrap();
-            let cfg = &ctx.globals.syscom.original_config;
-            assert_eq!(cfg.screen_size_scale, (80, 90));
-            if minor_version >= 3 || planetarian {
-                assert_eq!(cfg.screen_size_mode_window, 1);
-                assert_eq!(cfg.screen_size_free, (1280, 720));
-            }
-            assert_eq!(cfg.all_sound_user_volume, 180);
-            assert!(
-                cfg.sound_user_volume[..sound_count]
-                    .iter()
-                    .all(|&value| value == 200)
-            );
-            if minor_version == 0 {
-                assert_eq!(
-                    &cfg.sound_user_volume[sound_count..],
-                    &defaults.sound_user_volume[sound_count..]
-                );
-                assert_eq!(
-                    &cfg.play_sound_check[sound_count..],
-                    &defaults.play_sound_check[sound_count..]
-                );
-            }
-            assert_eq!(cfg.font_name, "Test Font");
-            assert_eq!(cfg.auto_mode_min_wait, 300);
-            assert_eq!(
-                cfg.mouse_cursor_hide_onoff,
-                if minor_version < 2 {
-                    defaults.mouse_cursor_hide_onoff
-                } else {
-                    true
-                }
-            );
-            assert_eq!(
-                cfg.mouse_cursor_hide_time,
-                if minor_version < 2 {
-                    defaults.mouse_cursor_hide_time
-                } else {
-                    2468
-                }
-            );
-            assert!(cfg.jitan_normal_onoff && cfg.jitan_msgbk_onoff);
-            assert!(!cfg.jitan_auto_mode_onoff);
-            assert_eq!(cfg.jitan_speed, 125);
-            assert_eq!(cfg.koe_mode, 1);
-            assert!(!cfg.chrkoe[0].onoff);
-            assert_eq!(cfg.chrkoe[0].volume, 170);
-            assert_eq!(cfg.global_extra_mode_flag, [0, 1, 2, 3]);
-            assert!(cfg.saveload_alert_flag);
-            assert!(!cfg.saveload_dblclick_flag);
-            assert_eq!(cfg.ss_path, "screenshots");
-            assert_eq!(cfg.editor_path, "editor");
-            assert_eq!(
-                cfg.koe_path,
-                if minor_version == 0 {
-                    defaults.koe_path.as_str()
-                } else {
-                    "voices"
-                }
-            );
-            assert_eq!(
-                cfg.koe_tool_path,
-                if minor_version == 0 {
-                    defaults.koe_tool_path.as_str()
-                } else {
-                    "voice-tool"
-                }
-            );
-            assert_eq!(cfg.joypad_swap_ab, minor_version >= 4);
-            assert!(!cfg.joypad_swap_xy);
-            let header = original_save::OriginalConfigSaveHeader {
-                major_version: 1,
-                minor_version,
-                config_data_size: 0,
-            };
-            let game_id = gameexe_unquoted_owned(&ctx, "GAMEID");
-            assert!(
-                save_versions::read_config(
-                    header,
-                    &payload[..payload.len() - 1],
-                    &mut defaults.clone(),
-                    &game_id
-                )
-                .is_err()
-            );
-            let mut trailing = payload.clone();
-            trailing.push(0);
-            assert!(
-                save_versions::read_config(header, &trailing, &mut defaults.clone(), &game_id)
-                    .is_err()
-            );
-            let unknown = original_save::OriginalConfigSaveHeader {
-                minor_version: 99,
-                ..header
-            };
-            assert!(
-                save_versions::read_config(unknown, &payload, &mut defaults.clone(), &game_id)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("unsupported config save version")
-            );
-            fs::remove_dir_all(project_dir).unwrap();
+    #[test]
+    fn legacy_capture_sidecar_is_validated_before_any_flag_is_changed() {
+        assert_eq!(
+            parse_capture_flags_sidecar(
+                "version=1\nflag_cnt=1\nflag.0=-42\nstr_cnt=1\nstr.0=line\\n中文\n"
+            ),
+            Some((vec![-42], vec!["line\n中文".into()]))
+        );
+        for data in [
+            "version=1",
+            "version=1\nflag_cnt=999999999999",
+            "version=1\nflag_cnt=1\nflag.0=invalid",
+            "version=1\nflag_cnt=2\nflag.0=3",
+            "version=1\nflag_cnt=1\nflag.0=2\nflag.0=4",
+            "version=1\nflag_cnt=0\nstr_cnt=1\nstr.0=bad\\",
+        ] {
+            assert!(parse_capture_flags_sidecar(data).is_none(), "{data:?}");
         }
     }
 
@@ -6941,6 +7220,8 @@ mod global_save_init_tests {
 
         let mut ctx = CommandContext::new(project_dir.clone());
         load_global_save(&mut ctx).unwrap();
+        // Writing joypad swaps upgrades config.sav from 1.3 to 1.4 on reload.
+        expected.config_save_minor_version = 4;
         assert_eq!(config_state_for_save(&ctx), expected);
         let down = ctx.ids.key_op_on_down;
         let held = ctx.ids.key_op_is_down;
@@ -6966,38 +7247,47 @@ mod global_save_init_tests {
     }
 
     #[test]
-    fn config_dialog_edits_update_script_state_and_survive_reopening() {
+    fn read_flags_reuse_resident_scene_metadata_and_preserve_shape_checks() {
         let project_dir = test_project_dir();
         fs::create_dir_all(&project_dir).unwrap();
         let mut ctx = CommandContext::new(project_dir.clone());
-        let gameexe = crate::formats::gameexe::GameexeConfig::from_text(
-            "#CONFIG.VOLUME.BGM=165\n#CHRKOE.000=\"Hidden\",2,\"Alias\",1,235,(0)\n",
-        );
-        ctx.tables.gameexe = Some(gameexe.clone());
-        load_global_save(&mut ctx).unwrap();
-        let mut config = config_state_for_save(&ctx);
-        config.sound_user_volume[0] = 87;
-        config.play_sound_check[3] = false;
-        config.message_speed = 31;
-        config.auto_mode_moji_wait = 90;
-        config.chrkoe[0].volume = 170;
-        config.global_extra_switch_flag[0] = false;
-        config.skip_unread_message_flag = true;
-        config.joypad_swap_ab = true;
-        config.joypad_swap_xy = true;
-        apply_config_dialog_state(&mut ctx, config.clone());
-        assert_eq!(cfg_get_int(&ctx.globals.syscom, GET_BGM_VOLUME, -1), 87);
-        assert_eq!(ctx.globals.syscom.auto_mode_moji_wait(), 90);
-        assert_eq!(config_state_for_save(&ctx), config);
-        write_config_save(&ctx);
-        reveal_config_voice_name(&mut ctx, "Alias");
-        write_global_save(&ctx);
+        let metadata = crate::runtime::scene_metadata::SceneMetadata::from_rows(vec![
+            ("Story".to_owned(), 3),
+            ("Menu".to_owned(), 2),
+            ("Empty".to_owned(), 0),
+        ]);
+        ctx.scene_metadata
+            .set(std::sync::Arc::new(metadata))
+            .unwrap();
+        ctx.globals.read_flags.insert(0, vec![1, 0, 1, 1]);
+        ctx.globals.read_flags.insert(1, vec![1]);
 
-        let mut reopened = CommandContext::new(project_dir.clone());
-        reopened.tables.gameexe = Some(gameexe);
-        load_global_save(&mut reopened).unwrap();
-        assert_eq!(config_state_for_save(&reopened), config);
-        assert!(config_chrkoe_name_visible(&reopened, 0));
+        // No Scene.pck exists: repeated saves must not read/decrypt it.
+        write_read_flags(&ctx).unwrap();
+        write_read_flags(&ctx).unwrap();
+        let rows = original_save::read_read_save_file(&project_dir).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("Story".to_owned(), vec![1, 0, 1]),
+                ("Menu".to_owned(), vec![1, 0]),
+                ("Empty".to_owned(), vec![]),
+            ]
+        );
+        assert_eq!(ctx.lookup_scene_no("STORY").unwrap(), 0);
+        original_save::write_read_save_file(
+            &project_dir,
+            &[
+                ("story".to_owned(), vec![0, 1, 0]),
+                ("Menu".to_owned(), vec![1]), // stale script layout: discard
+                ("Removed".to_owned(), vec![1]),
+            ],
+        )
+        .unwrap();
+        load_read_flags(&mut ctx).unwrap();
+        assert_eq!(ctx.globals.read_flags[&0], vec![0, 1, 0]);
+        assert_eq!(ctx.globals.read_flags[&1], vec![0, 0]);
+        assert!(ctx.globals.read_flags[&2].is_empty());
         fs::remove_dir_all(project_dir).unwrap();
     }
 
@@ -7020,6 +7310,48 @@ mod global_save_init_tests {
     }
 
     #[test]
+    fn config_save_1_4_loads_and_retains_native_controller_settings() {
+        let project_dir = test_project_dir();
+        let ctx = CommandContext::new(project_dir.clone());
+        write_config_save(&ctx);
+        let (header, legacy_payload) = original_save::read_config_save_file(&project_dir).unwrap();
+        assert_eq!(header.minor_version, 3);
+
+        for flags in [[1, 0], [0, 1], [0, 0]] {
+            // Native 1.4 extends the 1.3 layout with two one-byte controller flags.
+            let mut native_payload = legacy_payload.clone();
+            native_payload.extend_from_slice(&flags);
+            original_save::write_config_save_file(&project_dir, 4, &native_payload).unwrap();
+
+            let mut restored = CommandContext::new(project_dir.clone());
+            load_global_save(&mut restored).unwrap();
+            let cfg = &restored.globals.syscom.original_config;
+            assert_eq!(cfg.joypad_swap_ab, flags[0] != 0);
+            assert_eq!(cfg.joypad_swap_xy, flags[1] != 0);
+
+            write_config_save(&restored);
+            let (rewritten, payload) =
+                original_save::read_config_save_file(&project_dir).unwrap();
+            assert_eq!(rewritten.minor_version, 4);
+            assert!(payload.ends_with(&flags));
+
+            let mut reopened = CommandContext::new(project_dir.clone());
+            load_global_save(&mut reopened).unwrap();
+            let cfg = &reopened.globals.syscom.original_config;
+            assert_eq!(cfg.joypad_swap_ab, flags[0] != 0);
+            assert_eq!(cfg.joypad_swap_xy, flags[1] != 0);
+        }
+
+        let mut truncated = legacy_payload;
+        truncated.push(1);
+        original_save::write_config_save_file(&project_dir, 4, &truncated).unwrap();
+        let mut restored = CommandContext::new(project_dir.clone());
+        assert!(load_global_save(&mut restored).is_err());
+        assert!(!restored.globals.syscom.original_config.joypad_swap_ab);
+        fs::remove_dir_all(project_dir).unwrap();
+    }
+
+    #[test]
     fn corrupt_existing_global_save_is_an_error() {
         let project_dir = test_project_dir();
         let save_dir = project_dir.join("savedata");
@@ -7033,170 +7365,109 @@ mod global_save_init_tests {
     }
 
     #[test]
-    fn global_save_with_uninitialized_cg_table_preserves_following_fields() {
-        let project_dir = test_project_dir();
-        let mut stream = original_save::OriginalStreamWriter::new();
-        stream.push_i64(61151);
-        stream.push_fixed_i32_list(&[42], 10000);
-        stream.push_fixed_i32_list(&[7], 10000);
-        stream.push_fixed_str_list(&["global".to_string()], 10000);
-        stream.push_fixed_str_list(&[], 702);
-        stream.push_i32(0);
-        stream.push_extend_i32_list(&[]);
-        stream.push_fixed_i32_list(&[1, 0, 1], 20);
-        stream.push_i32(2);
-        stream.push_str("first");
-        stream.push_bool(true);
-        stream.push_str("second");
-        stream.push_bool(false);
-        let payload = stream.into_inner();
-        original_save::write_global_save_file(&project_dir, &payload).unwrap();
-
-        let mut ctx = CommandContext::new(project_dir.clone());
-        load_global_save(&mut ctx).expect("native empty extendable CG table");
-        assert_eq!(ctx.globals.syscom.total_play_time, 61151);
-        assert_eq!(ctx.globals.int_lists[&(codes::ELM_GLOBAL_G as u32)][0], 42);
-        assert_eq!(ctx.globals.int_lists[&(codes::ELM_GLOBAL_Z as u32)][0], 7);
-        assert_eq!(
-            ctx.globals.str_lists[&(codes::ELM_GLOBAL_M as u32)][0],
-            "global"
-        );
-        assert!(ctx.tables.cg_flags.is_empty());
-        assert_eq!(ctx.globals.bgm_table_flags.len(), 20);
-        assert_eq!(&ctx.globals.bgm_table_flags[..3], &[true, false, true]);
-        assert_eq!(
-            ctx.globals.syscom.chrkoe_look_flags.get("first"),
-            Some(&true)
-        );
-        assert_eq!(
-            ctx.globals.syscom.chrkoe_look_flags.get("second"),
-            Some(&false)
-        );
-
-        // The alternate CG layout must not hide a truncated later field.
-        original_save::write_global_save_file(&project_dir, &payload[..payload.len() - 1]).unwrap();
-        assert!(load_global_save(&mut ctx).is_err());
-        fs::remove_dir_all(project_dir).unwrap();
-    }
-
-    #[test]
-    fn global_save_writer_uses_native_empty_cg_layout() {
-        let project_dir = test_project_dir();
-        fs::create_dir_all(&project_dir).unwrap();
-        let mut ctx = CommandContext::new(project_dir.clone());
-        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
-            "#CGTABLE_FILE=\"\"\n#CGTABLE_FLAG_CNT=1000\n",
-        ));
-        ctx.globals.bgm_table_flags = vec![true, false, true];
-        write_global_save(&ctx);
-        let (_, payload) = original_save::read_global_save_file(&project_dir).unwrap();
-        let mut rd = original_save::OriginalStreamReader::new(&payload);
-        rd.i64().unwrap();
-        rd.fixed_i32_list().unwrap();
-        rd.fixed_i32_list().unwrap();
-        rd.fixed_str_list().unwrap();
-        rd.fixed_str_list().unwrap();
-        rd.i32().unwrap();
-        assert_eq!(rd.i32().unwrap(), 0, "CG count has no preceding jump");
-        assert_eq!(&rd.fixed_i32_list().unwrap()[..3], &[1, 0, 1]);
-        fs::remove_dir_all(project_dir).unwrap();
-    }
-
-    #[test]
-    fn original_global_save_uses_one_byte_character_voice_flags() {
-        for (major, minor) in [(1, 2), (1, 5), (2, 0)] {
-            for empty_cg in [false, true] {
-                check_original_global_save(major, minor, empty_cg);
-            }
-        }
-    }
-
-    fn check_original_global_save(major_version: i32, minor_version: i32, empty_cg: bool) {
+    fn original_global_save_reads_byte_sized_character_voice_flags() {
         let project_dir = test_project_dir();
         fs::create_dir_all(&project_dir).expect("test project dir");
-
         let mut stream = original_save::OriginalStreamWriter::new();
         stream.push_i64(1234);
         stream.push_fixed_i32_list(&[42], 1);
         stream.push_fixed_i32_list(&[7], 1);
         stream.push_fixed_str_list(&["global".to_string()], 1);
-        stream.push_fixed_str_list(&["名前".to_string()], 702);
-        stream.push_i32(1359557559);
-        if empty_cg {
-            stream.push_extend_i32_list(&[]);
-        } else {
-            stream.push_fixed_i32_list(&[1, 0, 1], 1000);
+        stream.push_fixed_str_list(&[], 0);
+        stream.push_i32(0);
+        stream.push_fixed_i32_list(&[1], 1);
+        stream.push_fixed_i32_list(&[1], 1);
+        stream.push_i32(3);
+        for (name, seen) in [("", true), ("テスト", false), ("角色", true)] {
+            stream.push_str(name);
+            stream.push_bool(seen);
         }
-        stream.push_fixed_i32_list(&[0, 1], 52);
-        stream.push_i32(2);
-        stream.push_str("桜");
-        stream.push_bool(true);
-        stream.push_str("second");
-        stream.push_bool(false);
-        let payload = stream.into_inner();
-        let packed = original_save::pack_buffer(&payload);
-        let mut data = original_save::OriginalGlobalSaveHeader {
-            major_version,
-            minor_version,
-            global_data_size: packed.len() as i32,
-        }
-        .to_bytes();
-        data.extend_from_slice(&packed);
-        let path = project_dir.join("savedata/global.sav");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, &data).expect("synthetic global save");
-
+        original_save::write_global_save_file(&project_dir, &stream.into_inner())
+            .expect("synthetic original global save");
         let mut ctx = CommandContext::new(project_dir.clone());
-        load_global_save(&mut ctx).expect("one-byte chrkoe flags");
+
+        load_global_save(&mut ctx).expect("original one-byte voice flags");
+
         assert_eq!(ctx.globals.syscom.total_play_time, 1234);
         assert_eq!(ctx.globals.int_lists[&(codes::ELM_GLOBAL_G as u32)][0], 42);
         assert_eq!(ctx.globals.int_lists[&(codes::ELM_GLOBAL_Z as u32)][0], 7);
         assert_eq!(
+            ctx.globals.chrkoe_look_flags,
+            vec![
+                ("".into(), true),
+                ("テスト".into(), false),
+                ("角色".into(), true)
+            ]
+        );
+        assert_eq!(
             ctx.globals.str_lists[&(codes::ELM_GLOBAL_M as u32)][0],
             "global"
         );
-        assert_eq!(
-            ctx.globals.str_lists[&(codes::ELM_GLOBAL_NAMAE_GLOBAL as u32)][0],
-            "名前"
-        );
-        if empty_cg {
-            assert!(ctx.tables.cg_flags.is_empty());
-        } else {
-            assert_eq!(&ctx.tables.cg_flags[..3], &[1, 0, 1]);
-        }
-        assert_eq!(&ctx.globals.bgm_table_flags[..2], &[false, true]);
-        assert_eq!(ctx.globals.syscom.chrkoe_look_flags.get("桜"), Some(&true));
-        assert_eq!(
-            ctx.globals.syscom.chrkoe_look_flags.get("second"),
-            Some(&false)
-        );
-
-        let header = original_save::OriginalGlobalSaveHeader {
-            major_version,
-            minor_version,
-            global_data_size: 0,
-        };
-        assert!(save_versions::read_global(header, &payload[..payload.len() - 1]).is_err());
-        let mut trailing = payload;
-        trailing.push(0);
-        assert!(save_versions::read_global(header, &trailing).is_err());
-
-        fs::write(&path, &data[..data.len() - 1]).unwrap();
-        assert!(
-            load_global_save(&mut ctx)
-                .unwrap_err()
-                .to_string()
-                .contains("payload truncated")
-        );
-        data[4..8].copy_from_slice(&99i32.to_le_bytes());
-        fs::write(&path, &data).unwrap();
-        assert!(
-            load_global_save(&mut ctx)
-                .unwrap_err()
-                .to_string()
-                .contains("unsupported global save version")
-        );
-
         let _ = fs::remove_dir_all(project_dir);
+    }
+
+    #[test]
+    fn native_unlocks_survive_title_restart_and_global_save_roundtrip() {
+        let project_dir = test_project_dir();
+        fs::create_dir_all(&project_dir).unwrap();
+        let mut stream = original_save::OriginalStreamWriter::new();
+        stream.push_i64(1234);
+        stream.push_fixed_i32_list(&[0, 1, 7], 3);
+        stream.push_fixed_i32_list(&[42], 3);
+        stream.push_fixed_str_list(&["persistent".into()], 3);
+        stream.push_fixed_str_list(&["name".into()], 702);
+        stream.push_i32(0);
+        stream.push_fixed_i32_list(&[1, 0, 1], 3);
+        stream.push_fixed_i32_list(&[0, 1], 2);
+        stream.push_i32(2);
+        for (name, seen) in [("voice one", false), ("角色", true)] {
+            stream.push_str(name);
+            stream.push_bool(seen);
+        }
+        original_save::write_global_save_file(&project_dir, &stream.into_inner()).unwrap();
+        let mut ctx = CommandContext::new(project_dir.clone());
+        let metadata = std::sync::Arc::new(
+            crate::runtime::scene_metadata::SceneMetadata::from_rows(vec![("scene".into(), 3)]),
+        );
+        ctx.scene_metadata.set(metadata.clone()).unwrap();
+        load_global_save(&mut ctx).unwrap();
+        ctx.globals.set_read_flag(0, 2);
+        for _ in 0..3 {
+            ctx.reset_for_scene_restart();
+            assert_eq!(ctx.globals.int_lists[&(codes::ELM_GLOBAL_G as u32)][1], 1);
+            assert_eq!(ctx.globals.int_lists[&(codes::ELM_GLOBAL_Z as u32)][0], 42);
+            assert_eq!(
+                ctx.globals.str_lists[&(codes::ELM_GLOBAL_M as u32)][0],
+                "persistent"
+            );
+            assert_eq!(
+                ctx.globals.str_lists[&(codes::ELM_GLOBAL_NAMAE_GLOBAL as u32)][0],
+                "name"
+            );
+            assert!(ctx.globals.read_flag(0, 2));
+            assert_eq!(ctx.tables.cg_flags, vec![1, 0, 1]);
+            assert_eq!(ctx.globals.bgm_table_flags, vec![false, true]);
+            assert_eq!(
+                ctx.globals.chrkoe_look_flags,
+                vec![("voice one".into(), false), ("角色".into(), true)]
+            );
+            assert_eq!(ctx.globals.syscom.total_play_time, 1234);
+        }
+        write_global_save(&ctx);
+        let mut reopened = CommandContext::new(project_dir.clone());
+        reopened.scene_metadata.set(metadata).unwrap();
+        load_global_save(&mut reopened).unwrap();
+        assert_eq!(
+            reopened.globals.int_lists[&(codes::ELM_GLOBAL_G as u32)][1],
+            1
+        );
+        assert!(reopened.globals.read_flag(0, 2));
+        assert_eq!(reopened.tables.cg_flags[..3], [1, 0, 1]);
+        assert!(reopened.globals.bgm_table_flags[1]);
+        assert_eq!(
+            reopened.globals.chrkoe_look_flags,
+            ctx.globals.chrkoe_look_flags
+        );
+        fs::remove_dir_all(project_dir).unwrap();
     }
 }

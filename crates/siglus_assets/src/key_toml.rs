@@ -1,6 +1,4 @@
 use std::fs::{self, OpenOptions};
-#[cfg(target_os = "horizon")]
-use std::io::Read;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -19,17 +17,6 @@ fn find_case_insensitive_child(parent: &Path, name: &str) -> Result<Option<PathB
         };
     }
     let exact = parent.join(name);
-
-    // libnx fsdev accepts sdmc:/ paths through open(2), but metadata/is_file
-    // can report false for the same file on the custom Horizon std target.
-    // The shipped key.toml filename is exact, so verify it by opening it and
-    // avoid a directory scan that would otherwise hide the configured key.
-    #[cfg(target_os = "horizon")]
-    {
-        return Ok(fs::File::open(&exact).ok().map(|_| exact));
-    }
-
-    #[cfg(not(target_os = "horizon"))]
     if exact.is_file() {
         return Ok(Some(exact));
     }
@@ -86,35 +73,8 @@ pub fn load_emote_key_from_project_dir(project_dir: &Path) -> Result<Option<u32>
 }
 
 pub fn load_emote_key_from_file(path: &Path) -> Result<Option<u32>> {
-    let text = read_key_toml_text(path)?;
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     parse_emote_key_toml(&text)
-}
-
-fn read_key_toml_text(path: &Path) -> Result<String> {
-    #[cfg(any(feature="nfs",feature="smb"))]
-    if game_network::fs::is_remote(path) {return Ok(game_network::fs::read_to_string(path)?);}
-    #[cfg(target_os = "horizon")]
-    {
-        let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 512];
-        loop {
-            let count = file
-                .read(&mut chunk)
-                .with_context(|| format!("read {}", path.display()))?;
-            if count == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&chunk[..count]);
-        }
-        return String::from_utf8(bytes)
-            .with_context(|| format!("decode UTF-8 {}", path.display()));
-    }
-
-    #[cfg(not(target_os = "horizon"))]
-    {
-        fs::read_to_string(path).with_context(|| format!("read {}", path.display()))
-    }
 }
 
 pub fn parse_emote_key_toml(text: &str) -> Result<Option<u32>> {
@@ -122,7 +82,7 @@ pub fn parse_emote_key_toml(text: &str) -> Result<Option<u32>> {
 }
 
 pub fn load_key16_from_file(path: &Path) -> Result<Option<[u8; 16]>> {
-    let text = read_key_toml_text(path)?;
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     parse_key16_toml(&text)
 }
 
@@ -141,12 +101,17 @@ pub fn parse_key16_toml(text: &str) -> Result<Option<[u8; 16]>> {
     Ok(Some(out))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StringEncryptionOverride {
-    #[default]
     Xor,
     None,
     Mdl,
+}
+
+impl Default for StringEncryptionOverride {
+    fn default() -> Self {
+        Self::Mdl
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -155,9 +120,8 @@ pub struct KeyTomlConfig {
     pub base_angou_code: Option<Vec<u8>>,
     pub game_angou_code: Option<Vec<u8>>,
     pub chain_order: Option<Vec<AngouStepKind>>,
-    /// Scene string-table decoding policy. Missing means the historical
-    /// runtime default (`xor`). `none` forces plain UTF-16, while `mdl` and
-    /// every other value request package-level MDL detection.
+    /// Scene string-table decoding policy. Missing requests package-level MDL
+    /// detection. `xor` and `none` remain available as explicit overrides.
     pub override_string_encryption: StringEncryptionOverride,
     /// Single variable DWORD from the canonical Emote PSB key state
     /// `0x075BCD15, 0x159A55E5, 0x1F123BB5, emote_key, 0, 0`.
@@ -172,19 +136,21 @@ pub fn load_key_toml_from_project_dir(project_dir: &Path) -> Result<Option<KeyTo
 }
 
 pub fn load_key_toml_from_file(path: &Path) -> Result<KeyTomlConfig> {
-    let text = read_key_toml_text(path)?;
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     parse_key_toml(&text)
 }
 
 pub fn parse_key_toml(text: &str) -> Result<KeyTomlConfig> {
-    Ok(KeyTomlConfig {
-        exe_key16: parse_key16_toml(text)?,
-        base_angou_code: parse_named_bytes(text, "base_angou_code", "base_angou_hex")?,
-        game_angou_code: parse_named_bytes(text, "game_angou_code", "game_angou_hex")?,
-        chain_order: parse_chain_order(text)?,
-        override_string_encryption: parse_string_encryption_override_toml(text),
-        emote_key: parse_named_u32(text, "emote_key")?,
-    })
+    let mut out = KeyTomlConfig::default();
+
+    out.exe_key16 = parse_key16_toml(text)?;
+    out.base_angou_code = parse_named_bytes(text, "base_angou_code", "base_angou_hex")?;
+    out.game_angou_code = parse_named_bytes(text, "game_angou_code", "game_angou_hex")?;
+    out.chain_order = parse_chain_order(text)?;
+    out.override_string_encryption = parse_string_encryption_override_toml(text);
+    out.emote_key = parse_named_u32(text, "emote_key")?;
+
+    Ok(out)
 }
 
 /// Atomically add or replace the 16-byte Siglus executable encryption key in
@@ -447,7 +413,7 @@ fn parse_named_bytes(text: &str, key: &str, alt_hex_key: &str) -> Result<Option<
 
 pub fn parse_string_encryption_override_toml(text: &str) -> StringEncryptionOverride {
     let Some(raw) = collect_scalar_rhs_for_key(text, "override_string_encryption") else {
-        return StringEncryptionOverride::Xor;
+        return StringEncryptionOverride::Mdl;
     };
     let raw = raw.trim().trim_matches('"').trim_matches('\'').trim();
     match raw.to_ascii_lowercase().as_str() {
@@ -833,12 +799,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn string_encryption_override_defaults_to_xor_and_accepts_auto_values() {
+    fn string_encryption_override_defaults_to_mdl_and_accepts_explicit_values() {
         assert_eq!(
             parse_key_toml("title = \"demo\"\n")
                 .unwrap()
                 .override_string_encryption,
-            StringEncryptionOverride::Xor
+            StringEncryptionOverride::Mdl
         );
         assert_eq!(
             parse_key_toml("override_string_encryption = xor\n")

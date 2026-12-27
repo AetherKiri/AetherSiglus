@@ -18,6 +18,10 @@ use crate::resource::{Kind, Resources};
 use crate::settings::{Settings, channel};
 
 #[cfg(not(target_os = "horizon"))]
+#[cfg(feature = "aether-audio")]
+use aether_pcm::HostBackend;
+#[cfg(not(target_os = "horizon"))]
+#[cfg(not(feature = "aether-audio"))]
 mod output;
 #[cfg(not(target_os = "horizon"))]
 use kira::manager::{AudioManager, AudioManagerSettings};
@@ -486,6 +490,10 @@ pub const WAV_CHANNELS: usize = 16;
 
 pub struct Sound {
     #[cfg(not(target_os = "horizon"))]
+    #[cfg(feature = "aether-audio")]
+    manager: Option<AudioManager<HostBackend>>,
+    #[cfg(not(target_os = "horizon"))]
+    #[cfg(not(feature = "aether-audio"))]
     manager: Option<AudioManager<output::Output>>,
     idle_since: Option<u64>,
     output_running: bool,
@@ -582,11 +590,18 @@ impl Sound {
         Self {
             #[cfg(not(target_os = "horizon"))]
             manager: if device && std::env::var_os("REALLIVE_NO_AUDIO").is_none() {
-                AudioManager::new(AudioManagerSettings {
-                    backend_settings: default_mode(gameexe) as u8,
-                    ..Default::default()
-                })
-                .ok()
+                #[cfg(feature = "aether-audio")]
+                {
+                    AudioManager::<HostBackend>::new(AudioManagerSettings::default()).ok()
+                }
+                #[cfg(not(feature = "aether-audio"))]
+                {
+                    AudioManager::new(AudioManagerSettings {
+                        backend_settings: default_mode(gameexe) as u8,
+                        ..Default::default()
+                    })
+                    .ok()
+                }
             } else {
                 None
             },
@@ -627,7 +642,7 @@ impl Sound {
             return;
         }
         self.mode = mode as u8;
-        #[cfg(not(target_os = "horizon"))]
+        #[cfg(all(not(target_os = "horizon"), not(feature = "aether-audio")))]
         if let Some(manager) = &mut self.manager {
             manager.backend_mut().set_mode(self.mode);
         }
@@ -636,7 +651,7 @@ impl Sound {
     fn wake_output(&mut self, _now: u64) {
         self.idle_since = None;
         self.output_running = true;
-        #[cfg(not(target_os = "horizon"))]
+        #[cfg(all(not(target_os = "horizon"), not(feature = "aether-audio")))]
         if let Some(manager) = &mut self.manager {
             manager.backend_mut().run(true, _now);
         }
@@ -1241,7 +1256,7 @@ impl Sound {
         {
             self.output_running = false;
         }
-        #[cfg(not(target_os = "horizon"))]
+        #[cfg(all(not(target_os = "horizon"), not(feature = "aether-audio")))]
         if let Some(manager) = &mut self.manager {
             manager.backend_mut().run(self.output_running, now);
         }

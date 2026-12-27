@@ -19,6 +19,8 @@ pub struct Uk2Game {
     pub config: Uk2Config,
     files: BTreeMap<String, PathBuf>,
     archives: Vec<DlbArchive>,
+    save_dir: Option<PathBuf>,
+    writable_files: BTreeMap<String, PathBuf>,
 }
 
 impl Uk2Game {
@@ -63,7 +65,24 @@ impl Uk2Game {
             config,
             files,
             archives,
+            save_dir: None,
+            writable_files: BTreeMap::new(),
         })
+    }
+
+    pub fn set_save_dir(&mut self, directory: &Path) -> Result<()> {
+        let mut writable_files = BTreeMap::new();
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                writable_files.insert(name.to_ascii_uppercase(), entry.path());
+            }
+        }
+        self.save_dir = Some(directory.to_owned());
+        self.writable_files = writable_files;
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -85,6 +104,11 @@ impl Uk2Game {
         self.archives
             .iter()
             .any(|archive| archive.entry(&mapped).is_some())
+    }
+
+    pub fn resolve_data_file(&self, engine_name: &str) -> Option<&Path> {
+        let key = map_virtual_extension(engine_name).to_ascii_uppercase();
+        self.writable_files.get(&key).or_else(|| self.files.get(&key)).map(PathBuf::as_path)
     }
 
     pub fn read(&self, engine_name: &str) -> Result<Vec<u8>> {
@@ -115,13 +139,26 @@ impl Uk2Game {
     pub fn write_file(&mut self, engine_name: &str, bytes: &[u8]) -> Result<()> {
         let mapped = map_virtual_extension(engine_name);
         let key = mapped.to_ascii_uppercase();
-        let path = match self.files.get(&key) {
-            Some(path) => path.clone(),
-            None => self.root.join(&key),
+        let path = if let Some(directory) = &self.save_dir {
+            if key.contains(['/', '\\', ':']) || matches!(key.as_str(), "" | "." | "..") {
+                bail!("UK2 save filename must be a single path component");
+            }
+            self.writable_files.get(&key)
+                .cloned()
+                .unwrap_or_else(|| directory.join(&key))
+        } else {
+            self.files.get(&key).cloned().unwrap_or_else(|| self.root.join(&key))
         };
+        if path.symlink_metadata().is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            bail!("UK2 save is a symbolic link");
+        }
         std::fs::write(&path, bytes)
             .with_context(|| format!("failed to write {}", path.display()))?;
-        self.files.insert(key, path);
+        if self.save_dir.is_some() {
+            self.writable_files.insert(key, path);
+        } else {
+            self.files.insert(key, path);
+        }
         Ok(())
     }
 

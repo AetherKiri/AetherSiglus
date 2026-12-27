@@ -6,8 +6,9 @@
 //! small ASCII bitmap fallback is used only to keep debug text visible.
 
 use crate::assets::RgbaImage;
-use crate::image_manager::{ImageHandle, ImageManager};
-use ab_glyph::{Font, FontArc, FontRef, PxScale, ScaleFont, point};
+use crate::font_fallback::{self, ResolvedFontFace};
+use crate::image_manager::{ImageId, ImageManager};
+use ab_glyph::{Font, FontArc, FontRef, FontVec, PxScale, ScaleFont, point};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -76,7 +77,7 @@ pub fn font_shadow_mode_flags(mode: i64) -> (bool, bool) {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextStyle {
     pub color: (u8, u8, u8),
     pub shadow_color: (u8, u8, u8),
@@ -95,7 +96,7 @@ pub enum TextSpriteLayer {
     Body,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PositionedTextGlyph {
     pub ch: char,
     pub x: i32,
@@ -109,9 +110,9 @@ pub struct PositionedTextGlyph {
     pub style: TextStyle,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct PositionedTextRender {
-    pub image: ImageHandle,
+    pub image: ImageId,
     pub offset_x: i32,
     pub offset_y: i32,
 }
@@ -134,6 +135,7 @@ impl Default for TextStyle {
 pub struct FontCache {
     layout_profile: crate::text_layout::TextLayoutProfile,
     font: Option<FontArc>,
+    epoch: u64,
     loaded_from: Option<PathBuf>,
     loaded_face_index: u32,
     /// Baseline distance from the top of the em square, as a fraction of the em.
@@ -164,7 +166,7 @@ pub struct FontCache {
 #[derive(Debug)]
 struct FallbackFontFile {
     path: PathBuf,
-    faces: OnceLock<Vec<FontArc>>,
+    faces: OnceLock<Vec<ResolvedFontFace>>,
 }
 
 /// Keep line metrics and existing glyphs on the selected face. Only the
@@ -203,15 +205,23 @@ impl<'a> ResolvedFonts<'a> {
         profile.cell(ch, full)
     }
 
+    fn fallback(self, ch: char) -> Option<&'a ResolvedFontFace> {
+        self.cache?.fallback_for_char(self.primary, ch)
+    }
+
     fn for_char(self, ch: char) -> &'a FontArc {
-        self.cache
-            .map_or(self.primary, |cache| cache.font_for_char(self.primary, ch))
+        self.fallback(ch).map_or(self.primary, |face| &face.font)
     }
 
     fn advance(self, ch: char, em_px: f32) -> f32 {
-        let font = self.for_char(ch);
-        let scaled = font.as_scaled(em_px_scale(font, em_px));
-        scaled.h_advance(scaled.glyph_id(ch)).max(0.0)
+        let font_px = em_px_scale(self.primary, em_px).y;
+        if let Some(face) = self.fallback(ch) {
+            let scale = font_fallback::normalized_px(self.primary, &face.font, font_px);
+            let scaled = face.font.as_scaled(scale);
+            scaled.h_advance(scaled.glyph_id(ch)).max(0.0)
+        } else {
+            font_fallback::glyph_advance(self.primary, ch, font_px).max(0.0)
+        }
     }
 
     /// Distance from the top of an `em_px`-tall cell to the baseline.
@@ -288,6 +298,7 @@ impl FontCache {
         Self {
             layout_profile: Default::default(),
             font: None,
+            epoch: 0,
             loaded_from: None,
             loaded_face_index: 0,
             em_ascent_ratio: 0.0,
@@ -360,10 +371,18 @@ impl FontCache {
     /// then the current SYSCOM configuration.  `tnm_update_font()` clears the
     /// original glyph manager when that face changes.  This method mirrors the
     /// same boundary and deliberately does not retain the first face forever.
+    pub fn font(&self) -> Option<&FontArc> { self.font.as_ref() }
+    pub fn epoch(&self) -> u64 { self.epoch }
+
     pub fn load_for_project_named(&mut self, project_dir: &Path, requested_name: &str) -> bool {
-        if self.is_current_for_project(project_dir, requested_name) {
-            return true;
-        }
+        let same = self.project_dir.as_deref() == Some(project_dir) && self.requested_name == normalize_font_name_for_match(requested_name.trim_start_matches('@')) && self.font.is_some();
+        let found = self.load_for_project_named_inner(project_dir, requested_name);
+        if !same { self.epoch=self.epoch.wrapping_add(1); }
+        crate::font_fallback::note_primary_font(project_dir, self.loaded_from.as_deref());
+        found
+    }
+
+    fn load_for_project_named_inner(&mut self, project_dir: &Path, requested_name: &str) -> bool {
         self.requested_name_spelling.clear();
         self.requested_name_spelling.push_str(requested_name);
         if self.project_dir.as_deref() != Some(project_dir) {
@@ -446,16 +465,16 @@ impl FontCache {
             if let Ok(font) = FontRef::try_from_slice(DEFAULT_FONT_BYTES) {
                 files.push(FallbackFontFile {
                     path: PathBuf::from("embedded:default-font"),
-                    faces: OnceLock::from(vec![FontArc::from(font)]),
+                    faces: OnceLock::from(vec![ResolvedFontFace::new(FontArc::from(font))]),
                 });
             }
             files
         })
     }
 
-    fn font_for_char<'a>(&'a self, primary: &'a FontArc, ch: char) -> &'a FontArc {
+    fn fallback_for_char(&self, primary: &FontArc, ch: char) -> Option<&ResolvedFontFace> {
         if primary.glyph_id(ch).0 != 0 || ch.is_control() {
-            return primary;
+            return None;
         }
         let cached = self
             .glyph_fallbacks
@@ -476,12 +495,13 @@ impl FontCache {
                             FontRef::try_from_slice_and_index(data, index)
                                 .ok()
                                 .map(FontArc::from)
+                                .map(ResolvedFontFace::new)
                         })
                         .collect()
                 });
                 faces
                     .iter()
-                    .position(|font| font.glyph_id(ch).0 != 0)
+                    .position(|face| face.font.glyph_id(ch).0 != 0)
                     .map(|face_index| (file_index, face_index))
             });
             if let Ok(mut cache) = self.glyph_fallbacks.lock() {
@@ -500,7 +520,6 @@ impl FontCache {
         };
         selected
             .and_then(|(file, face)| files[file].faces.get().and_then(|faces| faces.get(face)))
-            .unwrap_or(primary)
     }
 
     fn resolve_for_project_named(
@@ -705,7 +724,7 @@ impl FontCache {
         font_px: f32,
         max_w: u32,
         max_h: u32,
-    ) -> Option<ImageHandle> {
+    ) -> Option<ImageId> {
         self.render_text_into(images, None, text, font_px, max_w, max_h)
     }
 
@@ -717,7 +736,7 @@ impl FontCache {
         max_w: u32,
         max_h: u32,
         moji_space: Option<(i64, i64)>,
-    ) -> Option<ImageHandle> {
+    ) -> Option<ImageId> {
         let img = self.render_mwnd_text_rgba(text, font_px, max_w, max_h, moji_space)?;
         Some(images.insert_image(img))
     }
@@ -731,7 +750,7 @@ impl FontCache {
         max_h: u32,
         moji_space: Option<(i64, i64)>,
         style: TextStyle,
-    ) -> Option<ImageHandle> {
+    ) -> Option<ImageId> {
         self.render_mwnd_text_styled_into(
             images, None, text, font_px, max_w, max_h, moji_space, style,
         )
@@ -740,19 +759,19 @@ impl FontCache {
     pub fn render_mwnd_text_styled_into(
         &self,
         images: &mut ImageManager,
-        target: Option<ImageHandle>,
+        target: Option<ImageId>,
         text: &str,
         font_px: f32,
         max_w: u32,
         max_h: u32,
         moji_space: Option<(i64, i64)>,
         style: TextStyle,
-    ) -> Option<ImageHandle> {
+    ) -> Option<ImageId> {
         let img =
             self.render_mwnd_text_rgba_styled(text, font_px, max_w, max_h, moji_space, style)?;
         match target {
             Some(id) => {
-                images.replace_image(&id, img).ok()?;
+                images.replace_image(id, img).ok()?;
                 Some(id)
             }
             None => Some(images.insert_image(img)),
@@ -762,7 +781,7 @@ impl FontCache {
     pub fn render_positioned_glyphs_into(
         &self,
         images: &mut ImageManager,
-        target: Option<ImageHandle>,
+        target: Option<ImageId>,
         glyphs: &[PositionedTextGlyph],
         min_w: u32,
         min_h: u32,
@@ -773,7 +792,7 @@ impl FontCache {
     pub fn render_positioned_glyph_layer_into(
         &self,
         images: &mut ImageManager,
-        target: Option<ImageHandle>,
+        target: Option<ImageId>,
         glyphs: &[PositionedTextGlyph],
         min_w: u32,
         min_h: u32,
@@ -786,7 +805,7 @@ impl FontCache {
             render_positioned_glyphs_rgba(self.resolved_fonts(), glyphs, min_w, min_h, layer)?;
         let image = match target {
             Some(id) => {
-                images.replace_image(&id, img).ok()?;
+                images.replace_image(id, img).ok()?;
                 id
             }
             None => images.insert_image(img),
@@ -805,7 +824,7 @@ impl FontCache {
     pub fn render_single_glyph_layer_into(
         &self,
         images: &mut ImageManager,
-        target: Option<ImageHandle>,
+        target: Option<ImageId>,
         glyph: PositionedTextGlyph,
         layer: TextSpriteLayer,
     ) -> Option<PositionedTextRender> {
@@ -818,16 +837,16 @@ impl FontCache {
     pub fn render_text_into(
         &self,
         images: &mut ImageManager,
-        target: Option<ImageHandle>,
+        target: Option<ImageId>,
         text: &str,
         font_px: f32,
         max_w: u32,
         max_h: u32,
-    ) -> Option<ImageHandle> {
+    ) -> Option<ImageId> {
         let img = self.render_text_rgba(text, font_px, max_w, max_h)?;
         match target {
             Some(id) => {
-                images.replace_image(&id, img).ok()?;
+                images.replace_image(id, img).ok()?;
                 Some(id)
             }
             None => Some(images.insert_image(img)),
@@ -838,7 +857,7 @@ impl FontCache {
     pub fn render_editbox_into(
         &self,
         images: &mut ImageManager,
-        target: Option<ImageHandle>,
+        target: Option<ImageId>,
         text: &str,
         cursor_pos: usize,
         selection: Option<(usize, usize)>,
@@ -850,7 +869,7 @@ impl FontCache {
         font_px: f32,
         max_w: u32,
         max_h: u32,
-    ) -> Option<ImageHandle> {
+    ) -> Option<ImageId> {
         let img = render_editbox_rgba(
             self.resolved_fonts(),
             text,
@@ -867,7 +886,7 @@ impl FontCache {
         )?;
         match target {
             Some(id) => {
-                images.replace_image(&id, img).ok()?;
+                images.replace_image(id, img).ok()?;
                 Some(id)
             }
             None => Some(images.insert_image(img)),
@@ -946,7 +965,7 @@ impl FontCache {
     pub fn render_mwnd_text_layer_styled_into(
         &self,
         images: &mut ImageManager,
-        target: Option<ImageHandle>,
+        target: Option<ImageId>,
         text: &str,
         font_px: f32,
         max_w: u32,
@@ -955,7 +974,7 @@ impl FontCache {
         style: TextStyle,
         vertical: bool,
         layer: TextSpriteLayer,
-    ) -> Option<ImageHandle> {
+    ) -> Option<ImageId> {
         let img = self.render_mwnd_text_rgba_layer_styled(
             text,
             font_px,
@@ -968,7 +987,7 @@ impl FontCache {
         )?;
         match target {
             Some(id) => {
-                images.replace_image(&id, img).ok()?;
+                images.replace_image(id, img).ok()?;
                 Some(id)
             }
             None => Some(images.insert_image(img)),
@@ -1417,7 +1436,7 @@ pub fn render_text_image_basic(
     font_px: u32,
     max_w: u32,
     max_h: u32,
-) -> Option<ImageHandle> {
+) -> Option<ImageId> {
     let img = render_text_image_basic_rgba(text, font_px, max_w, max_h)?;
     Some(images.insert_image(img))
 }
@@ -1673,12 +1692,12 @@ fn render_positioned_glyphs_rgba(
 }
 
 #[derive(Debug, Clone)]
-struct RasterGlyph {
-    width: usize,
-    height: usize,
-    xmin: i32,
-    ymin: i32,
-    bitmap: Vec<u8>,
+pub(crate) struct RasterGlyph {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) xmin: i32,
+    pub(crate) ymin: i32,
+    pub(crate) bitmap: Vec<u8>,
 }
 
 fn positioned_glyph_origin(
@@ -1790,9 +1809,20 @@ fn rotate_raster_glyph_clockwise(src: RasterGlyph) -> RasterGlyph {
     }
 }
 
-fn rasterize_ab_glyph(font: ResolvedFonts<'_>, ch: char, font_px: f32) -> RasterGlyph {
-    let font = font.for_char(ch);
-    let scale = em_px_scale(font, font_px);
+/// Rasterize one glyph with glyph-level font fallback and an LRU-cached
+/// result. All raster entry points route through here; see the
+/// `font_fallback` module docs for the chain and cache design.
+fn rasterize_ab_glyph(fonts: ResolvedFonts<'_>, ch: char, em_px: f32) -> RasterGlyph {
+    let font_px = em_px_scale(fonts.primary, em_px).y;
+    if let Some(face) = fonts.fallback(ch) {
+        font_fallback::rasterize_resolved_glyph_cached(fonts.primary, face, ch, font_px)
+    } else {
+        font_fallback::rasterize_glyph_cached(fonts.primary, ch, font_px)
+    }
+}
+
+pub(crate) fn rasterize_ab_glyph_uncached(font: &FontArc, ch: char, font_px: f32) -> RasterGlyph {
+    let scale = PxScale::from(font_px.max(1.0));
     let scaled = font.as_scaled(scale);
     let glyph_id = scaled.glyph_id(ch);
     let glyph = glyph_id.with_scale_and_position(scale, point(0.0, 0.0));
@@ -2376,9 +2406,9 @@ fn draw_glyph_bitmap_face(
 
 fn blend_rgba_pixel(rgba: &mut [u8], w: u32, x: u32, y: u32, sr: u8, sg: u8, sb: u8, sa: u8) {
     let idx = ((y * w + x) * 4) as usize;
-    // Cfont_copy uses 32-bit `int` work tables/arithmetic. The destination
-    // term can reach 255^3, so u16 is non-original and overflows in debug
-    // builds for ordinary coloured glyph overlaps.
+    // The destination term multiplies three byte-sized factors before dividing
+    // by 255. Its intermediate can reach 255^3, so u16 would overflow for
+    // ordinary coloured glyph/outline overlaps (and panic in debug builds).
     let da = rgba[idx + 3] as u32;
     let sa_u = sa as u32;
     let inv_sa = 255u32.saturating_sub(sa_u);
@@ -2610,8 +2640,6 @@ fn normalize_font_name_for_match(name: &str) -> String {
         .collect()
 }
 
-/// A font file seen by any `FontCache`: the normalized names of each face,
-/// and the file's bytes once a face of it is used.
 struct FontFileInfo {
     face_names: Vec<Vec<String>>,
     data: Option<&'static [u8]>,
@@ -2655,7 +2683,7 @@ fn font_file_face(path: &Path, normalized_name: &str) -> Option<(&'static [u8], 
     Some((data?, face_index?))
 }
 
-/// The normalized engine-visible names (family, full, typographic family,
+/// The original engine-visible names (family, full, typographic family,
 /// WWS family, PostScript) of every face in a font file or collection.
 fn font_face_names(bytes: &[u8]) -> Vec<Vec<String>> {
     let face_count = ttf_parser::fonts_in_collection(bytes).unwrap_or(1);
@@ -2678,7 +2706,6 @@ fn font_face_names(bytes: &[u8]) -> Vec<Vec<String>> {
                     )
                 })
                 .filter_map(|name| name.to_string())
-                .map(|value| normalize_font_name_for_match(value.trim_start_matches('@')))
                 .collect()
         })
         .collect()
@@ -2691,7 +2718,8 @@ fn matching_face_in_names(face_names: &[Vec<String>], normalized_name: &str) -> 
     let mut partial_match = None;
     for (face_index, names) in face_names.iter().enumerate() {
         let face_index = face_index as u32;
-        for key in names {
+        for name in names {
+            let key = normalized_font_name(name);
             if key == normalized_name {
                 return Some(face_index);
             }
@@ -2749,6 +2777,50 @@ fn font_path_priority(path: &Path) -> (u8, u8, String) {
 
 // Share the same project-first order for named faces, generic primary fonts,
 // and per-glyph fallback. Some games keep their only font in dat/.
+pub(crate) fn project_font_paths(project_dir: &Path) -> impl Iterator<Item = PathBuf> {
+    project_font_dirs(project_dir)
+        .into_iter()
+        .filter_map(|dir| crate::resource::resolve_game_path(&dir).ok().flatten())
+        .filter_map(|dir| crate::resource::fs::read_dir(&dir).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_supported_font_path(path) && crate::resource::game_file_exists(path))
+}
+
+// Keep the family spelling for the picker. Localized fonts commonly keep
+// the original filename while changing their internal OpenType names.
+pub(crate) fn project_font_names(project_dir: &Path) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let files = FONT_FILES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    for path in project_font_paths(project_dir) {
+        let Ok(mut cache) = files.lock() else {
+            continue;
+        };
+        let info = match cache.entry(path) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let Ok(bytes) = crate::resource::read_file_bytes(e.key()) else {
+                    continue;
+                };
+                e.insert(FontFileInfo {
+                    face_names: font_face_names(&bytes),
+                    data: None,
+                })
+            }
+        };
+        for face in &info.face_names {
+            if let Some(name) = face
+                .first()
+                .filter(|n| !n.is_empty() && !n.contains(['\r', '\n']))
+            {
+                names.insert(name.clone());
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
 fn project_font_dirs(project_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![
         project_dir.join("font"),
@@ -3071,8 +3143,11 @@ mod fallback_tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let root =
-                std::env::temp_dir().join(format!("siglus-font-{}-{stamp}", std::process::id()));
+            // Parallel font tests can observe the same system clock tick.
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = std::env::temp_dir()
+                .join(format!("siglus-font-{}-{stamp}-{id}", std::process::id()));
             std::fs::create_dir(&root).unwrap();
             Self(root)
         }
@@ -3138,7 +3213,7 @@ mod fallback_tests {
         cache.font = Some(primary);
         cache.fallback_files = OnceLock::from(vec![FallbackFontFile {
             path: PathBuf::from("test:fallback"),
-            faces: OnceLock::from(vec![full.clone()]),
+            faces: OnceLock::from(vec![ResolvedFontFace::new(full.clone())]),
         }]);
         (cache, full)
     }
@@ -3205,6 +3280,7 @@ mod fallback_tests {
         let path = project.write("dat", "bundled.ttf", DEFAULT_FONT_BYTES);
         let family = font_face_names(DEFAULT_FONT_BYTES)[0][0].clone();
         assert!(!family.is_empty());
+        assert!(project_font_names(&project.0).contains(&family));
         for requested in [family.clone(), format!("@{family}")] {
             let mut cache = FontCache::new();
             assert!(cache.load_for_project_named(&project.0, &requested));
@@ -3309,6 +3385,32 @@ mod fallback_tests {
             cache.glyph_fallbacks.lock().unwrap().get(&'\u{10ffff}'),
             Some(&None)
         );
+    }
+
+    #[test]
+    fn fallback_raster_and_advance_match_the_primary_em_size() {
+        let (mut cache, full) = fixture();
+        // Keep the outlines unchanged while making the primary's em half as
+        // large at the same line height. The fallback still gets a 32 px em.
+        let mut bytes = primary_font_bytes();
+        let count = u16::from_be_bytes(bytes[4..6].try_into().unwrap()) as usize;
+        let record = (0..count)
+            .map(|i| 12 + i * 16)
+            .find(|&at| &bytes[at..at + 4] == b"head")
+            .unwrap();
+        let offset =
+            u32::from_be_bytes(bytes[record + 8..record + 12].try_into().unwrap()) as usize;
+        let units = full.units_per_em().unwrap() as u16;
+        bytes[offset + 18..offset + 20].copy_from_slice(&(units / 2).to_be_bytes());
+        cache.font = Some(FontArc::try_from_vec(bytes).unwrap());
+        let fonts = cache.resolved_fonts().unwrap();
+        let glyph = rasterize_ab_glyph(fonts, '中', 32.0);
+        let scale = 32.0 * full.height_unscaled() / full.units_per_em().unwrap();
+        let expected = rasterize_ab_glyph_uncached(&full, '中', scale);
+        assert_eq!((glyph.width, glyph.height), (expected.width, expected.height));
+        assert_eq!(glyph.bitmap, expected.bitmap);
+        let scaled = full.as_scaled(scale);
+        assert_eq!(fonts.advance('中', 32.0), scaled.h_advance(scaled.glyph_id('中')));
     }
 
     #[test]
@@ -3429,21 +3531,43 @@ mod font_shadow_mode_tests {
     }
 
     #[test]
-    fn blend_over_opaque_destination_does_not_overflow() {
-        // Semi-transparent glyph blended over an already-opaque pixel:
-        // dst * da * inv_sa = 255 * 255 * 127 ~= 8.3M, which overflowed the
-        // u16 intermediate (`attempt to multiply with overflow` in debug).
-        let mut rgba = vec![255u8; 4]; // opaque destination
-        blend_rgba_pixel(&mut rgba, 1, 0, 0, 255, 255, 255, 128);
-        // out_a = 128 + 255 - 128*255/255 = 255; blend -> 255
-        assert_eq!(rgba[0], 255);
-        assert_eq!(rgba[3], 255);
-    }
-
-    #[test]
-    fn coloured_glyph_blend_uses_wide_original_integer_arithmetic() {
+    fn coloured_glyph_faces_blend_over_opaque_pixels_without_overflow() {
         let mut rgba = [255, 220, 192, 255];
         blend_rgba_pixel(&mut rgba, 1, 0, 0, 80, 160, 240, 128);
         assert_eq!(rgba, [167, 190, 216, 255]);
+    }
+
+    #[test]
+    fn coloured_glyph_blend_matches_wide_reference_for_all_alpha_pairs() {
+        let source = [80u8, 160, 240];
+        for sa in 0..=255u8 {
+            for da in 0..=255u8 {
+                let destination = [255u8, 129, 37, da];
+                let mut actual = destination;
+                blend_rgba_pixel(&mut actual, 1, 0, 0, source[0], source[1], source[2], sa);
+
+                let source_alpha = u64::from(sa);
+                let destination_alpha = u64::from(da);
+                let alpha =
+                    source_alpha + destination_alpha - source_alpha * destination_alpha / 255;
+                let mut expected = [0u8; 4];
+                if alpha != 0 {
+                    for channel in 0..3 {
+                        let foreground = u64::from(source[channel]) * source_alpha;
+                        let background = u64::from(destination[channel])
+                            * destination_alpha
+                            * (255 - source_alpha)
+                            / 255;
+                        expected[channel] =
+                            ((foreground + background + alpha / 2) / alpha).min(255) as u8;
+                    }
+                    expected[3] = alpha as u8;
+                }
+                assert_eq!(
+                    actual, expected,
+                    "source alpha={sa}, destination alpha={da}"
+                );
+            }
+        }
     }
 }

@@ -34,12 +34,12 @@ impl Engine {
 
     pub fn resource_exists(&self, name: &[u8]) -> bool {
         let name = Self::engine_name(name);
-        self.game.resolve(&name).is_some()
+        self.game.resolve_data_file(&name).is_some()
     }
 
     pub fn read_data_file(&self, name: &[u8]) -> Option<Vec<u8>> {
         let name = Self::engine_name(name);
-        let path = self.game.resolve(&name)?;
+        let path = self.game.resolve_data_file(&name)?;
         std::fs::read(path).ok()
     }
 

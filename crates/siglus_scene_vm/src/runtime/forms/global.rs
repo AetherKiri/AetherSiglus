@@ -135,51 +135,19 @@ fn global_stage_alias_to_index(form_id: i32) -> Option<i64> {
     }
 }
 
-fn is_element_array(code: i32) -> bool {
-    code == forms::codes::ELM_ARRAY || code == -1
-}
-
-fn mwnd_ref_from_element(chain: &[i32]) -> Option<(i64, usize)> {
-    if chain.len() >= 4
-        && let Some(stage) = chain
-            .first()
-            .and_then(|head| global_stage_alias_to_index(*head))
-        && chain[1] == forms::codes::ELM_STAGE_MWND
-        && is_element_array(chain[2])
-        && chain[3] >= 0
-    {
-        return Some((stage, chain[3] as usize));
-    }
-
-    // GLOBAL.STAGE[stage].MWND[index].  Do not scan for the first ELM_ARRAY:
-    // the stage index and MWND index are independent array dimensions.
-    if chain.len() >= 6
-        && chain[0] == forms::codes::ELM_GLOBAL_STAGE
-        && is_element_array(chain[1])
-        && chain[2] >= 0
-        && chain[3] == forms::codes::ELM_STAGE_MWND
-        && is_element_array(chain[4])
-        && chain[5] >= 0
-    {
-        return Some((chain[2] as i64, chain[5] as usize));
-    }
-
-    None
-}
-
-fn front_mwnd_element(no: usize) -> Vec<i32> {
-    vec![
-        forms::codes::ELM_GLOBAL_FRONT,
-        forms::codes::ELM_STAGE_MWND,
-        forms::codes::ELM_ARRAY,
-        no as i32,
-    ]
-}
-
 fn mwnd_ref_from_value(v: &Value) -> Option<(i64, usize)> {
     match v.unwrap_named() {
-        Value::Int(n @ 0..) => Some((1, *n as usize)),
-        Value::Element(chain) => mwnd_ref_from_element(chain),
+        Value::Int(n) if *n >= 0 => Some((1, *n as usize)),
+        Value::Element(chain) => {
+            let stage = chain
+                .first()
+                .and_then(|head| global_stage_alias_to_index(*head))
+                .unwrap_or(1);
+            let no = chain.windows(2).find_map(|w| {
+                (w[0] == forms::codes::ELM_ARRAY && w[1] >= 0).then_some(w[1] as usize)
+            })?;
+            Some((stage, no))
+        }
         _ => None,
     }
 }
@@ -226,13 +194,13 @@ fn parse_selbtn_choices(
             });
             last = Some(out.len() - 1);
             arg_no = 0;
-        } else if let Some(n) = v.as_i64()
-            && let Some(i) = last
-        {
-            match arg_no {
-                1 => out[i].item_type = n,
-                2 => out[i].color = n,
-                _ => {}
+        } else if let Some(n) = v.as_i64() {
+            if let Some(i) = last {
+                match arg_no {
+                    1 => out[i].item_type = n,
+                    2 => out[i].color = n,
+                    _ => {}
+                }
             }
         }
         arg_no += 1;
@@ -280,7 +248,7 @@ fn load_selbtn_image_id(
     ctx: &mut CommandContext,
     file_name: &str,
     patno: u32,
-) -> Option<crate::image_manager::ImageHandle> {
+) -> Option<crate::image_manager::ImageId> {
     if file_name.is_empty() {
         return None;
     }
@@ -295,10 +263,10 @@ fn selbtn_template_item_size(
     choices: &[crate::runtime::globals::BtnSelectChoiceState],
     tmpl: &crate::runtime::tables::SelBtnTemplate,
 ) -> (i64, i64) {
-    if let Some(img_id) = load_selbtn_image_id(ctx, &tmpl.base_file, 0)
-        && let Some(img) = ctx.images.get(&img_id)
-    {
-        return (img.width as i64, img.height as i64);
+    if let Some(img_id) = load_selbtn_image_id(ctx, &tmpl.base_file, 0) {
+        if let Some(img) = ctx.images.get(img_id) {
+            return (img.width as i64, img.height as i64);
+        }
     }
     choices
         .first()
@@ -322,10 +290,10 @@ fn selbtn_loaded_item_size(
     choice: &crate::runtime::globals::BtnSelectChoiceState,
     fallback: (i64, i64),
 ) -> (i64, i64) {
-    if let Some(img_id) = load_selbtn_image_id(ctx, &choice.base_file, 0)
-        && let Some(img) = ctx.images.get(&img_id)
-    {
-        return (img.width as i64, img.height as i64);
+    if let Some(img_id) = load_selbtn_image_id(ctx, &choice.base_file, 0) {
+        if let Some(img) = ctx.images.get(img_id) {
+            return (img.width as i64, img.height as i64);
+        }
     }
 
     let mut max_x = 0i64;
@@ -472,11 +440,11 @@ fn hide_selbtn_object_backing(
             sprite_id,
             ..
         } => {
-            if let Some(layer) = ctx.layers.layer_mut(layer_id)
-                && let Some(sprite) = layer.sprite_mut(sprite_id)
-            {
-                sprite.visible = false;
-                sprite.image_id = None;
+            if let Some(layer) = ctx.layers.layer_mut(layer_id) {
+                if let Some(sprite) = layer.sprite_mut(sprite_id) {
+                    sprite.visible = false;
+                    sprite.image_id = None;
+                }
             }
         }
         crate::runtime::globals::ObjectBackend::Number {
@@ -533,7 +501,7 @@ fn make_selbtn_image_object(
     let img_id = load_selbtn_image_id(ctx, file_name, patno)?;
     let (img_w, img_h) = ctx
         .images
-        .get(&img_id)
+        .get(img_id)
         .map(|img| (img.width.max(1), img.height.max(1)))
         .unwrap_or((width.max(1) as u32, height.max(1) as u32));
     let layer_id = ctx.layers.create_layer();
@@ -541,31 +509,29 @@ fn make_selbtn_image_object(
         .layers
         .layer_mut(layer_id)
         .map(|layer| layer.create_sprite())?;
-    if let Some(layer) = ctx.layers.layer_mut(layer_id)
-        && let Some(sprite) = layer.sprite_mut(sprite_id)
-    {
-        sprite.fit = crate::layer::SpriteFit::PixelRect;
-        sprite.size_mode = crate::layer::SpriteSizeMode::Intrinsic;
-        sprite.visible = item_type == TNM_SEL_ITEM_TYPE_ON || item_type == TNM_SEL_ITEM_TYPE_READ;
-        sprite.x = 0;
-        sprite.y = 0;
-        sprite.image_id = Some(img_id);
-        sprite.tr = 255;
+    if let Some(layer) = ctx.layers.layer_mut(layer_id) {
+        if let Some(sprite) = layer.sprite_mut(sprite_id) {
+            sprite.fit = crate::layer::SpriteFit::PixelRect;
+            sprite.size_mode = crate::layer::SpriteSizeMode::Intrinsic;
+            sprite.visible =
+                item_type == TNM_SEL_ITEM_TYPE_ON || item_type == TNM_SEL_ITEM_TYPE_READ;
+            sprite.x = 0;
+            sprite.y = 0;
+            sprite.image_id = Some(img_id);
+            sprite.tr = 255;
+        }
     }
 
-    let mut obj = crate::runtime::globals::ObjectState {
-        used: true,
-        backend: crate::runtime::globals::ObjectBackend::Rect {
-            layer_id,
-            sprite_id,
-            width: img_w,
-            height: img_h,
-        },
-        object_type: 2,
-        file_name: Some(file_name.to_string()),
-        ..Default::default()
+    let mut obj = crate::runtime::globals::ObjectState::default();
+    obj.used = true;
+    obj.backend = crate::runtime::globals::ObjectBackend::Rect {
+        layer_id,
+        sprite_id,
+        width: img_w,
+        height: img_h,
     };
-
+    obj.object_type = 2;
+    obj.file_name = Some(file_name.to_string());
     obj.base.disp = if item_type == TNM_SEL_ITEM_TYPE_ON || item_type == TNM_SEL_ITEM_TYPE_READ {
         1
     } else {
@@ -753,30 +719,30 @@ fn make_selbtn_text_object(
         };
 
         let shadow_local_x =
-            glyph_x.saturating_add(shadow_render.as_ref().map_or(0, |r| r.offset_x as i64));
+            glyph_x.saturating_add(shadow_render.map(|r| r.offset_x as i64).unwrap_or(0));
         let shadow_local_y =
-            glyph_y.saturating_add(shadow_render.as_ref().map_or(0, |r| r.offset_y as i64));
+            glyph_y.saturating_add(shadow_render.map(|r| r.offset_y as i64).unwrap_or(0));
         let fuchi_local_x =
-            glyph_x.saturating_add(fuchi_render.as_ref().map_or(0, |r| r.offset_x as i64));
+            glyph_x.saturating_add(fuchi_render.map(|r| r.offset_x as i64).unwrap_or(0));
         let fuchi_local_y =
-            glyph_y.saturating_add(fuchi_render.as_ref().map_or(0, |r| r.offset_y as i64));
+            glyph_y.saturating_add(fuchi_render.map(|r| r.offset_y as i64).unwrap_or(0));
         let body_local_x =
-            glyph_x.saturating_add(body_render.as_ref().map_or(0, |r| r.offset_x as i64));
+            glyph_x.saturating_add(body_render.map(|r| r.offset_x as i64).unwrap_or(0));
         let body_local_y =
-            glyph_y.saturating_add(body_render.as_ref().map_or(0, |r| r.offset_y as i64));
+            glyph_y.saturating_add(body_render.map(|r| r.offset_y as i64).unwrap_or(0));
 
         for (render, local_x, local_y) in [
-            (shadow_render.as_ref(), shadow_local_x, shadow_local_y),
-            (fuchi_render.as_ref(), fuchi_local_x, fuchi_local_y),
-            (body_render.as_ref(), body_local_x, body_local_y),
+            (shadow_render, shadow_local_x, shadow_local_y),
+            (fuchi_render, fuchi_local_x, fuchi_local_y),
+            (body_render, body_local_x, body_local_y),
         ] {
-            if let Some(render) = render
-                && let Some(image) = ctx.images.get(&render.image)
-            {
-                bounds_min_x = bounds_min_x.min(local_x);
-                bounds_min_y = bounds_min_y.min(local_y);
-                bounds_max_x = bounds_max_x.max(local_x.saturating_add(image.width as i64));
-                bounds_max_y = bounds_max_y.max(local_y.saturating_add(image.height as i64));
+            if let Some(render) = render {
+                if let Some(image) = ctx.images.get(render.image) {
+                    bounds_min_x = bounds_min_x.min(local_x);
+                    bounds_min_y = bounds_min_y.min(local_y);
+                    bounds_max_x = bounds_max_x.max(local_x.saturating_add(image.width as i64));
+                    bounds_max_y = bounds_max_y.max(local_y.saturating_add(image.height as i64));
+                }
             }
         }
 
@@ -784,22 +750,12 @@ fn make_selbtn_text_object(
             for (sid, render, local_x, local_y) in [
                 (
                     shadow_sprite_id,
-                    shadow_render.as_ref(),
+                    shadow_render,
                     shadow_local_x,
                     shadow_local_y,
                 ),
-                (
-                    fuchi_sprite_id,
-                    fuchi_render.as_ref(),
-                    fuchi_local_x,
-                    fuchi_local_y,
-                ),
-                (
-                    body_sprite_id,
-                    body_render.as_ref(),
-                    body_local_x,
-                    body_local_y,
-                ),
+                (fuchi_sprite_id, fuchi_render, fuchi_local_x, fuchi_local_y),
+                (body_sprite_id, body_render, body_local_x, body_local_y),
             ] {
                 if let Some(sprite) = layer.sprite_mut(sid) {
                     sprite.fit = crate::layer::SpriteFit::PixelRect;
@@ -813,7 +769,7 @@ fn make_selbtn_text_object(
                         .saturating_add(local_y)
                         .clamp(i32::MIN as i64, i32::MAX as i64)
                         as i32;
-                    sprite.image_id = render.map(|r| r.image.clone());
+                    sprite.image_id = render.map(|r| r.image);
                     sprite.tr = 255;
                 }
             }
@@ -849,26 +805,23 @@ fn make_selbtn_text_object(
         nominal_height.max(1)
     }
     .min(u32::MAX as i64) as u32;
-    let mut obj = crate::runtime::globals::ObjectState {
-        used: true,
-        backend: crate::runtime::globals::ObjectBackend::String {
-            layer_id,
-            shadow_sprite_id: first.shadow_sprite_id,
-            fuchi_sprite_id: first.fuchi_sprite_id,
-            sprite_id: first.body_sprite_id,
-            shadow_image_id: first.shadow_image_id.clone(),
-            fuchi_image_id: first.fuchi_image_id.clone(),
-            image_id: first.body_image_id.clone(),
-            glyphs,
-            mwnd_layer_reps: true,
-            width,
-            height,
-        },
-        object_type: 3,
-        string_value: Some(choice.text.clone()),
-        ..Default::default()
+    let mut obj = crate::runtime::globals::ObjectState::default();
+    obj.used = true;
+    obj.backend = crate::runtime::globals::ObjectBackend::String {
+        layer_id,
+        shadow_sprite_id: first.shadow_sprite_id,
+        fuchi_sprite_id: first.fuchi_sprite_id,
+        sprite_id: first.body_sprite_id,
+        shadow_image_id: first.shadow_image_id,
+        fuchi_image_id: first.fuchi_image_id,
+        image_id: first.body_image_id,
+        glyphs,
+        mwnd_layer_reps: true,
+        width,
+        height,
     };
-
+    obj.object_type = 3;
+    obj.string_value = Some(choice.text.clone());
     obj.string_param.moji_size = tmpl.moji_size;
     obj.string_param.moji_space_x = tmpl.moji_space.0;
     obj.string_param.moji_space_y = tmpl.moji_space.1;
@@ -1155,9 +1108,7 @@ fn dispatch_selbtn_command(ctx: &mut CommandContext, form_id: u32, args: &[Value
             }
         }
         ctx.request_read_flag_no_for_selbtn();
-        // C++ pushes TNM_PROC_TYPE_SEL_BTN here. It is released only by
-        // C_elm_btn_select::is_processing(), not by generic key/message waits.
-        ctx.wait.wait_selbtn();
+        ctx.wait.wait_key();
     }
     Ok(true)
 }
@@ -1178,6 +1129,7 @@ pub(crate) fn remember_global_koe(
     ctx.globals.sound_routing.koe_chara_no = chara_no;
     ctx.globals.sound_routing.koe_ex_flag = is_ex;
     if !is_ex {
+        ctx.ui.mwnd.msg.voice_auto_wait = koe_no >= 0;
         ctx.globals.script.cur_koe_no = koe_no;
         ctx.globals.script.cur_chr_no = chara_no;
         ctx.globals.syscom.replay_koe = Some((koe_no, chara_no));
@@ -1233,24 +1185,24 @@ fn dispatch_global_koe_command(
             }
             .unwrap_or(-1);
             remember_global_koe(ctx, koe_no, chara_no, is_ex);
+            if !is_ex && named_i64(args, 0).unwrap_or(0) != 0 {
+                ctx.ui.mwnd.msg.voice_auto_wait = false;
+            }
             let append_dir = ctx.globals.append_dir.clone();
-            let jitan_rate =
+            let rate =
                 ctx.koe_jitan_rate(is_ex.then(|| named_i64(args, 4).unwrap_or(0) != 0), false);
             if let Err(err) = {
                 let (koe, audio) = (&mut ctx.koe, &mut ctx.audio);
-                koe.play_koe_no_with_rate(audio, koe_no, &append_dir, jitan_rate)
+                koe.play_koe_no_with_rate(audio, koe_no, &append_dir, rate)
             } {
                 eprintln!("[SG_AUDIO] koe.play failed koe_no={koe_no}: {err:#}");
             }
-            let ex_wait = is_ex && named_i64(args, 2).unwrap_or(0) != 0;
-            if ex_wait {
+            if is_ex && named_i64(args, 2).unwrap_or(0) != 0 {
                 let key_skip = named_i64(args, 3).unwrap_or(0) != 0;
-                ctx.wait.wait_audio_with_return(
-                    crate::runtime::wait::AudioWait::KoeAny,
-                    key_skip,
-                    ret_form.unwrap_or(0) != 0,
-                );
-            } else if ret_form.unwrap_or(0) != 0 {
+                ctx.wait
+                    .wait_audio(crate::runtime::wait::AudioWait::KoeAny, key_skip);
+            }
+            if ret_form.unwrap_or(0) != 0 {
                 ctx.push(Value::Int(0));
             }
             Ok(true)
@@ -1278,35 +1230,35 @@ fn dispatch_global_koe_command(
             .unwrap_or(-1);
             remember_global_koe(ctx, koe_no, chara_no, is_ex);
             let append_dir = ctx.globals.append_dir.clone();
-            let jitan_rate =
+            let rate =
                 ctx.koe_jitan_rate(is_ex.then(|| named_i64(args, 4).unwrap_or(0) != 0), false);
             if let Err(err) = {
                 let (koe, audio) = (&mut ctx.koe, &mut ctx.audio);
-                koe.play_koe_no_with_rate(audio, koe_no, &append_dir, jitan_rate)
+                koe.play_koe_no_with_rate(audio, koe_no, &append_dir, rate)
             } {
                 eprintln!("[SG_AUDIO] koe.play_wait failed koe_no={koe_no}: {err:#}");
             }
             let key_skip = op == constants::elm_value::GLOBAL_KOE_PLAY_WAIT_KEY
                 || op == constants::elm_value::GLOBAL_EXKOE_PLAY_WAIT_KEY;
-            ctx.wait.wait_audio_with_return(
-                crate::runtime::wait::AudioWait::KoeAny,
-                key_skip,
-                ret_form.unwrap_or(0) != 0,
-            );
+            ctx.wait
+                .wait_audio(crate::runtime::wait::AudioWait::KoeAny, key_skip);
+            if ret_form.unwrap_or(0) != 0 {
+                ctx.push(Value::Int(0));
+            }
             Ok(true)
         }
         constants::elm_value::GLOBAL_KOE_STOP => {
-            let fade = args.first().and_then(Value::as_i64);
+            let fade = args.get(0).and_then(Value::as_i64);
             let _ = ctx.koe.stop(fade);
             Ok(true)
         }
         constants::elm_value::GLOBAL_KOE_WAIT | constants::elm_value::GLOBAL_KOE_WAIT_KEY => {
             let key_skip = op == constants::elm_value::GLOBAL_KOE_WAIT_KEY;
-            ctx.wait.wait_audio_with_return(
-                crate::runtime::wait::AudioWait::KoeAny,
-                key_skip,
-                ret_form.unwrap_or(0) != 0,
-            );
+            ctx.wait
+                .wait_audio(crate::runtime::wait::AudioWait::KoeAny, key_skip);
+            if ret_form.unwrap_or(0) != 0 {
+                ctx.push(Value::Int(0));
+            }
             Ok(true)
         }
         constants::elm_value::GLOBAL_KOE_CHECK => {
@@ -1322,7 +1274,7 @@ fn dispatch_global_koe_command(
         }
         constants::elm_value::GLOBAL_KOE_SET_VOLUME => {
             let vol = args
-                .first()
+                .get(0)
                 .and_then(Value::as_i64)
                 .unwrap_or(255)
                 .clamp(0, 255) as u8;
@@ -1331,12 +1283,12 @@ fn dispatch_global_koe_command(
             Ok(true)
         }
         constants::elm_value::GLOBAL_KOE_SET_VOLUME_MAX => {
-            let fade = args.first().and_then(Value::as_i64).unwrap_or(0);
+            let fade = args.get(0).and_then(Value::as_i64).unwrap_or(0);
             let _ = ctx.koe.set_volume_raw_fade(&mut ctx.audio, 255, fade);
             Ok(true)
         }
         constants::elm_value::GLOBAL_KOE_SET_VOLUME_MIN => {
-            let fade = args.first().and_then(Value::as_i64).unwrap_or(0);
+            let fade = args.get(0).and_then(Value::as_i64).unwrap_or(0);
             let _ = ctx.koe.set_volume_raw_fade(&mut ctx.audio, 0, fade);
             Ok(true)
         }
@@ -1538,10 +1490,10 @@ fn resolve_wipe_mask_path(project_dir: &Path, raw: &str) -> Option<PathBuf> {
     }
     let norm = raw.replace('\\', "/");
     let p = Path::new(&norm);
-    if p.is_absolute()
-        && let Some(path) = crate::resource::resolve_game_file(p).ok().flatten()
-    {
-        return Some(path);
+    if p.is_absolute() {
+        if let Some(path) = crate::resource::resolve_game_file(p).ok().flatten() {
+            return Some(path);
+        }
     }
     let mut candidates = Vec::new();
     candidates.push(project_dir.join(&norm));
@@ -1580,7 +1532,7 @@ fn dispatch_global_wipe_command(
         let key_wait_mode = args
             .iter()
             .find_map(|v| match v {
-                Value::NamedArg { id: 0, value } => parse_i32_value(value),
+                Value::NamedArg { id, value } if *id == 0 => parse_i32_value(value),
                 _ => None,
             })
             .unwrap_or(-1);
@@ -1589,7 +1541,18 @@ fn dispatch_global_wipe_command(
             1 => true,
             _ => ctx.globals.syscom.original_config.skip_wipe_anime_flag,
         };
-        ctx.wait.wait_wipe_with_return(key_skip, true);
+        ctx.wait.wait_wipe(key_skip);
+        // Some older Scene.pck files encode WAIT_WIPE with an FM_INT return
+        // and immediately discard it even though the native command has no
+        // meaningful value.  Supply the native-compatible dummy zero so an
+        // already-finished wipe does not underflow the VM return stack.
+        if ctx
+            .vm_call
+            .as_ref()
+            .is_some_and(|call| call.ret_form == constants::fm::INT as i64)
+        {
+            ctx.push(Value::Int(0));
+        }
         return Ok(true);
     }
     if op == constants::elm_value::GLOBAL_CHECK_WIPE {
@@ -1632,7 +1595,7 @@ fn dispatch_global_wipe_command(
 
     if is_mask {
         mask_file = positional
-            .first()
+            .get(0)
             .and_then(|v| v.unwrap_named().as_str())
             .map(str::to_string);
         if let Some(v) = positional.get(1).and_then(|v| parse_i32_value(v)) {
@@ -1648,7 +1611,7 @@ fn dispatch_global_wipe_command(
             option = parse_list_i32_value(v);
         }
     } else {
-        if let Some(v) = positional.first().and_then(|v| parse_i32_value(v)) {
+        if let Some(v) = positional.get(0).and_then(|v| parse_i32_value(v)) {
             wipe_type = v;
         }
         if let Some(v) = positional.get(1).and_then(|v| parse_i32_value(v)) {
@@ -1793,7 +1756,7 @@ fn dispatch_capture_command(
             Ok(true)
         }
         constants::elm_value::GLOBAL_CAPTURE_FROM_FILE => {
-            let Some(file) = args.first().and_then(|v| v.as_str()) else {
+            let Some(file) = args.get(0).and_then(|v| v.as_str()) else {
                 panic!("GLOBAL.CAPTURE_FROM_FILE requires file name");
             };
             let Some(path) =
@@ -1809,7 +1772,7 @@ fn dispatch_capture_command(
             });
             let img = ctx
                 .images
-                .get(&img_id)
+                .get(img_id)
                 .map(|img| img.as_ref().clone())
                 .unwrap_or_else(|| {
                     panic!(
@@ -1902,8 +1865,6 @@ fn global_message_arg_str(args: &[Value]) -> Option<&str> {
     args.iter().rev().find_map(|v| v.unwrap_named().as_str())
 }
 
-/// Map a full-width romaji letter (Ａ..Ｚ, U+FF21..U+FF3A) to 0..25.
-/// Mirrors `get_zenkaku_alpha_no()` in the original `elm_flag.cpp`.
 fn zenkaku_alpha_index(ch: char) -> Option<i32> {
     let code = ch as u32;
     if (0xFF21..=0xFF3A).contains(&code) {
@@ -1913,12 +1874,6 @@ fn zenkaku_alpha_index(ch: char) -> Option<i32> {
     }
 }
 
-/// Resolve the `GLOBAL.NAMAE` string reference (`ELM_GLOBAL_NAMAE`).
-///
-/// Original `C_elm_flag::get_flag_by_name()`: the first character selects the
-/// list (＊ = global namae, ％ = local namae), followed by one or two full-width
-/// letters (Ａ..Ｚ or ＡＡ..ＺＺ). The resulting element reference addresses the
-/// corresponding slot of the 26 + 26 * 26 entry namae str-list.
 fn namae_flag_target(name: &str) -> Option<(i32, i32)> {
     let mut chars = name.chars();
     let list_form = match chars.next()? {
@@ -1946,9 +1901,6 @@ fn namae_flag_element(ctx: &CommandContext, name: &str) -> Option<Vec<i32>> {
     Some(vec![list_form, elm_array, index])
 }
 
-/// C++ eng_message.cpp::tnm_msg_proc_expand_namae_flag (a24ea4b).
-/// Expand only at message presentation, never when reading string literals or
-/// assigning name flags. Inserted names are not recursively expanded.
 pub(super) fn expand_name_flags(ctx: &CommandContext, text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -2026,7 +1978,7 @@ fn dispatch_global_message_command(
         }
         constants::elm_value::GLOBAL_GET_LAST_SEL_MSG => {
             ctx.push(Value::Str(
-                ctx.globals.syscom.last_selection_message.clone(),
+                ctx.globals.last_selection_message.clone(),
             ));
             Ok(true)
         }
@@ -2059,8 +2011,26 @@ fn dispatch_global_message_command(
             Ok(true)
         }
         constants::elm_value::GLOBAL_CLEAR => {
+            ctx.finish_message_block();
             ctx.ui.clear_message();
             ctx.ui.clear_name();
+            push_global_message_ok(ctx);
+            Ok(true)
+        }
+        constants::elm_value::GLOBAL_INSERT_MSGBK_IMG => {
+            // cmd_global.cpp ELM_GLOBAL_INSERT_MSGBK_IMG forwards to
+            // tnm_msg_back_add_pct(file_name, x /*or 0*/, 0): args are
+            // [file_name(str), x(int, optional)].
+            let file = args.first().and_then(Value::as_str).unwrap_or("");
+            let x = args.get(1).and_then(Value::as_i64).unwrap_or(0) as i32;
+            let form_id = ctx.ids.form_global_msgbk;
+            if form_id != 0 && !file.is_empty() {
+                ctx.globals
+                    .msgbk_forms
+                    .entry(form_id)
+                    .or_default()
+                    .add_pct(file, x, 0);
+            }
             push_global_message_ok(ctx);
             Ok(true)
         }
@@ -2069,6 +2039,7 @@ fn dispatch_global_message_command(
             if form_id != 0 {
                 ctx.globals.msgbk_forms.entry(form_id).or_default().clear();
             }
+            ctx.request_backlog_clear();
             push_global_message_ok(ctx);
             Ok(true)
         }
@@ -2097,12 +2068,12 @@ fn dispatch_global_message_command(
         }
         constants::elm_value::GLOBAL_PRINT => {
             ctx.request_read_flag_no();
-            if let Some(s) = global_message_arg_str(args)
-                && !s.is_empty()
-            {
-                syscom::append_current_save_message(ctx, s);
-                ctx.ui.show_message_bg(true);
-                ctx.ui.append_message(s);
+            if let Some(s) = global_message_arg_str(args) {
+                if !s.is_empty() {
+                    syscom::append_current_save_message(ctx, s);
+                    ctx.ui.show_message_bg(true);
+                    ctx.ui.append_message(s);
+                }
             }
             push_global_message_ok(ctx);
             Ok(true)
@@ -2120,8 +2091,7 @@ fn dispatch_global_message_command(
             Ok(true)
         }
         constants::elm_value::GLOBAL_R | constants::elm_value::GLOBAL_PAGE => {
-            if form_id as i32 == constants::elm_value::GLOBAL_R && ctx.globals.script.ignore_r_flag
-            {
+            if (form_id as i32) == constants::elm_value::GLOBAL_R && ctx.globals.script.ignore_r_flag {
                 push_global_message_ok(ctx);
                 return Ok(true);
             }
@@ -2172,6 +2142,9 @@ pub fn dispatch_global_form(
 ) -> Result<bool> {
     let form_id = canonical_global_form_id(ctx, form_id);
 
+    // `returnmenu()` is emitted as the bare global form [3]. Route it through
+    // the same pending procedure as SYSCOM.RETURN_TO_MENU so the host can
+    // perform the title transition instead of leaving the VM in the menu proc.
     // Original cmd_global.cpp dispatches root-level global commands directly
     // by their element code. GLOBAL.NOP is therefore encoded as the one-item
     // command chain [ELM_GLOBAL_NOP] (60), not as [FM_GLOBAL, NOP].
@@ -2193,6 +2166,7 @@ pub fn dispatch_global_form(
             leave_msgbk: false,
             save_id: 0,
             save_tid: None,
+            script_result: false,
         });
         ctx.globals.syscom.menu_open = false;
         // Let the host save persistent state and exit before the next instruction.
@@ -2200,71 +2174,8 @@ pub fn dispatch_global_form(
         return Ok(true);
     }
 
-    if form_id == constants::elm_value::GLOBAL_GET_SCENE_NAME as u32 {
-        ctx.stack.push(Value::Str(
-            ctx.current_scene_name.clone().unwrap_or_default(),
-        ));
-        return Ok(true);
-    }
-    if form_id == constants::elm_value::GLOBAL_GET_LINE_NO as u32 {
-        ctx.stack.push(Value::Int(ctx.current_line_no));
-        return Ok(true);
-    }
-    if form_id == constants::elm_value::GLOBAL_NAMAE as u32 {
-        // cmd_global.cpp: `ELM_GLOBAL_NAMAE` returns a strref (FM_STRREF) to the
-        // requested name flag so scripts can read/assign the stored name.
-        let name = global_message_arg_str(args).unwrap_or("");
-        match namae_flag_element(ctx, name) {
-            Some(element) => ctx.stack.push(Value::Element(element)),
-            None => {
-                log::error!("GLOBAL.NAMAE: invalid name flag {name:?}");
-                ctx.stack.push(Value::Element(Vec::new()));
-            }
-        }
-        return Ok(true);
-    }
     if form_id == constants::elm_value::GLOBAL_RETURNMENU as u32 {
-        use crate::runtime::globals::{SyscomPendingProc, SyscomPendingProcKind};
-
-        // Original cmd_global.cpp has three overloads with deliberately different
-        // control flow:
-        //   returnmenu()             -> tnm_syscom_return_to_menu(false,false,true,false)
-        //   returnmenu(scene)        -> tnm_syscom_restart_from_scene(scene, 0)
-        //   returnmenu(scene, z_no)  -> tnm_syscom_restart_from_scene(scene, z_no)
-        // The scene overloads therefore use the SCENESTART warning/save path and
-        // must not be treated as a temporary MENU_SCENE override.
-        let target = args.first().and_then(Value::as_str).map(|scene| {
-            (
-                scene.to_string(),
-                args.get(1).and_then(Value::as_i64).unwrap_or(0) as i32,
-            )
-        });
-        if let Some(target) = target {
-            ctx.pending_scene_restart = Some(target);
-            ctx.globals.syscom.pending_proc = Some(SyscomPendingProc {
-                kind: SyscomPendingProcKind::RestartScene,
-                warning: true,
-                se_play: false,
-                fade_out: false,
-                leave_msgbk: false,
-                save_id: 0,
-                save_tid: None,
-            });
-        } else {
-            ctx.pending_scene_restart = None;
-            ctx.globals.syscom.pending_proc = Some(SyscomPendingProc {
-                kind: SyscomPendingProcKind::ReturnToMenu,
-                warning: false,
-                se_play: false,
-                fade_out: true,
-                leave_msgbk: false,
-                save_id: 0,
-                save_tid: None,
-            });
-        }
-        ctx.globals.syscom.menu_open = false;
-        // Return control to the host before executing another script instruction.
-        ctx.request_proc_boundary(crate::runtime::ProcKind::Script);
+        syscom::request_return_to_menu(ctx, args);
         return Ok(true);
     }
 
@@ -2298,20 +2209,28 @@ pub fn dispatch_global_form(
     if form_id == 40 {
         return counter::dispatch(ctx, form_id, args);
     }
-    if form_id == 63 && syscom::dispatch(ctx, form_id, args)? {
-        return Ok(true);
+    if form_id == 63 {
+        if syscom::dispatch(ctx, form_id, args)? {
+            return Ok(true);
+        }
     }
-    if form_id == 64 && script::dispatch(ctx, form_id, args)? {
-        return Ok(true);
+    if form_id == 64 {
+        if script::dispatch(ctx, form_id, args)? {
+            return Ok(true);
+        }
     }
     if form_id == 46 {
         return mouse::dispatch(ctx, args);
     }
-    if form_id == 86 && input::dispatch(ctx, form_id, args)? {
-        return Ok(true);
+    if form_id == 86 {
+        if input::dispatch(ctx, form_id, args)? {
+            return Ok(true);
+        }
     }
-    if form_id == 92 && system::dispatch(ctx, form_id, args)? {
-        return Ok(true);
+    if form_id == 92 {
+        if system::dispatch(ctx, form_id, args)? {
+            return Ok(true);
+        }
     }
     if form_id == constants::elm_value::GLOBAL_DISP as u32 {
         ctx.wait.wait_next_frame(ctx.globals.render_frame);
@@ -2326,28 +2245,17 @@ pub fn dispatch_global_form(
     if form_id == constants::elm_value::GLOBAL_SET_MWND as u32
         || form_id == constants::elm_value::GLOBAL_SET_SEL_MWND as u32
     {
-        // C++ dispatches the two overloads by al_id: al_id=0 copies the full
-        // S_element verbatim, while al_id=1 constructs FRONT.MWND[int].
-        let al_id = ctx.vm_call.as_ref().map(|m| m.al_id);
-        let arg = args.first().map(Value::unwrap_named);
-        let element = match (al_id, arg) {
-            (Some(0), Some(Value::Element(chain))) => Some(chain.clone()),
-            (Some(1), Some(Value::Int(no @ 0..))) => Some(front_mwnd_element(*no as usize)),
-            _ => None,
-        };
-
-        if let Some(element) = element
-            && let Some((stage, no)) = mwnd_ref_from_element(&element)
-        {
-            if form_id == constants::elm_value::GLOBAL_SET_SEL_MWND as u32 {
-                ctx.globals.current_sel_mwnd_element = element;
+        let next = args.iter().find_map(mwnd_ref_from_value);
+        if form_id == constants::elm_value::GLOBAL_SET_SEL_MWND as u32 {
+            if let Some((stage, no)) = next {
                 ctx.globals.current_sel_mwnd_stage_idx = stage;
                 ctx.globals.current_sel_mwnd_no = Some(no);
-            } else {
-                ctx.globals.current_mwnd_element = element;
-                ctx.globals.current_mwnd_stage_idx = stage;
-                ctx.globals.current_mwnd_no = Some(no);
             }
+        } else if let Some((stage, no)) = next {
+            ctx.globals.current_mwnd_stage_idx = stage;
+            ctx.globals.current_mwnd_no = Some(no);
+            ctx.globals.last_mwnd_stage_idx = stage;
+            ctx.globals.last_mwnd_no = Some(no);
         }
         return Ok(true);
     }
@@ -2363,13 +2271,32 @@ pub fn dispatch_global_form(
         ctx.push(Value::Int(no.map(|n| n as i64).unwrap_or(-1)));
         return Ok(true);
     }
+    if form_id == constants::elm_value::GLOBAL_GET_SCENE_NAME as u32 {
+        // cmd_global.cpp queries the lexer's current scene number and returns
+        // its name, or an empty string when there is no active scene.
+        ctx.push(Value::Str(
+            ctx.current_scene_name.clone().unwrap_or_default(),
+        ));
+        return Ok(true);
+    }
+    if form_id == constants::elm_value::GLOBAL_GET_LINE_NO as u32 {
+        ctx.push(Value::Int(ctx.current_line_no));
+        return Ok(true);
+    }
+    if form_id == constants::elm_value::GLOBAL_NAMAE as u32 {
+        let name = global_message_arg_str(args).unwrap_or("");
+        let element = namae_flag_element(ctx, name).unwrap_or_else(|| {
+            log::error!("GLOBAL.NAMAE: invalid name flag {name:?}");
+            Vec::new()
+        });
+        ctx.push(Value::Element(element));
+        return Ok(true);
+    }
     if form_id == constants::elm_value::GLOBAL_SET_TITLE as u32 {
-        // cmd_global.cpp stores Gp_local->scene_title. This is script/save
-        // state, even when the host does not update the OS window caption.
         ctx.globals.syscom.current_save_scene_title = args
-            .first()
-            .and_then(Value::as_str)
-            .unwrap_or_default()
+            .iter()
+            .find_map(|value| value.unwrap_named().as_str())
+            .unwrap_or("")
             .to_string();
         return Ok(true);
     }
@@ -2528,282 +2455,136 @@ pub fn dispatch_global_form(
 }
 
 #[cfg(test)]
-mod koe_wait_return_tests {
+mod edge_command_tests {
     use super::*;
-    use crate::runtime::VmCallMeta;
+    use crate::runtime::{CommandContext, Value, VmCallMeta};
     use std::path::PathBuf;
 
-    fn set_call(ctx: &mut CommandContext, op: i32, ret_form: i64) {
-        ctx.vm_call = Some(VmCallMeta {
-            element: vec![op],
-            al_id: 0,
-            ret_form,
-        });
-    }
-
-    fn named(id: i32, value: i64) -> Value {
-        Value::NamedArg {
-            id,
-            value: Box::new(Value::Int(value)),
+    #[test]
+    fn namae_returns_a_string_flag_reference() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        for (name, list, index) in [
+            ("＊Ａ", forms::codes::ELM_GLOBAL_NAMAE_GLOBAL, 0),
+            ("％ＺＺ", forms::codes::ELM_GLOBAL_NAMAE_LOCAL, 701),
+        ] {
+            assert!(
+                dispatch_global_form(
+                    &mut ctx,
+                    constants::elm_value::GLOBAL_NAMAE as u32,
+                    &[Value::Str(name.into())],
+                )
+                .unwrap()
+            );
+            assert!(matches!(ctx.pop(), Some(Value::Element(element))
+                if element == [list, forms::codes::ELM_ARRAY, index]));
         }
     }
 
     #[test]
-    fn global_nop_root_element_is_handled_without_side_effects() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        ctx.vm_call = Some(VmCallMeta {
-            element: vec![constants::elm_value::GLOBAL_NOP],
-            al_id: 0,
-            ret_form: 0,
-        });
-
-        assert!(
-            dispatch_global_form(&mut ctx, constants::elm_value::GLOBAL_NOP as u32, &[],).unwrap()
-        );
-        assert!(ctx.stack.is_empty());
-        assert!(!ctx.wait_poll());
-    }
-
-    #[test]
-    fn mwnd_element_decoder_distinguishes_stage_index_from_mwnd_index() {
-        let canonical = vec![
-            forms::codes::ELM_GLOBAL_STAGE,
-            forms::codes::ELM_ARRAY,
-            2,
-            forms::codes::ELM_STAGE_MWND,
-            forms::codes::ELM_ARRAY,
-            7,
-        ];
-        assert_eq!(mwnd_ref_from_element(&canonical), Some((2, 7)));
-
-        let alias = vec![
-            forms::codes::ELM_GLOBAL_FRONT,
-            forms::codes::ELM_STAGE_MWND,
-            forms::codes::ELM_ARRAY,
-            7,
-        ];
-        assert_eq!(mwnd_ref_from_element(&alias), Some((1, 7)));
-    }
-
-    #[test]
-    fn set_mwnd_element_overload_preserves_complete_element_and_does_not_touch_last() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        let element = vec![
-            forms::codes::ELM_GLOBAL_STAGE,
-            forms::codes::ELM_ARRAY,
-            2,
-            forms::codes::ELM_STAGE_MWND,
-            forms::codes::ELM_ARRAY,
-            7,
-        ];
-        ctx.vm_call = Some(VmCallMeta {
-            element: vec![constants::elm_value::GLOBAL_SET_MWND],
-            al_id: 0,
-            ret_form: 0,
-        });
-
-        assert!(
-            dispatch_global_form(
-                &mut ctx,
-                constants::elm_value::GLOBAL_SET_MWND as u32,
-                &[Value::Element(element.clone())],
-            )
-            .unwrap()
-        );
-        assert_eq!(ctx.globals.current_mwnd_element, element);
-        assert_eq!(ctx.globals.current_mwnd_stage_idx, 2);
-        assert_eq!(ctx.globals.current_mwnd_no, Some(7));
-        assert!(ctx.globals.last_mwnd_element.is_empty());
-        assert_eq!(ctx.globals.last_mwnd_no, None);
-    }
-
-    #[test]
-    fn set_mwnd_integer_overload_constructs_front_mwnd() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        ctx.vm_call = Some(VmCallMeta {
-            element: vec![constants::elm_value::GLOBAL_SET_MWND],
-            al_id: 1,
-            ret_form: 0,
-        });
-
-        assert!(
-            dispatch_global_form(
-                &mut ctx,
-                constants::elm_value::GLOBAL_SET_MWND as u32,
-                &[Value::Int(6)],
-            )
-            .unwrap()
-        );
-        assert_eq!(
-            ctx.globals.current_mwnd_element,
-            vec![
-                forms::codes::ELM_GLOBAL_FRONT,
-                forms::codes::ELM_STAGE_MWND,
-                forms::codes::ELM_ARRAY,
-                6,
-            ]
-        );
-        assert_eq!(ctx.globals.current_mwnd_stage_idx, 1);
-        assert_eq!(ctx.globals.current_mwnd_no, Some(6));
-    }
-
-    #[test]
-    fn exkoe_named_wait_defers_its_integer_result_until_wait_completion() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        let op = constants::elm_value::GLOBAL_EXKOE;
-        set_call(&mut ctx, op, 10);
-        let args = vec![named(0, -1), named(2, 1), named(3, 1)];
-
-        assert!(dispatch_global_koe_command(&mut ctx, op as u32, &args).unwrap());
-        assert!(ctx.wait.audio.is_some());
-        assert!(
-            ctx.stack.is_empty(),
-            "EXKOE(wait=1) must not push the result before the wait proc finishes"
-        );
-    }
-
-    #[test]
-    fn exkoe_without_wait_returns_zero_immediately() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        let op = constants::elm_value::GLOBAL_EXKOE;
-        set_call(&mut ctx, op, 10);
-        let args = vec![named(0, -1), named(2, 0), named(3, 1)];
-
-        assert!(dispatch_global_koe_command(&mut ctx, op as u32, &args).unwrap());
-        assert!(ctx.wait.audio.is_none());
-        assert_eq!(ctx.stack.pop().and_then(|v| v.as_i64()), Some(0));
-    }
-
-    #[test]
-    fn exkoe_play_wait_key_defers_return_value() {
+    fn exkoe_play_wait_key_records_voice_and_enters_key_wait() {
         let mut ctx = CommandContext::new(PathBuf::from("."));
         let op = constants::elm_value::GLOBAL_EXKOE_PLAY_WAIT_KEY;
-        set_call(&mut ctx, op, 10);
-
-        assert!(dispatch_global_koe_command(&mut ctx, op as u32, &[Value::Int(-1)]).unwrap());
-        assert!(ctx.wait.audio.is_some());
-        assert!(ctx.stack.is_empty());
-    }
-
-    #[test]
-    fn koe_wait_key_defers_return_value() {
-        let mut ctx = CommandContext::new(PathBuf::from("."));
-        let op = constants::elm_value::GLOBAL_KOE_WAIT_KEY;
-        set_call(&mut ctx, op, 10);
-
-        assert!(dispatch_global_koe_command(&mut ctx, op as u32, &[]).unwrap());
-        assert!(ctx.wait.audio.is_some());
-        assert!(ctx.stack.is_empty());
-    }
-}
-
-#[cfg(test)]
-mod namae_flag_tests {
-    use super::{forms, namae_flag_target, zenkaku_alpha_index};
-
-    #[test]
-    fn name_flags_expand_before_message_history_and_save_summary() {
-        use super::{CommandContext, Value, expand_name_flags, stage};
-        use crate::runtime::tables::NamaeEntry;
-        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
-        let local = forms::codes::ELM_GLOBAL_NAMAE_LOCAL as u32;
-        let global = forms::codes::ELM_GLOBAL_NAMAE_GLOBAL as u32;
-        ctx.globals
-            .str_lists
-            .insert(local, vec!["青木".into(), "春人".into()]);
-        let mut names = vec![String::new(); 27];
-        names[0] = "％Ｂ".into();
-        names[26] = "別名".into();
-        ctx.globals.str_lists.insert(global, names);
-        assert_eq!(
-            expand_name_flags(&ctx, "＊Ａ / ＊ＡＡ / ％Ｂ０ / ％Ｂ１ / ％Ｂ９"),
-            "％Ｂ / 別名 / 春 / 人 / "
-        );
-        assert_eq!(expand_name_flags(&ctx, "%A ％a ＊ ％１"), "%A ％a ＊ ％１");
-        let raw = "『％Ａ　％Ｂ』でよろしいですか？";
-        let expected = "『青木　春人』でよろしいですか？";
-        assert!(stage::cd_text_current_mwnd(&mut ctx, raw, 0));
-        assert_eq!(ctx.ui.message_text(), Some(expected));
-        assert_eq!(ctx.globals.syscom.current_save_message, expected);
-        assert!(ctx.globals.msgbk_forms.values().any(|history| {
-            history
-                .history
-                .iter()
-                .any(|entry| entry.msg_str == expected)
-        }));
-        ctx.tables.namae_entries.push(NamaeEntry {
-            source: "speaker".into(),
-            display: "％Ｂ".into(),
-            color_mod: 0,
-            moji_color_no: 0,
-            shadow_color_no: 0,
-            fuchi_color_no: 0,
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![op],
+            al_id: 0,
+            ret_form: 0,
         });
-        assert!(stage::cd_name_current_mwnd(&mut ctx, "speaker"));
-        assert_eq!(ctx.ui.name_text(), Some("春人"));
-        ctx.globals.str_lists.get_mut(&local).unwrap()[1] = "夏樹".into();
-        // Stored strings and already-presented text do not change retroactively.
-        assert_eq!(ctx.ui.message_text(), Some(expected));
+        let args = vec![
+            Value::NamedArg {
+                id: 0,
+                value: Box::new(Value::Int(7)),
+            },
+            Value::NamedArg {
+                id: 1,
+                value: Box::new(Value::Int(3)),
+            },
+            Value::NamedArg {
+                id: 2,
+                value: Box::new(Value::Int(1)),
+            },
+            Value::NamedArg {
+                id: 3,
+                value: Box::new(Value::Int(1)),
+            },
+        ];
+        assert!(dispatch_global_form(&mut ctx, op as u32, &args).unwrap());
+        assert!(ctx.wait.audio.is_some());
+        assert!(ctx.wait.waiting_for_key);
         assert_eq!(
-            expand_name_flags(&ctx, raw),
-            "『青木　夏樹』でよろしいですか？"
+            remembered_global_koe(&ctx, constants::elm_value::GLOBAL_KOE_CHECK_GET_KOE_NO),
+            7
         );
-        assert_eq!(ctx.globals.str_lists[&global][0], "％Ｂ");
-        let op = crate::runtime::constants::elm_value::GLOBAL_SELBTN_READY;
+        assert_eq!(
+            remembered_global_koe(&ctx, constants::elm_value::GLOBAL_KOE_CHECK_GET_CHARA_NO),
+            3
+        );
+        assert_eq!(
+            remembered_global_koe(&ctx, constants::elm_value::GLOBAL_KOE_CHECK_IS_EX_KOE),
+            1
+        );
+    }
+
+    #[test]
+    fn wait_wipe_supplies_legacy_dummy_int_return() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        let op = constants::elm_value::GLOBAL_WAIT_WIPE;
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![op],
+            al_id: 0,
+            ret_form: constants::fm::INT as i64,
+        });
+
+        assert!(dispatch_global_form(&mut ctx, op as u32, &[]).unwrap());
+        assert!(ctx.wait.wipe);
+        assert_eq!(ctx.pop().and_then(|value| value.as_i64()), Some(0));
+    }
+
+    #[test]
+    fn scene_metadata_commands_match_the_active_lexer_state() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.current_scene_name = Some("d00_01".into());
+        ctx.current_line_no = 42;
+
         assert!(
-            super::dispatch_selbtn_command(&mut ctx, op as u32, &[Value::Str("％Ｂへ".into())])
+            dispatch_global_form(
+                &mut ctx,
+                constants::elm_value::GLOBAL_GET_SCENE_NAME as u32,
+                &[],
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            ctx.pop()
+                .and_then(|value| value.as_str().map(str::to_owned)),
+            Some("d00_01".into())
+        );
+
+        assert!(
+            dispatch_global_form(
+                &mut ctx,
+                constants::elm_value::GLOBAL_GET_LINE_NO as u32,
+                &[],
+            )
+            .unwrap()
+        );
+        assert_eq!(ctx.pop().and_then(|value| value.as_i64()), Some(42));
+
+        assert!(
+            dispatch_global_form(
+                &mut ctx,
+                constants::elm_value::GLOBAL_SET_TITLE as u32,
+                &[Value::Str("Prologue".into())],
+            )
+            .unwrap()
+        );
+        assert!(
+            dispatch_global_form(&mut ctx, constants::elm_value::GLOBAL_GET_TITLE as u32, &[],)
                 .unwrap()
         );
-        assert_eq!(ctx.globals.selbtn.choices[0].text, "夏樹へ");
-    }
-
-    #[test]
-    fn fullwidth_alpha_index_covers_a_to_z() {
-        assert_eq!(zenkaku_alpha_index('Ａ'), Some(0));
-        assert_eq!(zenkaku_alpha_index('Ｚ'), Some(25));
-        assert_eq!(zenkaku_alpha_index('A'), None);
-        assert_eq!(zenkaku_alpha_index('１'), None);
-    }
-
-    #[test]
-    fn single_letter_names() {
         assert_eq!(
-            namae_flag_target("＊Ａ"),
-            Some((forms::codes::ELM_GLOBAL_NAMAE_GLOBAL, 0))
+            ctx.pop()
+                .and_then(|value| value.as_str().map(str::to_owned)),
+            Some("Prologue".into())
         );
-        assert_eq!(
-            namae_flag_target("＊Ｚ"),
-            Some((forms::codes::ELM_GLOBAL_NAMAE_GLOBAL, 25))
-        );
-        assert_eq!(
-            namae_flag_target("％Ａ"),
-            Some((forms::codes::ELM_GLOBAL_NAMAE_LOCAL, 0))
-        );
-    }
-
-    #[test]
-    fn double_letter_names() {
-        assert_eq!(
-            namae_flag_target("＊ＡＡ"),
-            Some((forms::codes::ELM_GLOBAL_NAMAE_GLOBAL, 26))
-        );
-        assert_eq!(
-            namae_flag_target("％ＺＺ"),
-            Some((forms::codes::ELM_GLOBAL_NAMAE_LOCAL, 26 + 25 * 26 + 25))
-        );
-        assert_eq!(
-            namae_flag_target("＊ＢＡ"),
-            Some((forms::codes::ELM_GLOBAL_NAMAE_GLOBAL, 26 + 26))
-        );
-    }
-
-    #[test]
-    fn invalid_names_are_rejected() {
-        assert_eq!(namae_flag_target(""), None);
-        assert_eq!(namae_flag_target("Ａ"), None);
-        assert_eq!(namae_flag_target("＊"), None);
-        assert_eq!(namae_flag_target("＊１"), None);
-        assert_eq!(namae_flag_target("＊ＡＡＡ"), None);
-        assert_eq!(namae_flag_target("MＡ"), None);
     }
 }

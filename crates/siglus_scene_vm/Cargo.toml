@@ -10,38 +10,36 @@ license.workspace = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
-# The standalone .x viewer only needs the model parser and scene conversion.
-default = ["runtime"]
-g00 = ["dep:anyhow", "dep:image", "dep:siglus_assets"]
+default = ["runtime", "gamepad"]
+g00 = ["dep:anyhow", "dep:image", "dep:siglus_assets", "dep:chrono", "dep:web-time", "dep:js-sys"]
 runtime = [
-    "g00", "dep:rustc-hash", "dep:clap", "dep:bytemuck",
-    "dep:log", "dep:env_logger", "dep:chrono",
-    "dep:ab_glyph", "dep:unicode-width", "dep:unicode-segmentation", "dep:unicode-normalization",
-    "dep:ttf-parser", "dep:encoding_rs", "dep:eluna", "dep:siglus_omv_decoder",
-    "dep:na_mpeg2_decoder", "dep:wmv_decoder", "dep:siglus_key_recovery",
-    "dep:serde_json", "dep:gilrs", "dep:windows", "dep:kira",
-    "dep:wgpu", "dep:winit", "dep:pollster", "dep:raw-window-handle",
-    "dep:egui", "dep:egui-wgpu", "dep:ureq", "dep:getrandom_03",
-    "dep:vitasdk-sys", "dep:ndk-context", "dep:android_logger", "dep:js-sys",
-    "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys", "dep:web-time",
-    "dep:console_error_panic_hook", "dep:getrandom_02",
+    "g00",
+    "dep:rustc-hash", "dep:aether_pcm", "dep:clap", "dep:bytemuck",
+    "dep:log", "dep:env_logger", "dep:kira", "dep:ab_glyph",
+    "dep:unicode-width", "dep:unicode-segmentation", "dep:unicode-normalization", "dep:ttf-parser",
+    "dep:encoding_rs", "dep:eluna", "dep:siglus_omv_decoder", "dep:na_mpeg2_decoder",
+    "dep:wmv_decoder", "dep:siglus_key_recovery", "dep:wgpu", "dep:winit",
+    "dep:pollster", "dep:raw-window-handle", "dep:egui", "dep:egui-wgpu",
+    "dep:serde_json", "dep:windows", "dep:symphonia", "dep:ureq",
+    "dep:ndk-context", "dep:android_logger", "dep:wasm-bindgen", "dep:wasm-bindgen-futures",
+    "dep:web-sys", "dep:console_error_panic_hook", "dep:getrandom_02", "dep:getrandom_03",
+    "dep:metal", "dep:foreign-types",
 ]
+gamepad = ["runtime", "dep:gilrs"]
 nfs = ["runtime", "dep:game-network", "game-network/nfs", "siglus_assets/nfs"]
 smb = ["runtime", "dep:game-network", "game-network/smb", "siglus_assets/smb"]
-# Replaces the monotonic clock with one advanced by hand
-# (`platform_time::advance_virtual_clock`), for deterministic replays of the
-# VM (examples/vm_replay.rs). Never enable it in a player.
-virtual-clock = ["runtime"]
 
 [dependencies]
 game-network = { version = "0.1.0", path = "../game-network", optional = true, default-features = false }
 rustc-hash = { optional = true, version = "2" }
 anyhow = { optional = true, workspace = true }
+aether_pcm = { optional = true, path = "../aether_pcm" }
 clap = { optional = true, workspace = true }
 bytemuck = { optional = true, workspace = true }
 image = { optional = true, workspace = true, features = ["ico"] }
 log = { optional = true, workspace = true }
 env_logger = { optional = true, workspace = true }
+kira = { optional = true, workspace = true }
 chrono = { optional = true, workspace = true }
 ab_glyph = { optional = true, version = "0.2.32" }
 unicode-width = { optional = true, version = "0.1.14" }
@@ -49,7 +47,7 @@ unicode-segmentation = { optional = true, version = "1.13.3" }
 unicode-normalization = { optional = true, version = "0.1" }
 ttf-parser = { optional = true, version = "0.25.1" }
 encoding_rs = { optional = true, version = "0.8" }
-eluna = { optional = true, package = "eluna_rs", version = "0.1.1", path = "../../vendor/eluna_rs" }
+eluna = { optional = true, package = "eluna_rs", version = "0.1.0" }
 siglus_omv_decoder = { optional = true, version = "0.1.0", path = "../siglus_omv_decoder" }
 na_mpeg2_decoder = { optional = true, version = "0.1.0", path = "../na_mpeg2_decoder" }
 wmv_decoder = { optional = true, version = "0.2.0", package = "wmv-decoder", path = "../na_wmv_player" }
@@ -58,39 +56,34 @@ siglus_key_recovery = { optional = true, version = "0.1.0", path = "../siglus_ke
 siglus_assets = { optional = true, version = "0.1.1", path = "../siglus_assets" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
+wgpu = { optional = true, workspace = true }
+winit = { optional = true, workspace = true }
+pollster = { optional = true, workspace = true }
+raw-window-handle = { optional = true, version = "0.6" }
+egui = { optional = true, version = "0.28.1" }
+egui-wgpu = { optional = true, version = "0.28.1" }
+
+
 [[bin]]
-required-features = ["runtime"]
 name = "siglus_engine"
 path = "src/bin/siglus_engine.rs"
+required-features = ["runtime"]
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 serde_json = { optional = true, version = "1" }
-gilrs = { optional = true, version = "0.11.2" }
+gilrs = { version = "0.11.2", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { optional = true, version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell",
 ] }
 
-[target.'cfg(not(any(target_os = "horizon", target_os = "vita")))'.dependencies]
-kira = { optional = true, workspace = true }
-wgpu = { optional = true, workspace = true }
-winit = { optional = true, workspace = true }
-pollster = { optional = true, workspace = true }
-raw-window-handle = { optional = true, version = "0.6" }
-egui = { optional = true, version = "=0.36.1" }
-egui-wgpu = { optional = true, version = "=0.36.1" }
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+symphonia = { optional = true, version = "0.5", default-features = false, features = ["ogg", "vorbis"] }
 
-[target.'cfg(all(not(any(target_os = "horizon", target_os = "vita")), not(all(target_arch = "wasm32", target_os = "unknown"))))'.dependencies]
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+siglus_key_recovery = { optional = true, path = "../siglus_key_recovery" }
 ureq = { optional = true, version = "2.10" }
-
-[target.'cfg(target_os = "horizon")'.dependencies]
-getrandom_03 = { optional = true, package = "getrandom", version = "0.3.4" }
-kira = { optional = true, version = "0.9", default-features = false, features = ["mp3", "ogg", "flac", "wav"] }
-
-[target.'cfg(target_os = "vita")'.dependencies]
-kira = { optional = true, version = "0.9", default-features = false, features = ["mp3", "ogg", "flac", "wav"] }
-vitasdk-sys = { optional = true, version = "=0.3.3", default-features = false, features = ["SceGxm_stub", "SceSysmem_stub"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-context = { optional = true, version = "0.1.1" }
@@ -102,18 +95,32 @@ wgpu = { optional = true, workspace = true, features = ["webgl"] }
 js-sys = { optional = true, version = "0.3" }
 wasm-bindgen = { optional = true, version = "0.2" }
 wasm-bindgen-futures = { optional = true, version = "0.4" }
-web-sys = { optional = true, version = "0.3", features = ["console", "Notification", "NotificationOptions", "NotificationPermission", "Window", "Document", "Element", "HtmlCanvasElement", "HtmlElement"] }
+web-sys = { optional = true, version = "0.3", features = [
+  "console",
+  "Notification",
+  "NotificationOptions",
+  "NotificationPermission",
+  "Window",
+  "Document",
+  "Element",
+  "HtmlCanvasElement",
+  "HtmlElement",
+  "Request",
+  "RequestInit",
+  "RequestMode",
+  "Response",
+  "Headers",
+] }
 web-time = { optional = true, version = "1.1" }
 console_error_panic_hook = { optional = true, version = "0.1" }
 getrandom_02 = { optional = true, package = "getrandom", version = "0.2.17", features = ["js"] }
 getrandom_03 = { optional = true, package = "getrandom", version = "0.3.4", features = ["wasm_js"] }
+[target.'cfg(target_vendor = "apple")'.dependencies]
+metal = { optional = true, version = "0.28" }
+foreign-types = { optional = true, version = "0.5" }
 
 [lints]
 workspace = true
-
-[[example]]
-name = "vm_replay"
-required-features = ["virtual-clock"]
 
 [[test]]
 name = "audio_movie_decode"
@@ -128,6 +135,10 @@ name = "host_return_to_menu"
 required-features = ["runtime"]
 
 [[test]]
+name = "host_selection_and_load"
+required-features = ["runtime"]
+
+[[test]]
 name = "omv_decode"
 required-features = ["runtime"]
 
@@ -135,18 +146,6 @@ required-features = ["runtime"]
 name = "testcase_menu_flow"
 required-features = ["runtime"]
 
-[[example]]
-name = "emote_bench"
-required-features = ["runtime"]
-
-[[example]]
-name = "memory_probe"
-required-features = ["runtime"]
-
-[[example]]
-name = "movie_probe"
-required-features = ["runtime"]
-
-[[example]]
-name = "vm_bench"
+[[test]]
+name = "wipe_compositor"
 required-features = ["runtime"]

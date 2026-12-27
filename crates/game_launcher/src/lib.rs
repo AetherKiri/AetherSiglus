@@ -19,7 +19,10 @@ pub mod nls;
 pub mod probe;
 pub mod runtime;
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(feature = "aether")]
+mod aether;
+
+#[cfg(all(feature = "desktop-player", any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub mod desktop;
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

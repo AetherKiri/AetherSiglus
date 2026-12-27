@@ -4,7 +4,7 @@ struct Fixture {
     ctx: CommandContext,
     directory: PathBuf,
     layer: LayerId,
-    masks: [ImageHandle; 2],
+    masks: [ImageId; 2],
     next_slot: usize,
 }
 
@@ -131,8 +131,8 @@ impl Fixture {
             .expect("fixture leaf must be rendered")
             .sprite;
         assert_eq!(
-            sprite.mask_image_id.as_ref().map(|mask| mask.key()),
-            expected.map(|(index, _, _)| self.masks[index].key())
+            sprite.mask_image_id,
+            expected.map(|(index, _, _)| self.masks[index])
         );
         assert_eq!(
             (sprite.mask_offset_x, sprite.mask_offset_y),

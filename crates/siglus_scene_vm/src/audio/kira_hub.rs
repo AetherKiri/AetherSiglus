@@ -1,19 +1,15 @@
 use std::fmt;
 
-#[cfg(any(target_os = "horizon", target_os = "vita"))]
-use super::switch_backend::SwitchBackend as PlatformBackend;
 use anyhow::{Context, Result, anyhow};
 use kira::Volume;
-#[cfg(all(not(test), not(any(target_os = "horizon", target_os = "vita"))))]
-use kira::manager::backend::DefaultBackend as PlatformBackend;
-#[cfg(all(test, not(any(target_os = "horizon", target_os = "vita"))))]
-use kira::manager::backend::mock::MockBackend as PlatformBackend;
-use kira::manager::{AudioManager, AudioManagerSettings};
+use kira::manager::AudioManager;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 #[cfg(not(target_arch = "wasm32"))]
 use kira::sound::streaming::{StreamingSoundData, StreamingSoundHandle};
 use kira::track::{TrackBuilder, TrackHandle};
 use kira::tween::Tween;
+
+use crate::aether_audio_bridge::{HostAudioManager, HostAudioManagerSettings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
@@ -29,7 +25,7 @@ pub enum TrackKind {
 /// Kira 0.9 uses `AudioManager::play` plus `StaticSoundData::output_destination(&track)`.
 /// We keep one sub-track per Siglus category (BGM/SE/PCM).
 pub struct AudioHub {
-    manager: Option<AudioManager<PlatformBackend>>,
+    manager: Option<HostAudioManager>,
     bgm: Option<TrackHandle>,
     se: Option<TrackHandle>,
     pcm: Option<TrackHandle>,
@@ -45,18 +41,6 @@ pub struct AudioHub {
     pcm_master: u8,
     koe_master: u8,
     mov_master: u8,
-}
-
-// The mock has no device callback. Drain queued stop commands before dropping
-// the manager so the decoder thread releases its stream, just as on a device.
-#[cfg(all(test, not(any(target_os = "horizon", target_os = "vita"))))]
-impl Drop for AudioHub {
-    fn drop(&mut self) {
-        if let Some(manager) = self.manager.as_mut() {
-            manager.backend_mut().on_start_processing();
-            let _ = manager.backend_mut().process();
-        }
-    }
 }
 
 impl fmt::Debug for AudioHub {
@@ -75,19 +59,7 @@ impl Default for AudioHub {
 
 impl AudioHub {
     pub fn new() -> Self {
-        // Replays on the virtual clock run silent: waits on a playing sound
-        // would otherwise end by the device's real playback time.
-        let manager = if cfg!(feature = "virtual-clock")
-            && !cfg!(all(
-                test,
-                not(any(target_os = "horizon", target_os = "vita"))
-            )) {
-            Err(anyhow!("virtual clock: audio off"))
-        } else {
-            AudioManager::<PlatformBackend>::new(AudioManagerSettings::default())
-                .map_err(|e| anyhow!("{e:?}"))
-        };
-        match manager {
+        match HostAudioManager::new(HostAudioManagerSettings::default()) {
             Ok(mut manager) => {
                 let bgm = manager.add_sub_track(TrackBuilder::default()).ok();
                 let se = manager.add_sub_track(TrackBuilder::default()).ok();
@@ -114,7 +86,7 @@ impl AudioHub {
                 }
             }
             Err(e) => {
-                eprintln!("kira init failed, audio disabled: {:#}", e);
+                eprintln!("kira init failed, audio disabled: {e:?}");
                 Self {
                     manager: None,
                     bgm: None,
@@ -201,10 +173,12 @@ impl AudioHub {
         }
     }
 
+    pub(crate) fn track_amplitude(&self, kind: TrackKind) -> f64 {
+        f64::from(self.track_base(kind)) * f64::from(self.track_master(kind)) / (255.0 * 255.0)
+    }
+
     fn apply_track_volume(&mut self, kind: TrackKind) {
-        let base = self.track_base(kind) as f64 / 255.0;
-        let master = self.track_master(kind) as f64 / 255.0;
-        let amp = base * master;
+        let amp = self.track_amplitude(kind);
         let Some(track) = self.track_mut(kind) else {
             return;
         };

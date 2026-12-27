@@ -5,9 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLATFORM_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT_DIR="$(cd "$PLATFORM_DIR/.." && pwd)"
 
-# The app library package. Deliberately not SIGLUS_CARGO_PKG: CI sets that to
-# siglus_scene_vm for the desktop binary builds.
-PKG="${LAUNCHER_CARGO_PKG:-game_launcher}"
+PKG="${SIGLUS_CARGO_PKG:-siglus_scene_vm}"
 WASM_BINDGEN_TARGET="${WASM_BINDGEN_TARGET:-web}"
 # The CLI and Rust crate share a versioned, unstable binary schema.
 # Read Cargo's locked version instead of maintaining a second independent pin.

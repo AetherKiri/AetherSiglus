@@ -1,5 +1,5 @@
 //! Game-initiated exit through the embedded host, using generated public scenes only.
-#![cfg(any(target_os = "windows", target_os = "linux"))]
+#![cfg(not(target_arch = "wasm32"))]
 
 #[path = "support/scene_fixture.rs"]
 mod scene_fixture;
@@ -9,7 +9,7 @@ use siglus_scene_vm::{
     host::{SiglusHost, SiglusHostConfig},
     render::Renderer,
     runtime::{
-        forms::codes::{ELM_GLOBAL_OWARI, ELM_GLOBAL_SYSCOM, syscom_op},
+        forms::codes::{ELM_GLOBAL_OWARI, ELM_GLOBAL_SYSCOM, ELM_GLOBAL_TIMEWAIT, syscom_op},
         native_ui::{NativeMessageBoxRequest, NativeUiBackend},
     },
 };
@@ -18,15 +18,10 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
-};
-use winit::{
-    application::ApplicationHandler,
-    dpi::PhysicalSize,
-    event::WindowEvent,
-    event_loop::{ActiveEventLoop, EventLoop},
-    window::{Window, WindowAttributes, WindowId},
+    thread,
+    time::Duration,
 };
 
 const END_GAME: [i32; 2] = [ELM_GLOBAL_SYSCOM, syscom_op::END_GAME];
@@ -62,12 +57,12 @@ impl Project {
         self.base.join("game")
     }
 
-    fn host(&self, window: &Arc<dyn Window>) -> SiglusHost {
-        let renderer = pollster::block_on(Renderer::new(window.clone())).unwrap();
+    fn host(&self) -> SiglusHost {
+        let renderer = pollster::block_on(Renderer::new_offscreen(1280, 720, 1.0)).unwrap();
         let mut config = SiglusHostConfig::new(self.game());
         config.width = Some(1280);
         config.height = Some(720);
-        SiglusHost::new_with_renderer_sync(config, renderer).unwrap()
+        pollster::block_on(SiglusHost::new_with_renderer(config, renderer)).unwrap()
     }
 }
 
@@ -86,21 +81,25 @@ impl NativeUiBackend for Prompts {
     }
 }
 
-/// Line 1 asks `END_GAME(warning)` and is declined, line 2 ends with `OWARI`.
-/// Line 3 would run if the exit fell back into the suspended script proc.
+/// Decline END_GAME, wait briefly, then exit with OWARI even if diagnostics
+/// observe the host after the timer has elapsed.
 ///
 /// One host per process: creating a second GPU instance in the same process
 /// crashes some drivers, so the scenario covers both answers in one run.
-fn run(window: Arc<dyn Window>) {
+#[test]
+#[ignore = "requires a GPU adapter"]
+fn game_initiated_exit_finishes_the_host_without_resuming_the_script() {
     let start = Code::default()
         .line(1)
         .command(&END_GAME, &[1, 0, 0])
         .line(2)
-        .command(&[ELM_GLOBAL_OWARI], &[])
+        .command(&[ELM_GLOBAL_TIMEWAIT], &[30])
         .line(3)
+        .command(&[ELM_GLOBAL_OWARI], &[])
+        .line(4)
         .eof();
     let project = Project::new(start);
-    let mut host = project.host(&window);
+    let mut host = project.host();
     let prompts = Arc::new(Prompts::default());
     host.vm_mut()
         .ctx
@@ -124,56 +123,24 @@ fn run(window: Arc<dyn Window>) {
         "the warning stops the script"
     );
 
-    // Declining resumes the script, which then ends the game with OWARI.
+    // Declining resumes the script up to its time wait.
     const DECLINE: i64 = 1;
     assert!(request.buttons.iter().any(|b| b.value == DECLINE));
     host.submit_native_messagebox_result(request.request_id, DECLINE);
+    assert!(!host.step(0).unwrap());
+    assert_eq!(host.vm_mut().current_line_no(), 2);
+    thread::sleep(Duration::from_millis(50));
+    let _ = host.debug_status_summary();
     assert!(
         (0..240).any(|_| host.step(0).unwrap()),
         "OWARI must finish the host"
     );
     assert_eq!(host.vm_mut().current_scene_name(), Some("start"));
-    assert_eq!(host.vm_mut().current_line_no(), 2);
+    assert_eq!(host.vm_mut().current_line_no(), 3);
     assert!(!host.vm_mut().ctx.globals.system.active_flag);
     // Finished is sticky: later frames neither resume the script nor fail.
     for _ in 0..8 {
         assert!(host.step(0).unwrap());
     }
-    assert_eq!(host.vm_mut().current_line_no(), 2);
-}
-
-#[test]
-#[ignore = "requires a desktop session and GPU"]
-fn game_initiated_exit_finishes_the_host_without_resuming_the_script() {
-    #[cfg(target_os = "linux")]
-    use winit::platform::wayland::EventLoopBuilderExtWayland;
-    #[cfg(target_os = "windows")]
-    use winit::platform::windows::EventLoopBuilderExtWindows;
-
-    struct Probe(Arc<AtomicBool>);
-    impl ApplicationHandler for Probe {
-        fn can_create_surfaces(&mut self, elwt: &dyn ActiveEventLoop) {
-            let window = elwt
-                .create_window(
-                    WindowAttributes::default()
-                        .with_visible(false)
-                        .with_surface_size(PhysicalSize::new(1280, 720)),
-                )
-                .unwrap();
-            run(Arc::from(window));
-            self.0.store(true, Ordering::Relaxed);
-            elwt.exit();
-        }
-
-        fn window_event(&mut self, _: &dyn ActiveEventLoop, _: WindowId, _: WindowEvent) {}
-    }
-
-    let ran = Arc::new(AtomicBool::new(false));
-    EventLoop::builder()
-        .with_any_thread(true)
-        .build()
-        .unwrap()
-        .run_app(Probe(ran.clone()))
-        .unwrap();
-    assert!(ran.load(Ordering::Relaxed));
+    assert_eq!(host.vm_mut().current_line_no(), 3);
 }

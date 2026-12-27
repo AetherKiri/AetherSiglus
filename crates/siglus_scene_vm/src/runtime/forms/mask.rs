@@ -44,7 +44,7 @@ enum MaskPostAction {
 }
 
 fn anim_skip_trace_enabled() -> bool {
-    env_is_set!("SG_DEBUG")
+    crate::perf_flags::is_set("SG_DEBUG")
 }
 
 fn mask_event_state(ev: &IntEvent) -> String {
@@ -71,7 +71,9 @@ fn dispatch_int_event_exact(
     ret_form: i32,
 ) -> (Option<Value>, MaskPostAction) {
     match sub_op {
-        x @ (constants::elm_value::INTEVENT_SET | constants::elm_value::INTEVENT_SET_REAL) => {
+        x if x == constants::elm_value::INTEVENT_SET
+            || x == constants::elm_value::INTEVENT_SET_REAL =>
+        {
             let value = params.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let total_time = params.get(1).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let delay_time = params.get(2).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -85,7 +87,9 @@ fn dispatch_int_event_exact(
             ev.set_event(value, total_time, delay_time, speed_type, real_flag);
             (None, MaskPostAction::None)
         }
-        x @ (constants::elm_value::INTEVENT_LOOP | constants::elm_value::INTEVENT_LOOP_REAL) => {
+        x if x == constants::elm_value::INTEVENT_LOOP
+            || x == constants::elm_value::INTEVENT_LOOP_REAL =>
+        {
             let start_value = params.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let end_value = params.get(1).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let loop_time = params.get(2).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -106,7 +110,9 @@ fn dispatch_int_event_exact(
             );
             (None, MaskPostAction::None)
         }
-        x @ (constants::elm_value::INTEVENT_TURN | constants::elm_value::INTEVENT_TURN_REAL) => {
+        x if x == constants::elm_value::INTEVENT_TURN
+            || x == constants::elm_value::INTEVENT_TURN_REAL =>
+        {
             let start_value = params.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let end_value = params.get(1).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let loop_time = params.get(2).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -127,13 +133,13 @@ fn dispatch_int_event_exact(
             );
             (None, MaskPostAction::None)
         }
-        constants::elm_value::INTEVENT_END => {
+        x if x == constants::elm_value::INTEVENT_END => {
             ev.end_event();
             (None, MaskPostAction::None)
         }
-        constants::elm_value::INTEVENT_WAIT => (None, MaskPostAction::Wait(false)),
-        constants::elm_value::INTEVENT_WAIT_KEY => (None, MaskPostAction::Wait(true)),
-        constants::elm_value::INTEVENT_CHECK => {
+        x if x == constants::elm_value::INTEVENT_WAIT => (None, MaskPostAction::Wait(false)),
+        x if x == constants::elm_value::INTEVENT_WAIT_KEY => (None, MaskPostAction::Wait(true)),
+        x if x == constants::elm_value::INTEVENT_CHECK => {
             let v = if ret_form != 0 && ev.check_event() {
                 1
             } else {
@@ -201,8 +207,8 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         let op = chain[3];
         if chain.len() >= 5 {
             let target_ev = match op {
-                constants::elm_value::MASK_X_EVE => &mut mask.x_event,
-                constants::elm_value::MASK_Y_EVE => &mut mask.y_event,
+                x if x == constants::elm_value::MASK_X_EVE => &mut mask.x_event,
+                x if x == constants::elm_value::MASK_Y_EVE => &mut mask.y_event,
                 _ => {
                     break 'blk (true, None, MaskPostAction::None);
                 }
@@ -232,11 +238,11 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         }
 
         match (op, al_id) {
-            (constants::elm_value::MASK_INIT, _) => {
+            (x, _) if x == constants::elm_value::MASK_INIT => {
                 mask.reinit();
                 break 'blk (true, None, MaskPostAction::None);
             }
-            (constants::elm_value::MASK_CREATE, _) => {
+            (x, _) if x == constants::elm_value::MASK_CREATE => {
                 let name = params.first().and_then(|v| v.as_str()).map(str::to_string);
                 mask.reinit();
                 mask.name = name;

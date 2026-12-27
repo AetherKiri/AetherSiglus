@@ -112,7 +112,7 @@ fn matches_angle(code: i32, a: f32) -> bool {
 }
 
 impl CommandContext {
-    pub(crate) fn queue_input_scene(&mut self) {
+    pub(super) fn queue_input_scene(&mut self, event: Option<(u8, i64)>) -> bool {
         let globals = &mut self.globals;
         if self.tables.input_scenes.is_empty()
             || self.excall_state.ex_call_flag
@@ -123,21 +123,26 @@ impl CommandContext {
             || globals.syscom.pending_proc.is_some()
             || !globals.pending_button_actions.is_empty()
         {
-            return;
+            return false;
         }
         for binding in &self.tables.input_scenes {
             let triggered = match binding.trigger {
                 Trigger::Flick(code) => {
-                    !globals.syscom.syscom_menu_disable
+                    event.is_none()
+                        && !globals.syscom.syscom_menu_disable
                         && self.input.vk_flick_stock(1)
                         && matches_angle(code, self.input.vk_flick_angle(1))
                         && self.input.take_flick(1)
                 }
                 Trigger::Down(vk) => {
-                    !globals.script.shortcut_disable && self.input.use_vk_down_stock(vk)
+                    event == Some((vk, 0))
+                        && !globals.script.shortcut_disable
+                        && self.input.vk_down_stock(vk)
                 }
                 Trigger::Click(vk) => {
-                    !globals.script.shortcut_disable && self.input.use_vk_down_up_stock(vk)
+                    event == Some((vk, 1))
+                        && !globals.script.shortcut_disable
+                        && self.input.vk_down_up_stock(vk)
                 }
             };
             if triggered {
@@ -145,8 +150,10 @@ impl CommandContext {
                     globals.syscom.read_skip.onoff = false;
                 }
                 globals.pending_button_actions.push(binding.action.clone());
-                break;
+                self.input.consume_vk_stocks(event.map_or(1, |(vk, _)| vk));
+                return true;
             }
         }
+        false
     }
 }

@@ -18,15 +18,13 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::render::Renderer;
-use crate::runtime::native_ui::{
-    NativeChihayaBenchDialogRequest, NativeMessageBoxRequest, NativeUiBackend,
-};
+use crate::runtime::native_ui::{NativeMessageBoxRequest, NativeUiBackend};
 
 fn configure_egui_default_font(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "siglus_default".to_string(),
-        egui::FontData::from_static(crate::text_render::DEFAULT_FONT_BYTES).into(),
+        egui::FontData::from_static(include_bytes!("../assets/fonts/default.ttf")).into(),
     );
     fonts
         .families
@@ -44,7 +42,6 @@ fn configure_egui_default_font(ctx: &egui::Context) {
 #[derive(Clone, Default)]
 pub struct DesktopMessageBoxBridge {
     queue: Arc<Mutex<VecDeque<NativeMessageBoxRequest>>>,
-    chihaya_queue: Arc<Mutex<VecDeque<NativeChihayaBenchDialogRequest>>>,
 }
 
 impl DesktopMessageBoxBridge {
@@ -55,25 +52,16 @@ impl DesktopMessageBoxBridge {
     pub fn backend(&self) -> Arc<dyn NativeUiBackend> {
         Arc::new(DesktopMessageBoxBackend {
             queue: Arc::clone(&self.queue),
-            chihaya_queue: Arc::clone(&self.chihaya_queue),
         })
     }
 
     pub fn pop_request(&self) -> Option<NativeMessageBoxRequest> {
         self.queue.lock().ok().and_then(|mut q| q.pop_front())
     }
-
-    pub fn pop_chihaya_request(&self) -> Option<NativeChihayaBenchDialogRequest> {
-        self.chihaya_queue
-            .lock()
-            .ok()
-            .and_then(|mut q| q.pop_front())
-    }
 }
 
 struct DesktopMessageBoxBackend {
     queue: Arc<Mutex<VecDeque<NativeMessageBoxRequest>>>,
-    chihaya_queue: Arc<Mutex<VecDeque<NativeChihayaBenchDialogRequest>>>,
 }
 
 impl NativeUiBackend for DesktopMessageBoxBackend {
@@ -82,14 +70,6 @@ impl NativeUiBackend for DesktopMessageBoxBackend {
             q.push_back(request);
         } else {
             log::error!("desktop messagebox queue lock failed");
-        }
-    }
-
-    fn show_chihaya_bench_dialog(&self, request: NativeChihayaBenchDialogRequest) {
-        if let Ok(mut q) = self.chihaya_queue.lock() {
-            q.push_back(request);
-        } else {
-            log::error!("desktop Chihaya benchmark dialog queue lock failed");
         }
     }
 }
@@ -110,7 +90,7 @@ impl ButtonRect {
 
 pub struct DesktopMessageBoxWindow {
     request: NativeMessageBoxRequest,
-    window: Arc<dyn Window>,
+    window: &'static Window,
     window_id: WindowId,
     renderer: Renderer,
     egui_renderer: EguiRenderer,
@@ -121,11 +101,7 @@ pub struct DesktopMessageBoxWindow {
 }
 
 impl DesktopMessageBoxWindow {
-    pub fn new(
-        elwt: &dyn ActiveEventLoop,
-        request: NativeMessageBoxRequest,
-        instance: wgpu::Instance,
-    ) -> Result<Self> {
+    pub fn new(elwt: &ActiveEventLoop, request: NativeMessageBoxRequest) -> Result<Self> {
         let button_count = request.buttons.len().max(1) as f64;
         let width = (420.0f64).max(220.0 + button_count * 112.0);
         let height = 190.0f64;
@@ -138,19 +114,15 @@ impl DesktopMessageBoxWindow {
             .create_window(
                 WindowAttributes::default()
                     .with_title(title)
-                    .with_surface_size(LogicalSize::new(width, height))
-                    .with_min_surface_size(LogicalSize::new(360.0, 160.0))
+                    .with_inner_size(LogicalSize::new(width, height))
+                    .with_min_inner_size(LogicalSize::new(360.0, 160.0))
                     .with_resizable(false),
             )
             .context("create desktop messagebox window")?;
-        let window: Arc<dyn Window> = Arc::from(window);
-        let renderer = pollster::block_on(Renderer::new_with_instance(instance, window.clone()))
-            .context("messagebox renderer init")?;
-        let egui_renderer = EguiRenderer::new(
-            &renderer.device,
-            renderer.config.format,
-            egui_wgpu::RendererOptions::default(),
-        );
+        let window: &'static Window = Box::leak(Box::new(window));
+        let renderer =
+            pollster::block_on(Renderer::new(window)).context("messagebox renderer init")?;
+        let egui_renderer = EguiRenderer::new(&renderer.device, renderer.config.format, None, 1);
         let egui_ctx = egui::Context::default();
         configure_egui_default_font(&egui_ctx);
         let selected = request.buttons.len().saturating_sub(1).min(1);
@@ -195,21 +167,12 @@ impl DesktopMessageBoxWindow {
     pub fn handle_window_event(&mut self, event: WindowEvent) -> Option<i64> {
         match event {
             WindowEvent::CloseRequested => Some(self.cancel_value()),
-            WindowEvent::SurfaceResized(size) => {
+            WindowEvent::Resized(size) => {
                 self.renderer.resize(size.width.max(1), size.height.max(1));
                 self.window.request_redraw();
                 None
             }
-            WindowEvent::PointerMoved {
-                position,
-                primary: true,
-                ..
-            }
-            | WindowEvent::PointerEntered {
-                position,
-                primary: true,
-                ..
-            } => {
+            WindowEvent::CursorMoved { position, .. } => {
                 let pos = self.logical_pos(position);
                 self.cursor_pos = Some(pos);
                 if let Some(idx) = self.hit_test_button(pos.0, pos.1) {
@@ -218,14 +181,11 @@ impl DesktopMessageBoxWindow {
                 self.window.request_redraw();
                 None
             }
-            WindowEvent::PointerButton {
+            WindowEvent::MouseInput {
                 state: ElementState::Released,
-                button,
-                position,
-                primary: true,
+                button: MouseButton::Left,
                 ..
-            } if button.clone().mouse_button() == Some(MouseButton::Left) => {
-                self.cursor_pos = Some(self.logical_pos(position));
+            } => {
                 let pos = self.cursor_pos?;
                 let idx = self.hit_test_button(pos.0, pos.1)?;
                 self.selected = idx;
@@ -312,7 +272,7 @@ impl DesktopMessageBoxWindow {
     }
 
     fn hit_test_button(&self, x: f32, y: f32) -> Option<usize> {
-        let size = self.window.surface_size();
+        let size = self.window.inner_size();
         let scale = self.window.scale_factor() as f32;
         let logical_w = size.width as f32 / scale.max(1.0);
         let logical_h = size.height as f32 / scale.max(1.0);
@@ -322,7 +282,7 @@ impl DesktopMessageBoxWindow {
     }
 
     fn render(&mut self) -> Result<()> {
-        let size = self.window.surface_size();
+        let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
@@ -343,12 +303,12 @@ impl DesktopMessageBoxWindow {
             time: Some(self.start_time.elapsed().as_secs_f64()),
             ..Default::default()
         };
-        let output = self.egui_ctx.run_ui(raw_input, |ctx| {
+        let output = self.egui_ctx.run(raw_input, |ctx| {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::default()
                         .fill(egui::Color32::from_rgb(246, 247, 250))
-                        .inner_margin(egui::Margin::same(18)),
+                        .inner_margin(egui::Margin::same(18.0)),
                 )
                 .show(ctx, |ui| {
                     let full = ui.max_rect();
@@ -386,7 +346,7 @@ impl DesktopMessageBoxWindow {
                     painter.text(
                         egui::pos2(text_x, full.top() + 42.0),
                         egui::Align2::LEFT_TOP,
-                        &message,
+                        message,
                         egui::FontId::proportional(18.0),
                         egui::Color32::from_rgb(20, 22, 25),
                     );
@@ -407,7 +367,7 @@ impl DesktopMessageBoxWindow {
                         } else {
                             egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(166, 174, 186))
                         };
-                        painter.rect_filled(r, egui::CornerRadius::same(4), fill);
+                        painter.rect_filled(r, egui::Rounding::same(4.0), fill);
                         painter.line_segment([r.left_top(), r.right_top()], stroke);
                         painter.line_segment([r.right_top(), r.right_bottom()], stroke);
                         painter.line_segment([r.right_bottom(), r.left_bottom()], stroke);
@@ -438,30 +398,31 @@ impl DesktopMessageBoxWindow {
         };
         let paint_jobs = self.egui_ctx.tessellate(output.shapes, scale);
         for (id, delta) in &output.textures_delta.set {
-            for delta in delta {
-                self.egui_renderer.update_texture(
-                    &self.renderer.device,
-                    &self.renderer.queue,
-                    *id,
-                    delta,
-                );
-            }
+            self.egui_renderer.update_texture(
+                &self.renderer.device,
+                &self.renderer.queue,
+                *id,
+                delta,
+            );
         }
 
-        let frame = match self.renderer.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+        let frame = match self
+            .renderer
+            .surface
+            .as_ref()
+            .expect("messagebox preview uses a windowed renderer")
+            .get_current_texture()
+        {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 self.renderer
                     .resize(self.renderer.config.width, self.renderer.config.height);
                 return Ok(());
             }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                anyhow::bail!("messagebox surface validation failed")
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                anyhow::bail!("messagebox surface out of memory")
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
-            }
+            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
         };
         let view = frame
             .texture
@@ -481,10 +442,8 @@ impl DesktopMessageBoxWindow {
         );
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                multiview_mask: None,
                 label: Some("siglus_messagebox_egui_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    depth_slice: None,
                     view: &view,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -502,11 +461,11 @@ impl DesktopMessageBoxWindow {
                 occlusion_query_set: None,
             });
             self.egui_renderer
-                .render(&mut pass.forget_lifetime(), &paint_jobs, &screen_desc);
+                .render(&mut pass, &paint_jobs, &screen_desc);
         }
         self.renderer.queue.submit(Some(encoder.finish()));
-        self.renderer.queue.present(frame);
-        for &id in &output.textures_delta.free {
+        frame.present();
+        for id in output.textures_delta.free {
             self.egui_renderer.free_texture(&id);
         }
         Ok(())

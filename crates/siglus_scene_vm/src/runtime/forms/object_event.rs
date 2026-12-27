@@ -15,7 +15,7 @@ fn default_push(ctx: &mut CommandContext) {
 }
 
 fn anim_skip_trace_enabled() -> bool {
-    env_is_set!("SG_DEBUG")
+    crate::perf_flags::is_set("SG_DEBUG")
 }
 
 fn anim_skip_trace(ctx: &CommandContext, msg: impl AsRef<str>) {

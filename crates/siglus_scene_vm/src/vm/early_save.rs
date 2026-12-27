@@ -465,6 +465,7 @@ impl<'a> SceneVm<'a> {
                 color,
                 pos: (x, y),
                 size: (sx, sy),
+                hit_size: (0, 0),
                 glyphs,
             });
         }
@@ -473,10 +474,9 @@ impl<'a> SceneVm<'a> {
                 choices,
                 disp_item_count,
                 cursor: 0,
-                pressed_index: None,
                 cancel_enable,
                 close_mwnd: false,
-                result: runtime::globals::TNM_GROUP_NOT_DECIDED,
+                pressed: None,
             });
         }
         Ok(())
