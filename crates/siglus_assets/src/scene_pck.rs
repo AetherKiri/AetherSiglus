@@ -558,8 +558,19 @@ impl ScenePck {
                         }
                     }
 
-                    lzss_unpack_lenient(chunk)
-                        .with_context(|| format!("scene_pck: lzss unpack scn_no={}", scn_no))?
+                    lzss_unpack_lenient(chunk).with_context(|| {
+                        // Some localized packs retain the flag on ordinary data.
+                        // Only offer a configuration hint if decoding actually failed.
+                        if header.scn_data_exe_angou_mod != 0
+                            && opt.exe_angou_element.as_deref().is_none_or(<[u8]>::is_empty)
+                        {
+                            format!(
+                                "scene_pck: cannot read scene {scn_no}. This pack requests a game key, but none was loaded. Check the matching key.toml in the game folder"
+                            )
+                        } else {
+                            format!("scene_pck: lzss unpack scn_no={scn_no}")
+                        }
+                    })?
                 } else {
                     // Easy-link mode: keep the chunk bytes as-is.
                     chunk.to_vec()
@@ -850,6 +861,29 @@ mod scene_name_tests {
             inc_cmds: Vec::new(),
             string_codec: SceneStringCodec::Xor,
         }
+    }
+
+    #[test]
+    fn scene_configuration_hint_requires_a_failed_read_and_a_missing_key() {
+        // Single compressed scene containing one literal. No game data required.
+        let mut header = [0i32; 23];
+        header[0] = 92;
+        header[17..].copy_from_slice(&[92, 1, 100, 1, 1, 1]);
+        let mut pack: Vec<u8> = header.into_iter().flat_map(i32::to_le_bytes).collect();
+        pack.extend_from_slice(&[0, 0, 0, 0, 10, 0, 0, 0]);
+        pack.extend_from_slice(&[10, 0, 0, 0, 1, 0, 0, 0, 1, b'a']);
+        let options = ScenePckDecodeOptions::default();
+        let decoded = ScenePck::load_and_rebuild_from_bytes(pack.clone(), &options).unwrap();
+        assert_eq!(&decoded.buf[100..], b"a");
+
+        pack[104..108].copy_from_slice(&u32::MAX.to_le_bytes());
+        let error = ScenePck::load_and_rebuild_from_bytes(pack.clone(), &options).unwrap_err();
+        assert!(error.to_string().contains("key.toml"));
+        assert!(error.root_cause().to_string().contains("declared output"));
+
+        pack[21 * 4] = 0;
+        let error = ScenePck::load_and_rebuild_from_bytes(pack, &options).unwrap_err();
+        assert!(!error.to_string().contains("key.toml"));
     }
 
     #[test]
