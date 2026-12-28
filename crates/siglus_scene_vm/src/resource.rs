@@ -635,6 +635,12 @@ pub(crate) fn resolve_windows_case_insensitive_file(path: &Path) -> Result<Optio
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
+        for variant in crate::lang_variant::file_candidates(path) {
+            if wasm_path_is_file(&variant) {
+                crate::lang_variant::note_variant_file_used(path, &variant);
+                return Ok(Some(variant));
+            }
+        }
         return Ok(wasm_path_is_file(path).then_some(path.to_path_buf()));
     }
 
@@ -654,6 +660,17 @@ pub(crate) fn resolve_windows_case_insensitive_file(path: &Path) -> Result<Optio
     {
         if let Some(cached) = positive_file_cache_get(path) {
             return Ok(Some(cached));
+        }
+        // Cache the winning sibling under the logical request. Resolve each
+        // candidate as a literal path so it cannot trigger another substitution.
+        for variant in crate::lang_variant::file_candidates(path) {
+            if let Some(resolved) = resolve_windows_case_insensitive_path(&variant)?
+                && resolved.is_file()
+            {
+                crate::lang_variant::note_variant_file_used(path, &resolved);
+                positive_file_cache_insert(path, &resolved);
+                return Ok(Some(resolved));
+            }
         }
         if path.is_file() {
             positive_file_cache_insert(path, path);
@@ -1904,6 +1921,38 @@ mod path_resolver_tests {
             invalidate_game_path_cache(&self.0);
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn localized_siblings_win_before_exact_files_and_refresh_after_invalidation() {
+        let tmp = TempDirGuard::new("localized_siblings");
+        for (base, variant) in [
+            ("Gameexe.dat", "GAMEEXE.CPK"),
+            ("Scene.pck", "Scene.cpk"),
+            ("image.g00", "image.g01"),
+            ("table.dbs", "table.dbc"),
+        ] {
+            let request = tmp.0.join(base);
+            let sibling = tmp.0.join(variant);
+            std::fs::write(&request, b"original").unwrap();
+            std::fs::write(&sibling, b"localized").unwrap();
+            invalidate_game_path_cache(&sibling);
+            for _ in 0..2 {
+                assert_eq!(read_file_bytes(&request).unwrap(), b"localized");
+            }
+            std::fs::remove_file(&sibling).unwrap();
+            invalidate_game_path_cache(&sibling);
+            assert_eq!(read_file_bytes(&request).unwrap(), b"original");
+        }
+    }
+
+    #[test]
+    fn localized_scene_priority_does_not_require_an_original_file() {
+        let tmp = TempDirGuard::new("localized_priority");
+        let request = tmp.0.join("Scene.pck");
+        std::fs::write(tmp.0.join("Scene.cpk"), b"alternate").unwrap();
+        std::fs::write(tmp.0.join("Scene.chs"), b"preferred").unwrap();
+        assert_eq!(read_file_bytes(&request).unwrap(), b"preferred");
     }
 
     #[test]
