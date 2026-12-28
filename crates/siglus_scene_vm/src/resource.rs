@@ -19,9 +19,9 @@ use std::ffi::OsString;
 use std::ffi::OsStr;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::time::{Duration, Instant, SystemTime};
-#[cfg(any(feature="nfs",feature="smb"))]
+#[cfg(any(feature = "nfs", feature = "smb", feature = "host-storage"))]
 pub(crate) use game_network::fs;
-#[cfg(not(any(feature="nfs",feature="smb")))]
+#[cfg(not(any(feature = "nfs", feature = "smb", feature = "host-storage")))]
 pub(crate) use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -501,7 +501,7 @@ pub(crate) fn invalidate_game_path_cache(_path: &Path) {
 }
 
 pub(crate) fn resolve_windows_case_insensitive_path(path: &Path) -> Result<Option<PathBuf>> {
-    #[cfg(any(feature="nfs", feature="smb"))]
+    #[cfg(any(feature = "nfs", feature = "smb", feature = "host-storage"))]
     if fs::is_remote(path) {
         return match fs::metadata(path) {
             Ok(metadata) => Ok((true).then(||path.to_owned())),
@@ -624,7 +624,7 @@ pub(crate) fn resolve_windows_case_insensitive_path(path: &Path) -> Result<Optio
 }
 
 pub(crate) fn resolve_windows_case_insensitive_file(path: &Path) -> Result<Option<PathBuf>> {
-    #[cfg(any(feature="nfs", feature="smb"))]
+    #[cfg(any(feature = "nfs", feature = "smb", feature = "host-storage"))]
     if fs::is_remote(path) {
         return match fs::metadata(path) {
             Ok(metadata) => Ok((metadata.is_file()).then(||path.to_owned())),

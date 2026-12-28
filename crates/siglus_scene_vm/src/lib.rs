@@ -4,6 +4,9 @@
 
 pub mod xfile;
 
+#[cfg(feature = "host-storage")]
+pub use game_network as storage;
+
 #[cfg(feature = "runtime")]
 pub mod app_path;
 #[cfg(feature = "g00")]

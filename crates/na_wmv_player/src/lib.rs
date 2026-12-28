@@ -30,4 +30,5 @@ pub use color::{VideoTransferMatrix, yuv_limited_to_rgb, yuv420p_to_rgb, yuv420p
 pub use decoder::YuvFrame;
 pub use error::{DecoderError, Result};
 
+#[cfg(feature = "ffi")]
 pub mod ffi;
