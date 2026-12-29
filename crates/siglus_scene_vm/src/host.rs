@@ -137,7 +137,7 @@ pub struct SiglusHost {
     script_resume_after_redraw: bool,
     suppress_render_once: bool,
     syscom_suspended_waits: Vec<(usize, VmWait, String)>,
-    #[cfg(any(feature = "nfs", feature = "smb"))]
+    #[cfg(any(feature = "nfs", feature = "smb", feature = "host-storage"))]
     network_mount: Option<game_network::fs::Mount>,
     host_paused_at: Option<Instant>,
     pending_exit: bool,
@@ -188,22 +188,26 @@ fn load_scene_pck_decode_options(project_dir: &Path) -> Result<ScenePckDecodeOpt
 impl SiglusHost {
     /// The caller owns bootstrap scheduling and local user data. Network
     /// archive/audio/movie reads remain random-access and read-only.
-    #[cfg(any(feature="nfs", feature="smb"))]
+    #[cfg(any(feature = "nfs", feature = "smb", feature = "host-storage"))]
     pub fn new_network(config:SiglusHostConfig,renderer:Renderer,url:&str,user_root:&Path)->Result<Self> {
         Self::new_with_resources(config,renderer, game_network::Directory::connect(url)?,user_root)
     }
     /// Use a host's existing read-only capability, without reconnecting.
-    #[cfg(any(feature="nfs",feature="smb"))]
+    #[cfg(any(feature = "nfs", feature = "smb", feature = "host-storage"))]
     pub fn new_with_resources(mut config:SiglusHostConfig,renderer:Renderer, source:game_network::Directory,user_root:&std::path::Path)->anyhow::Result<Self> {
         let mount=game_network::fs::Mount::from_directory(source,user_root)?;
         config.project_dir=mount.path().to_owned();
-        let mut host=pollster::block_on(Self::new_with_renderer(config, renderer))?;
+        let mut host = Self::new_with_renderer_sync(config, renderer)?;
         host.network_mount=Some(mount);
         Ok(host)
     }
 
     pub async fn new_with_renderer(config: SiglusHostConfig, renderer: Renderer) -> Result<Self> {
-        #[cfg(any(feature = "nfs", feature = "smb"))]
+        Self::new_with_renderer_sync(config, renderer)
+    }
+
+    pub fn new_with_renderer_sync(config: SiglusHostConfig, renderer: Renderer) -> Result<Self> {
+        #[cfg(any(feature = "nfs", feature = "smb", feature = "host-storage"))]
         if game_network::fs::is_remote(&config.project_dir) {
             game_network::fs::user_root(&config.project_dir)?
                 .context("network runtime requires an explicit local user root")?;
@@ -234,7 +238,7 @@ impl SiglusHost {
         let capture_backend: FrameCaptureBackendRef = renderer.clone();
         vm.ctx.set_frame_capture_backend(Some(capture_backend));
         Ok(Self {
-            #[cfg(any(feature="nfs", feature="smb"))]
+            #[cfg(any(feature = "nfs", feature = "smb", feature = "host-storage"))]
             network_mount:None,
             config,
             base_canvas_size: initial_size,
@@ -652,6 +656,14 @@ impl SiglusHost {
         self.script_needs_pump = true;
     }
 
+    pub fn install_host_font(&mut self, bytes: Vec<u8>, index: u32) -> Result<()> {
+        self.vm.ctx.font_cache.install_host_font(bytes, index)
+    }
+
+    pub fn install_host_ui(&mut self, backend: std::sync::Arc<dyn native_ui::NativeUiBackend>) {
+        self.vm.ctx.set_native_ui_backend(Some(backend));
+    }
+
     pub fn renderer_mut(&mut self) -> RefMut<'_, Renderer> {
         self.renderer.borrow_mut()
     }
@@ -669,6 +681,12 @@ impl SiglusHost {
 
     /// Persist the original END_SAVE snapshot and global save before host teardown
     /// (for example when leaving the game via Android's double-back exit).
+    pub fn try_save_before_exit(&mut self) -> Result<()> {
+        let end = self.vm.save_before_exit();
+        let global = crate::runtime::forms::syscom::try_write_global_save(&self.vm.ctx);
+        end.and(global)
+    }
+
     pub fn save_before_exit(&mut self) {
         if let Err(error) = self.vm.save_before_exit() {
             log::error!("host save_before_exit failed: {error:#}");

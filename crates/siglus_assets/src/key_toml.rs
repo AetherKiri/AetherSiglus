@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use crate::angou::{self, AngouStepKind};
 
 fn find_case_insensitive_child(parent: &Path, name: &str) -> Result<Option<PathBuf>> {
-    #[cfg(any(feature="nfs",feature="smb"))]
+    #[cfg(any(feature = "nfs", feature = "smb", feature = "host-storage"))]
     if game_network::fs::is_remote(parent) {
         let path=parent.join(name);
         return match game_network::fs::metadata(&path) {

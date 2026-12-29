@@ -23,6 +23,21 @@ pub fn lzss_decompressed_size(src: &[u8]) -> Result<usize> {
     Ok(org_size)
 }
 
+/// A two-byte reference emits at most 17 bytes. Literals emit one byte per
+/// input byte and flag bytes emit nothing. Ignore flag cost for a loose upper
+/// bound, so even a truncated archive cannot request an impossible allocation.
+fn check_byte_output_size(payload_len: usize, org_size: usize) -> Result<()> {
+    let max_size = (payload_len / 2)
+        .saturating_mul(17)
+        .saturating_add(payload_len % 2);
+    if org_size > max_size {
+        bail!(
+            "lzss: declared output size {org_size} exceeds the limit for {payload_len} payload bytes"
+        );
+    }
+    Ok(())
+}
+
 /// Decompress Siglus LZSS (byte-oriented) into a fresh buffer.
 ///
 pub fn lzss_unpack(src: &[u8]) -> Result<Vec<u8>> {
@@ -41,6 +56,7 @@ pub fn lzss_unpack(src: &[u8]) -> Result<Vec<u8>> {
         );
     }
 
+    check_byte_output_size(payload_end - payload_start, org_size)?;
     let mut pos = payload_start;
     let mut out: Vec<u8> = Vec::with_capacity(org_size);
 
@@ -123,6 +139,7 @@ pub fn lzss_unpack_lenient(src: &[u8]) -> Result<Vec<u8>> {
 
     let payload_start = 8usize;
     let payload_end = arc_size.min(src.len());
+    check_byte_output_size(payload_end.saturating_sub(payload_start), org_size)?;
 
     let mut pos = payload_start;
     let mut out: Vec<u8> = Vec::with_capacity(org_size);
@@ -306,6 +323,32 @@ mod tests {
         src.extend_from_slice(&org_size.to_le_bytes());
         src.extend_from_slice(payload);
         src
+    }
+
+    #[test]
+    fn impossible_output_is_rejected_before_allocating() {
+        let mut src = archive(&[1, b'a'], u32::MAX);
+        assert!(
+            lzss_unpack(&src)
+                .unwrap_err()
+                .to_string()
+                .contains("declared output")
+        );
+        src[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(
+            lzss_unpack_lenient(&src)
+                .unwrap_err()
+                .to_string()
+                .contains("declared output")
+        );
+    }
+
+    #[test]
+    fn lenient_unpack_still_accepts_long_overlapping_matches_and_a_short_archive() {
+        let mut src = archive(&[1, b'a', 0x1f, 0, 0x1f, 0], 35);
+        assert_eq!(lzss_unpack(&src).unwrap(), [b'a'; 35]);
+        src[..4].copy_from_slice(&100u32.to_le_bytes());
+        assert_eq!(lzss_unpack_lenient(&src).unwrap(), [b'a'; 35]);
     }
 
     #[test]

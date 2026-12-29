@@ -26,6 +26,7 @@ runtime = [
     "dep:metal", "dep:foreign-types",
 ]
 gamepad = ["runtime", "dep:gilrs"]
+host-storage = ["runtime", "dep:game-network", "siglus_assets/host-storage"]
 nfs = ["runtime", "dep:game-network", "game-network/nfs", "siglus_assets/nfs"]
 smb = ["runtime", "dep:game-network", "game-network/smb", "siglus_assets/smb"]
 
@@ -125,6 +126,10 @@ workspace = true
 [[test]]
 name = "audio_movie_decode"
 required-features = ["runtime"]
+
+[[test]]
+name = "embedded"
+required-features = ["host-storage"]
 
 [[test]]
 name = "host_exit"
