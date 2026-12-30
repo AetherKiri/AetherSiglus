@@ -7760,7 +7760,7 @@ fn apply_object_prop_hot(
             }
             ctx.stack.push(Value::Int(0));
         } else {
-            ctx.stack.push(Value::Int(i64::from(obj.runtime.prop_events.y.get_value())));
+            ctx.stack.push(Value::Int(i64::from(obj.runtime.prop_events.x.get_value())));
         }
         return true;
     }
@@ -7807,7 +7807,7 @@ fn apply_object_prop_hot(
             }
             ctx.stack.push(Value::Int(0));
         } else {
-            ctx.stack.push(Value::Int(i64::from(obj.runtime.prop_events.x.get_value())));
+            ctx.stack.push(Value::Int(i64::from(obj.runtime.prop_events.y.get_value())));
         }
         return true;
     }
@@ -7828,7 +7828,7 @@ fn apply_object_prop_hot(
             obj.set_int_prop(&ctx.ids, op, v);
             ctx.stack.push(Value::Int(0));
         } else {
-            ctx.stack.push(Value::Int(obj.get_int_prop(&ctx.ids, op)));
+            ctx.stack.push(Value::Int(i64::from(obj.runtime.prop_events.z.get_value())));
         }
         return true;
     }
@@ -9107,7 +9107,7 @@ fn dispatch_object_op(
             obj.set_int_prop(&ctx.ids, op, v);
             ctx.stack.push(Value::Int(0));
         } else {
-            ctx.stack.push(Value::Int(i64::from(obj.runtime.prop_events.z.get_value())));
+            ctx.stack.push(Value::Int(obj.get_int_prop(&ctx.ids, op)));
         }
         return true;
     }
@@ -16259,6 +16259,44 @@ mod image_size_tests {
         match ctx.stack.pop() {
             Some(Value::Int(value)) => value,
             other => panic!("unexpected size result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn script_position_queries_return_the_matching_axis_target() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        let mut obj = ObjectState::default();
+        let axes = [
+            (ctx.ids.obj_x, ctx.ids.obj_x_eve, 73),
+            (ctx.ids.obj_y, ctx.ids.obj_y_eve, 519),
+            (ctx.ids.obj_z, ctx.ids.obj_z_eve, 17),
+        ];
+        for (op, event, target) in axes {
+            obj.set_int_prop(&ctx.ids, op, 5);
+            obj.int_event_by_op_mut(&ctx.ids, event)
+                .unwrap()
+                .set_event(target, 100, 0, 0, 0);
+        }
+        // Scripts hit-test against the target, even while the sprite is moving.
+        for (op, _, target) in axes {
+            assert_eq!(obj.get_int_prop(&ctx.ids, op), 5);
+            assert_eq!(query_object(&mut ctx, &mut obj, op, None), i64::from(target));
+        }
+    }
+
+    #[test]
+    fn click_and_wipe_flags_are_independent_of_depth() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        let mut obj = ObjectState::default();
+        let flags = [ctx.ids.obj_click_disable, ctx.ids.obj_wipe_copy, ctx.ids.obj_wipe_erase];
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_z, 17);
+        for enabled in flags {
+            for op in flags {
+                obj.set_int_prop(&ctx.ids, op, i64::from(op == enabled));
+            }
+            for op in flags {
+                assert_eq!(query_object(&mut ctx, &mut obj, op, None), i64::from(op == enabled));
+            }
         }
     }
 
