@@ -4,6 +4,8 @@ pub mod bgm;
 pub mod engine;
 pub mod jitan;
 pub mod kira_hub;
+#[cfg(not(target_arch = "wasm32"))]
+mod nwa_stream;
 pub mod sfx_engine;
 
 pub use engine::{

@@ -95,6 +95,51 @@ fn answer_warning(host: &mut SiglusHost, expected: &str, answer: i64) {
 
 #[test]
 #[ignore = "requires a GPU adapter"]
+fn story_config_enters_the_games_label_and_returns_to_the_same_wait() {
+    let start = Code::default()
+        .line(10)
+        .command(&[ELM_GLOBAL_SYSCOM, syscom_op::CALL_CONFIG_MENU], &[])
+        .line(11)
+        .command(&[ELM_GLOBAL_KEY, ELM_KEYLIST_WAIT], &[])
+        .line(12)
+        .eof();
+    let mut config = Code::default();
+    config.line(20).return_void();
+    let page = config.0.len();
+    let config = config
+        .line(21)
+        .command(&[ELM_GLOBAL_KEY, ELM_KEYLIST_WAIT], &[])
+        .line(22)
+        .return_void()
+        .eof();
+    let project = Project::new(
+        &[
+            ("start", scene_chunk(&start, &[])),
+            (
+                "settings",
+                scene_chunk_with_labels(&config, &[], &[0, page]),
+            ),
+        ],
+        "#CONFIG_SCENE=\"settings\",1\r\n",
+    );
+    let mut host = project.open();
+    step_until(&mut host, |host| {
+        let vm = host.vm_mut();
+        vm.current_scene_name() == Some("settings") && vm.ctx.wait.waiting_for_key()
+    });
+    assert_eq!(host.vm_mut().current_line_no(), 21);
+    assert!(host.vm_mut().ctx.excall_state.ex_call_flag);
+    press_enter(&mut host);
+    step_until(&mut host, |host| {
+        let vm = host.vm_mut();
+        vm.current_scene_name() == Some("start") && vm.ctx.wait.waiting_for_key()
+    });
+    assert_eq!(host.vm_mut().current_line_no(), 11);
+    assert!(!host.vm_mut().ctx.excall_state.ex_call_flag);
+}
+
+#[test]
+#[ignore = "requires a GPU adapter"]
 fn end_load_runs_callback_at_configured_label_and_restores_the_caller_wait() {
     let start = Code::default()
         .line(10)
