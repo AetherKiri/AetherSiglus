@@ -3662,6 +3662,21 @@ impl CommandContext {
         self.queue_input_scene(None)
     }
 
+    fn hidden_mwnd_owns_input(&self) -> bool {
+        self.globals.syscom.hide_mwnd.onoff
+            && !self.excall_state.ex_call_flag
+            && !self.globals.syscom.msg_back_open
+            && !self.globals.mov.playing
+    }
+
+    fn restore_hidden_mwnd(&mut self, vk: u8) {
+        self.input.consume_vk_stocks(vk);
+        self.globals.syscom.hide_mwnd.onoff = false;
+        if self.ui.message_waiting() {
+            self.ui.mwnd.msg.wait_started_at = Some(crate::platform_time::Instant::now());
+        }
+    }
+
     pub fn on_key_down(&mut self, k: input::VmKey) {
         if self.controller.keyboard_event(k, true) {
             return;
@@ -3706,12 +3721,7 @@ impl CommandContext {
         }
         let stopped_read_skip = matches!(k, input::VmKey::Enter) && self.stop_read_skip_on_decide();
 
-        if self.globals.syscom.hide_mwnd.onoff
-            && matches!(
-                k,
-                input::VmKey::Enter | input::VmKey::Escape | input::VmKey::Space
-            )
-        {
+        if self.hidden_mwnd_owns_input() {
             if !input_recorded {
                 self.input.on_key_down(k);
             }
@@ -3857,13 +3867,12 @@ impl CommandContext {
         {
             return;
         }
-        if self.globals.syscom.hide_mwnd.onoff
-            && matches!(
-                k,
-                input::VmKey::Enter | input::VmKey::Escape | input::VmKey::Space
-            )
-        {
-            self.globals.syscom.hide_mwnd.onoff = false;
+        if self.hidden_mwnd_owns_input() {
+            if let Some(code @ (0x0D | 0x1B | 0x20 | b'X' | b'Z')) = vk
+                && self.input.vk_down_up_stock(code)
+            {
+                self.restore_hidden_mwnd(code);
+            }
             return;
         }
         if let Some(vk) = vk {
@@ -4065,6 +4074,9 @@ impl CommandContext {
         // previous pointer position.  Keep the script-visible coordinates in
         // step with the live pointer; edge/button stocks remain frame-owned.
         self.script_input.on_mouse_move(x, y);
+        if self.handle_msg_back_mouse_move() {
+            return;
+        }
         if self.update_editbox_drag_selection() {
             return;
         }
@@ -4085,9 +4097,6 @@ impl CommandContext {
         if self.globals.selbtn.pressed_index.is_some() && self.globals.selbtn.pressed_inside {
             self.globals.selbtn.pressed_inside = false;
             self.sync_selbtn_item_selection();
-        }
-        if self.handle_msg_back_mouse_move() {
-            return;
         }
         if self.mwnd_selection_owns_input() {
             if let Some(index) = self.mwnd_selection_hit() {
@@ -4121,6 +4130,10 @@ impl CommandContext {
         if self.msg_back_input_active() {
             self.input.on_mouse_down(b);
             self.handle_msg_back_mouse_down(b);
+            return;
+        }
+        if self.hidden_mwnd_owns_input() {
+            self.input.on_mouse_down(b);
             return;
         }
         self.cancel_pending_editbox_composition();
@@ -4181,13 +4194,17 @@ impl CommandContext {
                     .get(group_idx)
             })
             .is_some_and(|group| group.is_doing() && group.wait_flag);
-        if !handled_button && !stopped_read_skip && !waiting_for_object_selection {
-            let can_flick = left
-                && self.can_open_syscom_menu_from_cancel_key()
-                && self.tables.gameexe.as_ref()
+        // Right-click is CANCEL. Opening and dismissing the system menu
+        // must leave the current message (including its voice) untouched.
+        if left && !handled_button && !stopped_read_skip && !waiting_for_object_selection {
+            let can_flick = self.can_open_syscom_menu_from_cancel_key()
+                && self
+                    .tables
+                    .gameexe
+                    .as_ref()
                     .and_then(|config| config.get_usize("FLICK_SCENE.CNT"))
                     .unwrap_or(0) > 0;
-            if can_flick || (left && self.script_skip_armed()) {
+            if can_flick || self.script_skip_armed() {
                 // Both flick gestures and the script trigger use release.
                 self.pending_mouse_advance = true;
             } else {
@@ -4291,10 +4308,23 @@ impl CommandContext {
             self.input.consume_vk_stocks(0x02);
             return;
         }
-        if left && self.handle_configured_flick() {
+        if self.handle_msg_back_mouse_up(b) {
             return;
         }
-        if self.handle_msg_back_mouse_up(b) {
+        // Match system_key_proc_hide_mwnd: consume a full down/up pair,
+        // otherwise releasing over the close button hides the window again.
+        if self.hidden_mwnd_owns_input() {
+            let vk = match b {
+                input::VmMouseButton::Left => 0x01,
+                input::VmMouseButton::Right => 0x02,
+                _ => return,
+            };
+            if self.input.vk_down_up_stock(vk) {
+                self.restore_hidden_mwnd(vk);
+            }
+            return;
+        }
+        if left && self.handle_configured_flick() {
             return;
         }
         if left && self.mwnd_selection_owns_input() && self.handle_mwnd_message_button_mouse_up() {
@@ -4335,6 +4365,7 @@ impl CommandContext {
         }
         if matches!(b, input::VmMouseButton::Right) && self.input.vk_down_up_stock(0x02) {
             if self.open_syscom_menu_from_cancel_key() {
+                self.input.consume_vk_stocks(0x02);
                 return;
             }
         }
@@ -4363,6 +4394,9 @@ impl CommandContext {
             } else if delta_y < 0 {
                 self.msg_back_target_down();
             }
+            return;
+        }
+        if self.hidden_mwnd_owns_input() {
             return;
         }
         if !self.script_skip_armed()
@@ -6204,6 +6238,7 @@ impl CommandContext {
         }
         self.globals.syscom.read_skip.onoff = false;
         self.globals.syscom.msg_back_open = true;
+        self.globals.syscom.msg_back_press_pos = None;
         self.msg_back_hovered = None;
         self.msg_back_pressed = None;
         self.prepare_text_font();
@@ -6384,9 +6419,8 @@ impl CommandContext {
             return true;
         }
         if matches!(b, input::VmMouseButton::Left) {
-            let clicked = self.globals.syscom.msg_back_press_pos.take()
-                == Some((self.input.mouse_x, self.input.mouse_y))
-                && !self.globals.syscom.msg_back_content_dragging;
+            let row_press = self.globals.syscom.msg_back_press_pos.take();
+            let dragged = self.globals.syscom.msg_back_content_dragging;
             self.globals.syscom.msg_back_slider_dragging = false;
             self.globals.syscom.msg_back_content_dragging = false;
             if let Some(action) = self.msg_back_pressed.take() {
@@ -6404,11 +6438,33 @@ impl CommandContext {
                         _ => {}
                     }
                 }
-            } else if clicked {
-                self.msg_back_click_event();
+            } else if let Some(start) = row_press
+                && !dragged
+                && self.msg_back_within_tap(start)
+            {
+                // A short movement across a row boundary or a scroll under
+                // the pointer must never play (or load) a different entry.
+                let pressed = self.globals.syscom.msg_back_mouse_target_no;
+                let layout = self.build_msg_back_layout();
+                self.update_msg_back_mouse_target(&layout);
+                if pressed >= 0 && self.globals.syscom.msg_back_mouse_target_no == pressed {
+                    self.msg_back_click_event();
+                }
             }
         }
         true
+    }
+
+    fn msg_back_within_tap(&self, (x, y): (i32, i32)) -> bool {
+        let dx = x.abs_diff(self.input.mouse_x);
+        let dy = y.abs_diff(self.input.mouse_y);
+        // A touch converted to logical pixels often moves slightly before
+        // release. Only voice replay gets this allowance, never a load.
+        const REPLAY_TAP_SLOP: u32 = 4;
+        (dx == 0 && dy == 0)
+            || (dx.max(dy) <= REPLAY_TAP_SLOP
+                && self.globals.syscom.msg_back_mouse_target_no >= 0
+                && self.gameexe_i64_default("MSGBK.MSG_CLICK_ACTION", 1) == 1)
     }
 
     fn handle_msg_back_mouse_move(&mut self) -> bool {
@@ -6431,8 +6487,11 @@ impl CommandContext {
             return true;
         }
         if let Some(start) = self.globals.syscom.msg_back_press_pos
-            && start != (self.input.mouse_x, self.input.mouse_y)
+            && !self.globals.syscom.msg_back_content_dragging
         {
+            if self.msg_back_within_tap(start) {
+                return true;
+            }
             self.globals.syscom.msg_back_content_dragging = true;
             self.globals.syscom.msg_back_mouse_target_no = -1;
         }
@@ -6443,13 +6502,21 @@ impl CommandContext {
                 .syscom
                 .msg_back_content_drag_start_scroll_pos
                 .saturating_sub(
-                    self.globals.syscom.msg_back_content_drag_start_mouse - self.input.mouse_y,
+                    self.globals
+                        .syscom
+                        .msg_back_content_drag_start_mouse
+                        .saturating_sub(self.input.mouse_y),
                 );
             self.msg_back_update_pos_from_scroll(&layout);
             return true;
         }
 
         let layout = self.build_msg_back_layout();
+        self.update_msg_back_mouse_target(&layout);
+        true
+    }
+
+    fn update_msg_back_mouse_target(&mut self, layout: &MsgBackLayout) {
         self.globals.syscom.msg_back_mouse_target_no = -1;
         let msg_click_action = self.gameexe_i64_default("MSGBK.MSG_CLICK_ACTION", 1);
         let window_pos = self.gameexe_pair_default("MSGBK.WINDOW_POS", (10, 10));
@@ -6488,7 +6555,6 @@ impl CommandContext {
                 .map(|entry| entry.history_index as isize);
             self.globals.syscom.msg_back_mouse_target_no = target.unwrap_or(-1);
         }
-        false
     }
 
     fn msg_back_build_visible_text(&self, layout: &MsgBackLayout) -> (String, i32) {
@@ -6561,6 +6627,14 @@ impl CommandContext {
             self.msg_back_update_pos_from_scroll(&layout);
         }
 
+        // The pointer can stay still while the history scrolls underneath
+        // it. Keep keyboard replay and hover on the visible row, but retain
+        // the original target for the duration of a press.
+        if self.globals.syscom.msg_back_press_pos.is_none()
+            && !self.globals.syscom.msg_back_slider_dragging
+        {
+            self.update_msg_back_mouse_target(&layout);
+        }
         let window_pos = self.gameexe_pair_default("MSGBK.WINDOW_POS", (10, 10));
         let window_size = self.gameexe_pair_default("MSGBK.WINDOW_SIZE", (780, 580));
         let disp_margin = self.gameexe_rect_default("MSGBK.DISP_MARGIN", (20, 20, 20, 20));
@@ -16078,13 +16152,31 @@ fn quake_order_affects_sprite(quake: &globals::ScreenQuakeState, rs: &RenderSpri
 }
 
 fn apply_quake_transform(sprite: &mut Sprite, tr: globals::ScreenQuakeTransform) {
-    sprite.x = sprite.x.saturating_add(tr.x);
-    sprite.y = sprite.y.saturating_add(tr.y);
-    sprite.pivot_x += tr.center_x as f32;
-    sprite.pivot_y += tr.center_y as f32;
+    // A quake is a parent transform (tnm_affect_sp_and_rp). Its center is
+    // in stage space, never part of the local pivot or the G00 source clip.
+    if tr.scale == 1.0 && tr.rotate_degrees == 0.0 {
+        sprite.x = sprite.x.saturating_add(tr.x);
+        sprite.y = sprite.y.saturating_add(tr.y);
+        return;
+    }
+    // Object coordinates already name the anchor. A pixel rectangle names
+    // its top left, so its anchor includes the local pivot (see render_math).
+    let (pivot_x, pivot_y) = if sprite.object_anchor {
+        (0.0, 0.0)
+    } else {
+        (sprite.pivot_x, sprite.pivot_y)
+    };
+    let center_x = tr.center_x as f32 - pivot_x;
+    let center_y = tr.center_y as f32 - pivot_y;
+    let x = (sprite.x as f32 - center_x) * tr.scale;
+    let y = (sprite.y as f32 - center_y) * tr.scale;
+    let angle = tr.rotate_degrees.to_radians();
+    let (sin, cos) = angle.sin_cos();
+    sprite.x = (tr.x as f32 + center_x + (x * cos - y * sin)).round() as i32;
+    sprite.y = (tr.y as f32 + center_y + (x * sin + y * cos)).round() as i32;
     sprite.scale_x *= tr.scale;
     sprite.scale_y *= tr.scale;
-    sprite.rotate += tr.rotate_degrees * std::f32::consts::PI / 180.0;
+    sprite.rotate += angle;
 }
 
 fn render_sprite_owned_by(rs: &RenderSprite, stage_form_id: u32) -> bool {
@@ -16148,13 +16240,11 @@ fn apply_quakes_to_owner(
     if quakes.is_empty() {
         return;
     }
-    for rs in sprites {
-        if !render_sprite_owned_by(rs, owner_form_id) {
-            continue;
-        }
-        for quake in quakes {
-            if quake_order_affects_sprite(quake, rs) {
-                apply_quake_transform(&mut rs.sprite, quake.transform());
+    for quake in quakes {
+        let transform = quake.transform();
+        for rs in sprites.iter_mut() {
+            if render_sprite_owned_by(rs, owner_form_id) && quake_order_affects_sprite(quake, rs) {
+                apply_quake_transform(&mut rs.sprite, transform);
             }
         }
     }
@@ -17381,6 +17471,124 @@ mod render_tree_fidelity_tests {
         classify_wipe_partition, compose_clip_rect,
     };
     use crate::layer::{ClipRect, RenderSprite, Sprite};
+
+    #[test]
+    fn zoom_quake_covers_the_frame_from_start_through_decay() {
+        use super::{apply_quake_transform, globals::ScreenQuakeState};
+        let mut quake = ScreenQuakeState {
+            center_x: 640,
+            center_y: 360,
+            power: 48,
+            ..Default::default()
+        };
+        quake.start_kind(2, 120, 1, 2);
+        for elapsed in (0..=360).step_by(4) {
+            let mut sprite = Sprite {
+                object_anchor: true,
+                ..Default::default()
+            };
+            apply_quake_transform(&mut sprite, quake.transform());
+            let [tl, _, br, _] = crate::render_math::sprite_quad_points(
+                &sprite,
+                sprite.x as f32,
+                sprite.y as f32,
+                1280.0,
+                720.0,
+                1280.0,
+                720.0,
+            )
+            .unwrap();
+            assert!(tl.x <= 0.0 && tl.y <= 0.0, "t={elapsed}");
+            assert!(br.x >= 1279.5 && br.y >= 719.5, "t={elapsed}");
+            assert!((tl.x + br.x - 1280.0).abs() <= 1.01);
+            assert!((tl.y + br.y - 720.0).abs() <= 1.01);
+            if elapsed == 60 {
+                assert!(sprite.scale_x > 1.2);
+            }
+            if elapsed == 0 || elapsed == 360 {
+                assert_eq!((sprite.x, sprite.y, sprite.scale_x), (0, 0, 1.0));
+            }
+            quake.tick(4);
+        }
+    }
+
+    #[test]
+    fn quake_preserves_object_crop_and_keeps_helper_at_the_same_anchor() {
+        use super::{apply_quake_transform, globals::ScreenQuakeTransform};
+        let mut object = Sprite {
+            object_anchor: true,
+            x: 800,
+            y: 160,
+            pivot_x: 32.0,
+            pivot_y: 10.0,
+            texture_center_x: 16.0,
+            scale_x: 0.5,
+            src_clip: Some(ClipRect {
+                left: -20,
+                top: -5,
+                right: 20,
+                bottom: 5,
+            }),
+            ..Default::default()
+        };
+        let mut helper = Sprite {
+            object_anchor: false,
+            x: 768,
+            y: 150,
+            ..object.clone()
+        };
+        let clip = crate::render_math::sprite_source_rect(&object, 100, 100).unwrap();
+        let quake = ScreenQuakeTransform {
+            center_x: 640,
+            center_y: 360,
+            x: 3,
+            y: -5,
+            scale: 1.25,
+            ..Default::default()
+        };
+        apply_quake_transform(&mut object, quake);
+        apply_quake_transform(&mut helper, quake);
+        assert_eq!((object.x, object.y), (843, 105));
+        assert_eq!((helper.x + 32, helper.y + 10), (object.x, object.y));
+        assert_eq!((object.scale_x, object.scale_y), (0.625, 1.25));
+        assert_eq!(
+            crate::render_math::sprite_source_rect(&object, 100, 100),
+            Some(clip)
+        );
+    }
+
+    #[test]
+    fn overlapping_quakes_respect_stage_owner_order_and_sequence() {
+        use super::{apply_quakes_to_owner, globals::ScreenQuakeState};
+        let slide = ScreenQuakeState {
+            quake_type: 0,
+            vec: 2,
+            power: 10,
+            cur_time: 50,
+            total_time: 100,
+            begin_order: 2,
+            end_order: 3,
+            ..Default::default()
+        };
+        let zoom = ScreenQuakeState {
+            quake_type: 2,
+            power: 128,
+            center_x: 100,
+            ..slide.clone()
+        };
+        let mut sprites =
+            [(Some(7), 2), (Some(8), 2), (None, 2), (Some(7), 4)].map(|(stage, order)| {
+                let mut rs = RenderSprite::new(None, None, Sprite::default());
+                rs.stage_form_id = stage;
+                rs.sorter_order = order;
+                rs
+            });
+        apply_quakes_to_owner(&mut sprites, 7, &[&slide, &zoom]);
+        assert_eq!(sprites[0].sprite.x, -80);
+        for rs in &sprites[1..] {
+            assert_eq!((rs.sprite.x, rs.sprite.scale_x), (0, 1.0));
+        }
+    }
 
     #[test]
     fn signed_back_button_id_completes_a_real_mouse_click() {

@@ -5987,6 +5987,13 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 &[("enabled", enabled), ("volume", &volume)],
             ));
         }
+        // The root command uses the game's CONFIG_SCENE (including its
+        // entry label). Only the individual setting dialogs bypass it.
+        CALL_CONFIG_MENU if !ctx.excall_state.ex_call_flag => {
+            set_syscom_pending_proc(ctx, SyscomPendingProcKind::OpenConfig);
+            ctx.globals.syscom.last_menu_call = op;
+            return Ok(true);
+        }
         CALL_CONFIG_MENU
         | CALL_CONFIG_WINDOW_MODE_MENU
         | CALL_CONFIG_VOLUME_MENU

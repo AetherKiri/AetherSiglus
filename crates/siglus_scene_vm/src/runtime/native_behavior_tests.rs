@@ -404,6 +404,138 @@ fn system_menu_stays_blocked_while_the_global_movie_plays() {
 }
 
 #[test]
+fn story_config_uses_game_scene_but_solo_and_nested_calls_do_not_reenter_it() {
+    use globals::SyscomPendingProcKind::{OpenConfig, OpenConfigDialog};
+    for (op, in_excall, kind) in [
+        (CALL_CONFIG_MENU, false, OpenConfig),
+        (CALL_CONFIG_MENU, true, OpenConfigDialog),
+        (CALL_CONFIG_VOLUME_MENU, false, OpenConfigDialog),
+        (CALL_CONFIG_SYSTEM_MENU, true, OpenConfigDialog),
+    ] {
+        let mut ctx = context("#CONFIG_SCENE=\"custom_settings\",04");
+        ctx.excall_state.ex_call_flag = in_excall;
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![63, op],
+            ..Default::default()
+        });
+        assert!(dispatch_form_code(&mut ctx, 63, &[]).unwrap());
+        assert_eq!(ctx.globals.syscom.pending_proc.unwrap().kind, kind);
+        assert_eq!(ctx.globals.syscom.last_menu_call, op);
+    }
+}
+
+#[test]
+fn cancel_and_middle_click_do_not_decide_a_waiting_message() {
+    for button in [VmMouseButton::Right, VmMouseButton::Middle] {
+        let mut ctx = context("");
+        ctx.ui.begin_wait_message();
+        ctx.wait.wait_key();
+        ctx.on_mouse_down(button);
+        ctx.on_mouse_up(button);
+        assert!(ctx.wait.waiting_for_key());
+        assert!(ctx.ui.message_waiting());
+        assert_eq!(
+            ctx.globals.syscom.pending_proc.is_some(),
+            button == VmMouseButton::Right
+        );
+    }
+}
+
+#[test]
+fn hidden_message_consumes_the_restore_click_and_restarts_auto_wait() {
+    use crate::platform_time::{Duration, Instant};
+    for button in [VmMouseButton::Left, VmMouseButton::Right] {
+        let mut ctx = context("");
+        ctx.ui.begin_wait_message();
+        ctx.wait.wait_key();
+        ctx.globals.syscom.hide_mwnd.onoff = true;
+        let old = Instant::now() - Duration::from_secs(3);
+        ctx.ui.mwnd.msg.wait_started_at = Some(old);
+        ctx.on_mouse_wheel(-120);
+        ctx.on_mouse_down(button);
+        assert!(ctx.globals.syscom.hide_mwnd.onoff);
+        ctx.on_mouse_up(button);
+        assert!(!ctx.globals.syscom.hide_mwnd.onoff);
+        assert!(ctx.ui.mwnd.msg.wait_started_at.unwrap() > old);
+        assert!(ctx.ui.message_waiting() && ctx.wait.waiting_for_key());
+        assert!(ctx.globals.syscom.pending_proc.is_none());
+        assert_eq!(ctx.input.take_native_decide_cancel(true), None);
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.on_mouse_up(VmMouseButton::Left);
+        assert!(!ctx.ui.message_waiting());
+    }
+}
+
+fn voice_history(config: &str) -> (CommandContext, i32, i32) {
+    let mut ctx = context(config);
+    let mut history = globals::MsgBackState::default();
+    history.add_koe(11, 2, 0, 0);
+    history.add_koe(12, 3, 0, 0);
+    history.add_msg("First row", "", 0, 0);
+    history.next();
+    history.add_msg("Silent row", "", 0, 1);
+    ctx.globals
+        .msgbk_forms
+        .insert(ctx.ids.form_global_msgbk, history);
+    ctx.globals.syscom.msg_back_open = true;
+    let p = ctx.build_msg_back_projection().unwrap();
+    let row = &p.text_entries[0];
+    let x = p.window_x + row.x + 50;
+    let y = p.window_y + row.y + row.height as i32 / 2;
+    ctx.ui.set_msg_back_projection(Some(p));
+    (ctx, x, y)
+}
+
+#[test]
+fn backlog_taps_cycle_voices_without_replacing_the_current_message() {
+    let (mut ctx, x, y) = voice_history("#MSGBK.MSG_CLICK_ACTION=1");
+    ctx.globals.syscom.replay_koe = Some((99, 9));
+    for (offset, character) in [(1, 2), (-3, 3), (0, 2)] {
+        ctx.on_mouse_move(x, y);
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.on_mouse_move(x + offset, y + offset);
+        ctx.build_msg_back_projection().unwrap();
+        ctx.on_mouse_up(VmMouseButton::Left);
+        assert_eq!(ctx.globals.sound_routing.koe_chara_no, character);
+        assert!(ctx.globals.sound_routing.koe_ex_flag);
+        assert_eq!(ctx.globals.syscom.replay_koe, Some((99, 9)));
+        assert!(ctx.globals.syscom.msg_back_open);
+    }
+}
+
+#[test]
+fn backlog_drag_and_silent_rows_never_replay_the_previous_target() {
+    let (mut ctx, x, y) = voice_history("#MSGBK.MSG_CLICK_ACTION=1");
+    ctx.on_mouse_move(x, y);
+    ctx.on_mouse_down(VmMouseButton::Left);
+    ctx.on_mouse_move(x, y + 32);
+    assert!(ctx.globals.syscom.msg_back_content_dragging);
+    ctx.on_mouse_move(x, y);
+    ctx.on_mouse_up(VmMouseButton::Left);
+    let p = ctx.build_msg_back_projection().unwrap();
+    let y2 = p.window_y + p.text_entries[1].y + 6;
+    ctx.on_mouse_move(x, y2);
+    ctx.on_mouse_down(VmMouseButton::Left);
+    ctx.on_mouse_up(VmMouseButton::Left);
+    assert!(!ctx.globals.sound_routing.koe_ex_flag);
+    assert_eq!(ctx.msg_back_state().unwrap().history[0].koe_play_no, 0);
+}
+
+#[test]
+fn backlog_load_and_disabled_rows_have_no_voice_tap_allowance() {
+    for action in [0, 2] {
+        let (mut ctx, x, y) = voice_history(&format!("#MSGBK.MSG_CLICK_ACTION={action}"));
+        ctx.on_mouse_move(x, y);
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.on_mouse_move(x + 1, y);
+        assert!(ctx.globals.syscom.msg_back_content_dragging);
+        ctx.on_mouse_up(VmMouseButton::Left);
+        assert!(ctx.globals.syscom.pending_proc.is_none());
+        assert!(!ctx.globals.sound_routing.koe_ex_flag);
+    }
+}
+
+#[test]
 fn right_click_closes_backlog_without_opening_syscom_menu() {
     let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-backlog-right-click"));
     ctx.globals.syscom.msg_back_open = true;

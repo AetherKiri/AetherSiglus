@@ -67,7 +67,7 @@ impl<T: Read + Seek> ReadSeek for T {}
 
 /// NWA reader with random access by frame index.
 pub struct NwaReader {
-    file: Box<dyn ReadSeek>,
+    file: Box<dyn ReadSeek + Send>,
     base_offset: u64,
     header: NwaHeader,
     unit_offsets: Vec<u32>,

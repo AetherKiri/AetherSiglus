@@ -1881,7 +1881,7 @@ mod path_cache_tests {
         let root = fixture();
         let requested = root.join("g00/new/character.png");
         assert!(resolve_game_file(&requested).unwrap().is_none());
-        fs::create_dir(root.join("G00/New")).unwrap();
+        fs::create_dir_all(root.join("G00/New")).unwrap();
         fs::write(root.join("G00/New/Character.PNG"), b"new asset").unwrap();
         invalidate_game_path_cache(&root.join("G00/New"));
         assert_eq!(

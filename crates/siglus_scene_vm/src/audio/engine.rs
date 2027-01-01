@@ -18,6 +18,8 @@ use kira::tween::Tween;
 use siglus_assets::gameexe::{GameexeConfig, GameexeDecodeOptions, decode_gameexe_dat_bytes};
 
 use super::bgm::{BgmPlaybackFormat, decode_bgm_to_playback_bytes};
+#[cfg(not(target_arch = "wasm32"))]
+use super::nwa_stream::NwaStream;
 use super::{AudioHub, TrackKind};
 
 const TNM_BGM_START_POS_INI: i64 = -1;
@@ -224,11 +226,43 @@ struct BgmScriptEntry {
     repeat_sample: i64,
 }
 
+#[derive(Debug)]
+enum BgmSource {
+    Memory(Arc<[u8]>, BgmPlaybackFormat),
+    #[cfg(not(target_arch = "wasm32"))]
+    Nwa {
+        path: PathBuf,
+        prepared: Option<Box<NwaStream>>,
+    },
+}
+
+impl BgmSource {
+    fn prepare(path: &Path) -> Result<(Self, u32, u64)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if super::bgm::BgmContainer::from_path(path) == super::bgm::BgmContainer::Nwa {
+            use kira::sound::streaming::Decoder;
+            let decoder = NwaStream::open(path)?;
+            let rate = decoder.sample_rate();
+            let samples = decoder.num_frames() as u64;
+            let source = Self::Nwa {
+                path: path.to_owned(),
+                prepared: Some(Box::new(decoder)),
+            };
+            return Ok((source, rate, samples));
+        }
+        let data = decode_bgm_to_playback_bytes(path, None)?;
+        Ok((
+            Self::Memory(data.bytes.into(), data.format),
+            data.sample_rate,
+            data.total_samples,
+        ))
+    }
+}
+
 #[derive(Debug, Default)]
 struct BgmPlayerSlot {
     handle: Option<BgmSoundHandle>,
-    source_bytes: Option<Arc<[u8]>>,
-    source_format: Option<BgmPlaybackFormat>,
+    source: Option<BgmSource>,
     sample_rate_hz: u32,
     total_samples: u64,
     start_sample: u64,
@@ -484,8 +518,7 @@ impl BgmPlayerSlot {
         if let Some(mut h) = self.handle.take() {
             h.stop(Tween::default());
         }
-        self.source_bytes = None;
-        self.source_format = None;
+        self.source = None;
         self.sample_rate_hz = 0;
         self.total_samples = 0;
         self.start_sample = 0;
@@ -546,34 +579,37 @@ impl BgmPlayerSlot {
     }
 
     fn playback_data(
-        &self,
+        &mut self,
         effective_start: u64,
         amp: f64,
         fade_in_ms: i64,
     ) -> Result<BgmSoundData> {
-        let source = self
-            .source_bytes
-            .as_ref()
-            .context("BGM slot not prepared")?;
-        // Native Siglus supplies a stream to the BGM player. Kira's static
-        // loader instead decodes the entire track on the VM thread. Keep the
-        // encoded payload shared and let Kira's streaming worker decode it.
-        // The browser backend retains its static fallback.
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut data = if self.source_format == Some(BgmPlaybackFormat::Ogg) {
-            let decoder = looping_ogg_decoder::LoopingOggDecoder::new(
-                Arc::clone(source),
-                self.total_samples.max(self.end_sample),
-            )
-            .context("kira: prepare looping Ogg BGM decoder")?;
-            BgmSoundData::from_decoder(decoder)
-        } else {
-            BgmSoundData::from_cursor(Cursor::new(Arc::clone(source)))
-                .context("kira: prepare BGM playback stream")?
+        let source = self.source.as_mut().context("BGM slot not prepared")?;
+        let mut data = match source {
+            #[cfg(not(target_arch = "wasm32"))]
+            BgmSource::Nwa { path, prepared } => {
+                // Transfer the open stream to Kira. A later restart needs its
+                // own cursor, independent of a still-fading previous player.
+                let decoder = match prepared.take() {
+                    Some(decoder) => *decoder,
+                    None => NwaStream::open(path)?,
+                };
+                BgmSoundData::from_decoder(decoder)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            BgmSource::Memory(bytes, BgmPlaybackFormat::Ogg) => {
+                let decoder = looping_ogg_decoder::LoopingOggDecoder::new(
+                    Arc::clone(bytes),
+                    self.total_samples.max(self.end_sample),
+                )
+                .context("kira: prepare looping Ogg BGM decoder")?;
+                BgmSoundData::from_decoder(decoder)
+            }
+            BgmSource::Memory(bytes, _) => {
+                BgmSoundData::from_cursor(Cursor::new(Arc::clone(bytes)))
+                    .context("kira: prepare BGM playback stream")?
+            }
         };
-        #[cfg(target_arch = "wasm32")]
-        let mut data = BgmSoundData::from_cursor(Cursor::new(Arc::clone(source)))
-            .context("kira: prepare BGM playback stream")?;
         data = data
             .start_position(PlaybackPosition::Samples(effective_start as usize))
             .slice(Region {
@@ -732,10 +768,15 @@ impl BgmEngine {
         let mut bytes = 0usize;
         let mut slots = 0usize;
         for slot in &self.players {
-            let Some(source) = slot.source_bytes.as_ref() else {
+            let Some(source) = &slot.source else {
                 continue;
             };
             slots += 1;
+            let source = match source {
+                BgmSource::Memory(bytes, _) => bytes,
+                #[cfg(not(target_arch = "wasm32"))]
+                BgmSource::Nwa { .. } => continue,
+            };
             let ptr = source.as_ptr();
             if seen[..seen_len].contains(&ptr) {
                 continue;
@@ -945,10 +986,8 @@ impl BgmEngine {
     ) -> Result<()> {
         let (script_entry, path) = self.resolve_bgm_script(regist_name)?;
 
-        let decoded = decode_bgm_to_playback_bytes(&path, None)
+        let (source, sample_rate, total_samples) = BgmSource::prepare(&path)
             .with_context(|| format!("prepare BGM playback: {}", path.display()))?;
-
-        let total_samples = decoded.total_samples;
 
         let script_start = script_entry.start_sample;
         let script_end = script_entry.end_sample;
@@ -963,13 +1002,11 @@ impl BgmEngine {
 
         if std::env::var_os("SG_AUDIO_TRACE").is_some() {
             eprintln!(
-                "[SG_AUDIO_TRACE] bgm.prepare name={} file={} source_format={:?} container={:?} channels={} sample_rate={} total_frames={} start={} end={} repeat={}",
+                "[SG_AUDIO_TRACE] bgm.prepare name={} file={} container={:?} sample_rate={} total_frames={} start={} end={} repeat={}",
                 regist_name,
                 path.display(),
-                decoded.format,
-                decoded.container,
-                decoded.channels,
-                decoded.sample_rate,
+                super::bgm::BgmContainer::from_path(&path),
+                sample_rate,
                 total_samples,
                 start_sample,
                 end_sample,
@@ -979,9 +1016,8 @@ impl BgmEngine {
 
         let slot = &mut self.players[slot_id];
         slot.reset_all();
-        slot.source_bytes = Some(decoded.bytes.into());
-        slot.source_format = Some(decoded.format);
-        slot.sample_rate_hz = decoded.sample_rate;
+        slot.source = Some(source);
+        slot.sample_rate_hz = sample_rate;
         slot.total_samples = total_samples;
         slot.start_sample = start_sample;
         slot.end_sample = end_sample;
@@ -1004,7 +1040,7 @@ impl BgmEngine {
     ) -> Result<()> {
         let amp = self.total_gain_amplitude();
         let slot = &mut self.players[slot_id];
-        if slot.source_bytes.is_none() {
+        if slot.source.is_none() {
             return Err(anyhow!("BGM slot not prepared"));
         }
 
@@ -1487,10 +1523,57 @@ mod streaming_tests {
     }
 
     #[test]
+    fn nwa_slot_restarts_with_an_independent_stream_and_keeps_loop_points() {
+        let dir = std::env::temp_dir().join(format!("siglus-nwa-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("test.nwa");
+        let mut data = vec![0u8; 44 + 8192 * 2];
+        data[..2].copy_from_slice(&1u16.to_le_bytes());
+        data[2..4].copy_from_slice(&16u16.to_le_bytes());
+        data[4..8].copy_from_slice(&48000u32.to_le_bytes());
+        data[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        data[28..32].copy_from_slice(&8192u32.to_le_bytes());
+        std::fs::write(&path, data).unwrap();
+        let (source, rate, frames) = BgmSource::prepare(&path).unwrap();
+        assert_eq!((rate, frames), (48000, 8192));
+        let mut slot = BgmPlayerSlot {
+            source: Some(source),
+            sample_rate_hz: rate,
+            total_samples: frames,
+            end_sample: 8000,
+            restart_sample: 3300,
+            loop_flag: true,
+            ..Default::default()
+        };
+        let first = slot.playback_data(250, 1.0, 0).unwrap();
+        assert!(matches!(
+            slot.source,
+            Some(BgmSource::Nwa { prepared: None, .. })
+        ));
+        let again = slot.playback_data(3300, 1.0, 0).unwrap();
+        assert_eq!(
+            again.settings.start_position,
+            PlaybackPosition::Samples(3300)
+        );
+        assert_eq!(first.slice, Some((0, 8000)));
+        assert_eq!(first.settings.loop_region, again.settings.loop_region);
+        assert_eq!(
+            first.settings.loop_region.unwrap().start,
+            PlaybackPosition::Samples(3300)
+        );
+        drop((first, again));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn native_bgm_keeps_a_shared_stream_and_sample_accurate_loop_range() {
         let source = wav_source();
-        let slot = BgmPlayerSlot {
-            source_bytes: Some(Arc::clone(&source)),
+        let mut slot = BgmPlayerSlot {
+            source: Some(BgmSource::Memory(
+                Arc::clone(&source),
+                BgmPlaybackFormat::Wav,
+            )),
             end_sample: 40000,
             restart_sample: 12000,
             loop_flag: true,
@@ -1523,8 +1606,8 @@ mod streaming_tests {
 
     #[test]
     fn oneshot_ends_at_script_range_without_loop_or_unrequested_fade() {
-        let slot = BgmPlayerSlot {
-            source_bytes: Some(wav_source()),
+        let mut slot = BgmPlayerSlot {
+            source: Some(BgmSource::Memory(wav_source(), BgmPlaybackFormat::Wav)),
             end_sample: 24000,
             ..Default::default()
         };
@@ -1539,7 +1622,7 @@ mod streaming_tests {
         let mut audio = AudioHub::new();
         let mut bgm = BgmEngine::new(std::env::temp_dir());
         bgm.players[0] = BgmPlayerSlot {
-            source_bytes: Some(wav_source()),
+            source: Some(BgmSource::Memory(wav_source(), BgmPlaybackFormat::Wav)),
             sample_rate_hz: 48000,
             total_samples: 48000,
             end_sample: 48000,
@@ -1577,7 +1660,10 @@ mod streaming_tests {
         let source = wav_source();
         let mut ctx = crate::runtime::CommandContext::new(std::env::temp_dir());
         ctx.bgm.players[0] = BgmPlayerSlot {
-            source_bytes: Some(Arc::clone(&source)),
+            source: Some(BgmSource::Memory(
+                Arc::clone(&source),
+                BgmPlaybackFormat::Wav,
+            )),
             sample_rate_hz: 48000,
             total_samples: 48000,
             end_sample: 48000,
